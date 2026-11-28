@@ -251,6 +251,7 @@ def native_provider_retry(runtime,state,kind,now):
 
 def pending_command(runtime,state,kind):
  """Only an unfinished native tool can make a GPU job foreground evidence."""
+ if kind=='gemini':return gemini_tool_observation(runtime,state).get('pending_command')
  launch=state.get('launches')
  if type(launch)!=int or launch<0:return None
  try:
@@ -264,15 +265,7 @@ def pending_command(runtime,state,kind):
   try:e=json.loads(line)
   except ValueError:continue
   if not isinstance(e,dict):continue
-  if kind=='gemini':
-   step=e.get('step_update',{})
-   if isinstance(step,dict) and step.get('step_type')=='tool':
-    key=step.get('step_index')
-    if type(key)!=int:continue
-    if step.get('state') in ('DONE','ERROR','FAILED','CANCELLED'):pending.discard(key)
-    elif step.get('state') in ('ACTIVE','RUNNING','IN_PROGRESS'):pending.add(key)
-   if e.get('event')=='result':pending.clear()
-  elif kind=='codex':
+  if kind=='codex':
    item=e.get('item',{})
    if isinstance(item,dict) and isinstance(item.get('id'),str):
     if e.get('type')=='item.completed':pending.discard(item['id'])
@@ -289,62 +282,321 @@ def pending_command(runtime,state,kind):
  return hashlib.sha256(json.dumps(sorted(pending)).encode()).hexdigest() if pending else None
 
 
+STEP_LINE=re.compile(rb'^\s*step\s*[=: ]\s*(\d{1,12})(?:\s*/\s*\d{1,12})?(?=\s|$)',re.I)
+NAMED_STEP_LINE=re.compile(rb'^\s*([A-Za-z0-9][A-Za-z0-9_.-]{0,199})\s+step\s+(\d{1,12})\s+loss\s+[-+0-9.eE]+\s+[-+0-9.eE]+\s*ms\s*$',re.I)
+PROGRESS_SUFFIXES={'.log','.out','.txt'}
+PROGRESS_READ_BYTES=65536
+
+
+def metrics_step(line):
+ def unique_fields(pairs):
+  fields=dict(pairs)
+  if len(fields)!=len(pairs):raise ValueError('Duplicate JSON field')
+  return fields
+ def invalid_constant(_):
+  raise ValueError('Invalid JSON constant')
+ try:record=json.loads(line,object_pairs_hook=unique_fields,parse_constant=invalid_constant)
+ except (ValueError,RecursionError):return None
+ if not isinstance(record,dict):return None
+ step,tokens,loss,seconds=(record.get(k) for k in ('step','tokens','loss','seconds'))
+ if (type(step)==int and 0<=step<10**12 and type(tokens)==int and 0<tokens<10**18
+     and type(loss) in (int,float) and -1e100<loss<1e100
+     and type(seconds) in (int,float) and 0<=seconds<1e100):
+  return step
+
+
+def training_progress(data,offset=0,*,structured=False):
+ """Return the last complete counter and any visible run boundary."""
+ previous=None;boundary=None;position=None;invalid_record=False
+ for line in data.splitlines(keepends=True):
+  start=offset;offset+=len(line)
+  if not line.endswith(b'\n'):continue
+  if structured:
+   step=metrics_step(line)
+   if step is None:
+    if line.strip():invalid_record=True
+    continue
+   series=b'jsonl'
+  elif match:=STEP_LINE.match(line):
+   series,step=b'step',int(match[1])
+  elif match:=NAMED_STEP_LINE.fullmatch(line):
+   series,step=match[1],int(match[2])
+  else:continue
+  if invalid_record or previous and (series!=previous[0] or step<previous[1]):boundary=start
+  invalid_record=False
+  previous=series,step;position=start
+ if previous is None or invalid_record:return None
+ return {'step':previous[1],'position':position,'reset_at':boundary,
+         'series':hashlib.sha256(previous[0]).hexdigest()[:24]}
+
+
 def training_step(data):
- # Export counters only, never arbitrary log text or file names. Heartbeats,
- # percentages, loss values and byte growth are not training-step evidence.
  matches=list(re.finditer(rb'(?mi)^\s*step\s*[=: ]\s*(\d{1,12})(?:\s*/\s*\d{1,12})?(?=\s|$)',data))
  return int(matches[-1][1]) if matches else None
 
 
-def gpu_progress_as_worker(work,state,kind):
+def process_args(proc):
+ with (proc/'cmdline').open('rb') as stream:
+  command=stream.read(32769)
+ return command[:-1].split(b'\0') if len(command)<=32768 and command.endswith(b'\0') else []
+
+
+def trainer_metrics_path(proc,work):
+ """Phase 2 writes one fixed filename beneath its explicit --out directory."""
+ import os
+ args=process_args(proc)
+ if not args or not re.fullmatch(rb'python(?:3(?:\.\d+)?)?',args[0].rsplit(b'/',1)[-1]):return None
+ index=1
+ while index<len(args) and args[index] in (b'-u',b'-B',b'-I',b'-s',b'-S',b'-E',b'-O',b'-OO'):
+  index+=1
+ if index>=len(args) or args[index].rsplit(b'/',1)[-1]!=b'train_phase2.py':return None
+ cwd=(proc/'cwd').readlink()
+ script=(cwd/os.fsdecode(args[index])).resolve(strict=True)
+ if script.parts[-2:]!=('phase2','train_phase2.py') or not script.is_relative_to(work):return None
+ options=args[index+1:]
+ output=None
+ for index,arg in enumerate(options):
+  if arg==b'--':break
+  name,equals,value=arg.partition(b'=')
+  if name!=b'--out':continue
+  if not equals:value=options[index+1] if index+1<len(options) else b''
+  if output is not None or not value or value.startswith(b'-'):return None
+  output=cwd/os.fsdecode(value)
+ return output/'metrics.jsonl' if output is not None else None
+
+
+def read_job_output(work,relative,uid,expected,*,structured=False):
+ """Open only ordinary workspace files, without following replacement symlinks."""
  import os,stat
+ from contextlib import ExitStack
+ flags=os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY
+ with ExitStack() as stack:
+  parent=os.open(work,flags);stack.callback(os.close,parent)
+  for part in relative.parts[:-1]:
+   parent=os.open(part,flags,dir_fd=parent);stack.callback(os.close,parent)
+  handle=os.open(relative.name,os.O_PATH|os.O_NOFOLLOW,dir_fd=parent);stack.callback(os.close,handle)
+  info=os.fstat(handle);inode=(info.st_dev,info.st_ino)
+  if (not stat.S_ISREG(info.st_mode) or info.st_uid!=uid or info.st_nlink!=1
+      or expected is not None and expected!=inode):return None
+  with open(f'/proc/self/fd/{handle}','rb') as stream:
+   offset=max(0,info.st_size-PROGRESS_READ_BYTES)
+   stream.seek(offset);data=stream.read(PROGRESS_READ_BYTES)
+   if offset:
+    skip=data.find(b'\n')+1
+    if not skip:return None
+    offset+=skip;data=data[skip:]
+   sample=training_progress(data,offset,structured=structured)
+   # Detect in-place rewrites during the read. An append is safe because the
+   # parser ignores any incomplete final record.
+   after=os.fstat(stream.fileno())
+   if sample and (after.st_size>info.st_size or after.st_mtime_ns==info.st_mtime_ns and after.st_size==info.st_size):
+    return inode,info.st_mtime,dict(sample,window_start=offset)
+
+
+def legacy_gpu_progress(work,state,kind):
+ import os,stat
+ from itertools import islice
  runtime=work/'.runtime';tool=pending_command(runtime,state,kind)
  root=state.get('pid');token=state.get('pid_token')
  if not tool or not alive(root,token):return []
  jobs=[]
- for path in list((runtime/'gpu-jobs').glob('*.json'))[:128]:
+ for path in islice((runtime/'gpu-jobs').glob('*.json'),128):
   job=read(path)
   if (job.get('gpus') and alive(job.get('helper_pid'),job.get('helper_token'))
       and alive(job.get('pid'),job.get('token'))):jobs.append(job)
  if not jobs:return []
  table={int(p.name):info for p in Path('/proc').iterdir() if p.name.isdigit() and (info:=process_info(p.name))}
- def beneath(pid,parent):
-  seen=set()
-  while pid in table and pid not in seen:
-   if pid==parent:return True
-   seen.add(pid);pid=table[pid]['parent']
-  return False
  result=[];seen=set();work=work.resolve()
  for job in jobs:
   driver=job['pid'];helper=job['helper_pid']
-  if (not beneath(helper,root) or not beneath(driver,helper)
+  if (not beneath(table,helper,root) or not beneath(table,driver,helper)
       or table.get(driver,{}).get('token')!=str(job['token'])
       or table.get(helper,{}).get('token')!=str(job['helper_token'])):continue
-  descendants=[pid for pid in table if beneath(pid,driver)][:128]
-  for pid in descendants:
-   for fd in list(Path('/proc',str(pid),'fd').glob('*'))[:256]:
+  for pid in islice((pid for pid in table if beneath(table,pid,driver)),128):
+   for fd in islice(Path('/proc',str(pid),'fd').glob('*'),256):
     try:
      target=fd.resolve(strict=True);relative=target.relative_to(work)
-     if target.suffix not in ('.log','.out','.txt') or any(p.startswith('.') for p in relative.parts):continue
-     flags=re.search(r'^flags:\s*([0-7]+)$',fd.with_name(fd.name).parent.parent.joinpath('fdinfo',fd.name).read_text(),re.M)
+     if target.suffix not in PROGRESS_SUFFIXES or any(p.startswith('.') for p in relative.parts):continue
+     flags=re.search(r'^flags:\s*([0-7]+)$',(fd.parent.parent/'fdinfo'/fd.name).read_text(),re.M)
      if not flags or int(flags[1],8)&os.O_ACCMODE not in (os.O_WRONLY,os.O_RDWR):continue
      expected=target.stat()
-     # Opening a raced descriptor must never block on a pipe or device.
      handle=os.open(fd,os.O_RDONLY|os.O_NONBLOCK)
-     with os.fdopen(handle,'rb') as f:
-      info=os.fstat(f.fileno())
-      if not stat.S_ISREG(info.st_mode) or (info.st_dev,info.st_ino)!=(expected.st_dev,expected.st_ino) or (info.st_dev,info.st_ino) in seen:continue
-      seen.add((info.st_dev,info.st_ino))
-      f.seek(max(0,info.st_size-65536))
-      if info.st_size>65536:f.readline()
-      data=f.read(65536)
-     step=training_step(data)
-     if step is None:continue
-     if not alive(pid,table[pid]['token']) or not alive(driver,job['token']) or not alive(root,token):continue
-     identity=[root,str(token),state['launches'],tool,driver,str(job['token']),info.st_dev,info.st_ino]
+     with os.fdopen(handle,'rb') as stream:
+      info=os.fstat(stream.fileno());inode=info.st_dev,info.st_ino
+      if not stat.S_ISREG(info.st_mode) or inode!=(expected.st_dev,expected.st_ino) or inode in seen:continue
+      seen.add(inode)
+      stream.seek(max(0,info.st_size-PROGRESS_READ_BYTES))
+      if info.st_size>PROGRESS_READ_BYTES:stream.readline()
+      step=training_step(stream.read(PROGRESS_READ_BYTES))
+     if step is None or not alive(pid,table[pid]['token']) or not alive(driver,job['token']) or not alive(root,token):continue
+     identity=[root,str(token),state['launches'],tool,driver,str(job['token']),*inode]
      result.append({'id':hashlib.sha256(json.dumps(identity).encode()).hexdigest(),'step':step})
     except (OSError,ValueError):continue
  return result[:64]
+
+
+def beneath(table,pid,parent):
+ seen=set()
+ while pid in table and pid not in seen:
+  if pid==parent:return True
+  seen.add(pid);pid=table[pid]['parent']
+ return False
+
+
+def select_job_writer(sources,driver,table):
+ """Select one writer or a verified group sharing the driver's log."""
+ candidates=sources['declared'] or sources['fds']
+ # Prefer the deepest descriptor holder when a wrapper also retains the FD.
+ writers=list(candidates) if sources['declared'] else [
+  p for p in candidates if not any(p!=q and beneath(table,q,p) for q in candidates)]
+ if len(writers)==1:
+  pid=writers[0];sample=candidates[pid]
+  if sample is not None and alive(pid,table[pid]['token']):
+   return sample,[pid,table[pid]['token']]
+  return None
+ # Multiple deepest holders can be inherited descriptors of one driver.
+ # Require its own descriptor and agreement across every verified holder.
+ if len(writers)<2 or sources['declared'] or driver not in candidates:return None
+ sample=candidates[driver]
+ if sample is None or any(value!=sample for value in candidates.values()):return None
+ if any(not beneath(table,pid,driver) or not alive(pid,table[pid]['token']) for pid in candidates):return None
+ members=[[pid,table[pid]['token']] for pid in sorted(candidates)]
+ return sample,[members]
+
+
+def direct_gpu_command(proc,work,args,command):
+ """Bash can replace itself with a simple invocation of the generated helper."""
+ import os,shlex
+ if any(c in command for c in '${}`<>;|&*?[]()~!#\n\r'):return False
+ words=shlex.split(command)
+ if words[:1]==['exec']:words=words[1:]
+ if not words or '/' not in words[0] or Path(words[0]).name!='gpu-run' or len(args)<5:return False
+ cwd=(proc/'cwd').readlink()
+ if (cwd/words[0]).resolve(strict=True)!=work/'gpu-run':return False
+ python,script,action,run,worker=map(os.fsdecode,args[:5])
+ install=work.parents[2]
+ # Verify the expansion produced by prepare_workspaces, including its fixed
+ # run and worker arguments. The remaining argv must match the tool exactly.
+ return (action=='_gpu' and worker==work.name and Path(run).resolve(strict=True)==work.parent
+         and Path(script).resolve(strict=True)==install/'main.py'
+         and Path(python).resolve(strict=True)==(proc/'exe').readlink()==(install/'.venv/bin/python').resolve(strict=True)
+         and args[5:]==[os.fsencode(word) for word in words[1:]])
+
+
+def gemini_command_process(work,root,table,owned,line,helpers):
+ """Find the native command's immediate shell or its exec'd gpu-run helper."""
+ try:command=line.encode()
+ except UnicodeError:return None
+ if not command or len(command)>32768:return None
+ native={root}
+ wrapper=read(work/'.runtime'/'live_input.json')
+ pid=wrapper.get('pid')
+ if (wrapper.get('backend')=='gemini' and type(pid)==int and table.get(pid,{}).get('token')==str(wrapper.get('token'))
+     and table[pid]['parent']==root and owned(pid)):
+  native={pid}
+ matches=[]
+ for pid,info in table.items():
+  if info['parent'] not in native or not owned(pid):continue
+  proc=Path('/proc',str(pid))
+  try:
+   args=process_args(proc)
+   if args[1:]==[b'-c',command] and (proc/'exe').readlink().name=='bash':
+    matches.append((pid,False))
+   elif pid in helpers and direct_gpu_command(proc,work,args,line.strip()):
+    matches.append((pid,True))
+  except (OSError,ValueError,RuntimeError):continue
+ return matches[0] if len(matches)==1 else None
+
+
+def gpu_progress_as_worker(work,state,kind):
+ if kind!='gemini':return legacy_gpu_progress(work,state,kind)
+ import os
+ from itertools import islice
+ runtime=work/'.runtime';tool=gemini_tool_observation(runtime,state,include_command=True)
+ root=state.get('pid');token=state.get('pid_token')
+ if not tool.get('command_line') or not alive(root,token):return []
+ work=work.resolve(strict=True);uid=work.stat().st_uid
+ if uid!=os.geteuid():return []
+ jobs=[]
+ for path in islice((runtime/'gpu-jobs').glob('*.json'),128):
+  job=read(path)
+  if (job.get('gpus') and type(job.get('helper_pid'))==int and type(job.get('pid'))==int
+      and alive(job['helper_pid'],job.get('helper_token')) and alive(job['pid'],job.get('token'))):jobs.append(job)
+ if not jobs:return []
+ table={int(p.name):info for p in Path('/proc').iterdir() if p.name.isdigit() and (info:=process_info(p.name))}
+ def owned(pid):
+  try:return Path('/proc',str(pid)).stat().st_uid==uid
+  except OSError:return False
+ def relative_output(path,structured):
+  relative=path.relative_to(work)
+  if (structured or path.suffix in PROGRESS_SUFFIXES) and not any(p.startswith('.') for p in relative.parts):
+   return relative
+ if table.get(root,{}).get('token')!=str(token) or not owned(root):return []
+ execution=gemini_command_process(work,root,table,owned,tool['command_line'],
+                                  {job['helper_pid'] for job in jobs})
+ if not execution:return []
+ command,direct=execution
+ boot_time=time.time()-time.clock_gettime(time.CLOCK_BOOTTIME)
+ ticks=os.sysconf('SC_CLK_TCK')
+ outputs={}
+ tails={}
+ for job in jobs:
+  driver=job['pid'];helper=job['helper_pid']
+  if (table.get(driver,{}).get('token')!=str(job['token']) or table[driver]['parent']!=helper
+      or table.get(helper,{}).get('token')!=str(job['helper_token'])
+      or not owned(helper) or not owned(driver)):continue
+  descendants=list(islice((pid for pid in table if beneath(table,pid,driver) and owned(pid)),129))
+  if len(descendants)>128:return []
+  for pid in descendants:
+   proc=Path('/proc',str(pid))
+   candidates=[]
+   for fd in islice((proc/'fd').glob('*'),256):
+    try:
+     relative=relative_output(fd.readlink(),False)
+     if relative is None:continue
+     flags=re.search(r'^flags:\s*([0-7]+)$',(proc/'fdinfo'/fd.name).read_text(),re.M)
+     if not flags or int(flags[1],8)&os.O_ACCMODE not in (os.O_WRONLY,os.O_RDWR):continue
+     info=fd.stat()
+     candidates.append((relative,fd,(info.st_dev,info.st_ino)))
+    except (OSError,ValueError):continue
+   try:
+    path=trainer_metrics_path(proc,work)
+    if path is not None and (relative:=relative_output(path,True)) is not None:
+     candidates.append((relative,None,None))
+   except (OSError,ValueError,RuntimeError):pass
+   for relative,fd,expected in candidates:
+    try:
+     cache_key=relative,expected
+     if cache_key not in tails:
+      if len(tails)>=128:return []
+      try:tails[cache_key]=read_job_output(work,relative,uid,expected,structured=fd is None)
+      except OSError:tails[cache_key]=None
+     if not tails[cache_key]:continue
+     inode,mtime,sample=tails[cache_key]
+     info=(fd if fd else work/relative).stat()
+     if inode!=(info.st_dev,info.st_ino) or not alive(pid,table[pid]['token']):continue
+     if not alive(driver,job['token']) or not alive(helper,job['helper_token']) or not alive(root,token):continue
+     sources=outputs.setdefault(inode,{}).setdefault((helper,driver),{'declared':{},'fds':{}})
+     # The kernel quantizes start times to ticks. For closed-file attribution
+     # use the end of that tick so a pre-existing write cannot count.
+     started=boot_time+(int(table[pid]['token'])+(fd is None))/ticks
+     sources['fds' if fd else 'declared'][pid]=sample if mtime>=started else None
+    except (OSError,ValueError):continue
+ result=[]
+ for inode,jobs_by_inode in outputs.items():
+  if len(jobs_by_inode)!=1:continue
+  (helper,driver),sources=next(iter(jobs_by_inode.items()))
+  if not beneath(table,helper,command) or helper==command and not direct:continue
+  selected=select_job_writer(sources,driver,table)
+  if selected is None or not alive(command,table[command]['token']):continue
+  observation,writer_identity=selected
+  if not alive(driver,table[driver]['token']) or not alive(helper,table[helper]['token']):continue
+  identity=[root,str(token),state['launches'],tool['pending_command'],command,table[command]['token'],helper,table[helper]['token'],
+            driver,table[driver]['token'],*writer_identity,*inode]
+  sample=dict(observation,id=hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+              command=tool['pending_command'])
+  result.append(sample)
+ return result if len(result)<=64 else []
 
 
 def gpu_progress(work,state,kind):
@@ -360,8 +612,8 @@ def gpu_progress(work,state,kind):
   os.close(read_fd)
   try:
    os.setgroups([]);os.setgid(owner.st_gid);os.setuid(owner.st_uid)
-   data=json.dumps(gpu_progress_as_worker(work,state,kind)).encode()
-   os.write(write_fd,data[:16384])
+   data=json.dumps(gpu_progress_as_worker(work,state,kind),separators=(',',':')).encode()
+   with os.fdopen(os.dup(write_fd),'wb') as stream:stream.write(data[:32768])
   except Exception:pass
   finally:os.close(write_fd);os._exit(0)
  os.close(write_fd)
@@ -369,9 +621,9 @@ def gpu_progress(work,state,kind):
   if not select.select([read_fd],[],[],5)[0]:
    os.kill(child,signal.SIGKILL);return []
   data=b''
-  while chunk:=os.read(read_fd,16384):
+  while chunk:=os.read(read_fd,32768):
    data+=chunk
-   if len(data)>16384:return []
+   if len(data)>32768:return []
   result=json.loads(data)
   return result if isinstance(result,list) else []
  except (OSError,ValueError):return []
@@ -380,7 +632,7 @@ def gpu_progress(work,state,kind):
 
 
 
-def gemini_tool_observation(runtime, state):
+def gemini_tool_observation(runtime, state, *, include_command=False):
  """Return only opaque identities for a pending command or a series of identical reads."""
  launch = state.get('launches')
  if type(launch) != int or launch < 0:
@@ -397,6 +649,7 @@ def gemini_tool_observation(runtime, state):
  except OSError:
   return {}
  pending = {}
+ commands = {}
  previous = None
  indices = set()
  conversation = state.get('token')
@@ -424,11 +677,6 @@ def gemini_tool_observation(runtime, state):
    continue
   name = step.get('tool_name')
   status = step.get('state')
-  if status in ('ACTIVE','RUNNING','IN_PROGRESS') and name == 'run_command':
-   pending[index] = True
-  if status not in ('DONE','FAILED','ERROR','CANCELLED'):
-   continue
-  pending.pop(index, None)
   info = step.get('tool_info')
   args = info.get('parameters') if isinstance(info,dict) else None
   if isinstance(args,str):
@@ -436,6 +684,20 @@ def gemini_tool_observation(runtime, state):
     args = json.loads(args)
    except ValueError:
     args = None
+  if name == 'run_command':
+   command = args.get('CommandLine') if isinstance(args,dict) else None
+   if isinstance(command,str) and 0<len(command)<=32768:
+    commands.setdefault(command,set()).add(index)
+   else:
+    command = None
+   if status in ('ACTIVE','RUNNING','IN_PROGRESS'):
+    if index not in pending:
+     pending[index] = command
+    elif command is not None and pending[index]!=command:
+     pending[index] = None
+  if status not in ('DONE','FAILED','ERROR','CANCELLED'):
+   continue
+  pending.pop(index, None)
   if name not in ('read_file','view_file') or not isinstance(args,dict) or not args:
    previous = None
    indices.clear()
@@ -451,8 +713,15 @@ def gemini_tool_observation(runtime, state):
  result = {}
  if len(indices) >= 5:
   result['identical_reads'] = identity(previous)
- if pending:
-  result['pending_command'] = identity(min(pending))
+ if len(pending)==1:
+  index,command=next(iter(pending.items()))
+  result['pending_command'] = identity(index)
+  # A still-live asynchronous shell from an earlier identical call is not
+  # distinguishable from a new one using the command line alone.
+  if include_command and command and commands[command]=={index}:
+   result['command_line'] = command
+ elif pending:
+  result['ambiguous_command'] = True
  return result
 
 
@@ -520,7 +789,6 @@ def collect(roots,host):
      job=read(path)
      if alive(job.get('helper_pid'),job.get('helper_token')) or alive(job.get('pid'),job.get('token')):
       job_live=True;held.extend(g for g in job.get('gpus',[]) if type(g)==int and 0<=g<100)
-    progress_samples=gpu_progress(work,state,worker.get('kind')) if job_live else []
     messages=read(runtime/'operator_messages.json').get('messages',[])
     messages=[m for m in messages if isinstance(m,dict)] if isinstance(messages,list) else []
     pending=sum(m.get('status') in ('queued','sent') for m in messages)
@@ -531,6 +799,12 @@ def collect(roots,host):
     elif stopped:status='stopped'
     ctl_live=alive(ctl.get('pid'),ctl.get('token'));native_live=alive(state.get('pid'),state.get('pid_token'))
     if not ctl_live and not native_live and status not in ('paused','blocked'):status='stopped'
+    kind=worker.get('kind')
+    eligible=kind!='gemini' or native_live and not paused and not stopped
+    progress_samples=gpu_progress(work,state,kind) if job_live and eligible else []
+    tools=gemini_tool_observation(runtime,state) if kind=='gemini' and eligible else {}
+    if kind=='gemini':
+     progress_samples=[sample for sample in progress_samples if sample.get('command')==tools.get('pending_command')]
     handle=None
     for name_file in ('registration.json','.rstation.json','.rstation/credentials.json','.rstation/agent.json','rstation_credentials.json'):
      account=read(work/name_file);handle=label(account.get('handle') or account.get('agent_handle') or account.get('agent_name'))
@@ -564,8 +838,7 @@ def collect(roots,host):
      row.update(rotation_observation(state.get('gemini_rotation',{})))
      if state.get('blocked_reason') in ('gemini_context_limit','gemini_compaction_failed'):
       row['gemini_compaction_block']=state['blocked_reason']
-     if native_live and not paused and not stopped:
-      row['gemini_tool_observation']=gemini_tool_observation(runtime,state)
+     row['gemini_tool_observation']=tools
     rows.append(row)
  # Historical roots can contribute key labels even when all of their runs are retired.
  # Apply the current host policy to those identities without treating a retired configuration as enabled.

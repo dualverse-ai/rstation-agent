@@ -14,7 +14,14 @@ function age(ts){if(!ts)return 'Unknown';const n=Math.max(0,snapshot.now-ts);ret
 function timeCell(ts){const td=node('td',age(ts));if(ts)td.title=new Date(ts*1000).toLocaleString();return td;}
 function cell(tr,text,sub){const td=node('td',text??'Unknown');if(sub)td.append(node('small',sub));tr.append(td);return td;}
 function errorText(error){return error?.category?[error.http_status,error.category.replaceAll('_',' ')].filter(Boolean).join(' · '):null;}
-function why(w){return [w.health_reason,w.gemini_exhausted?'All enabled Gemini routes attempted · retrying after cooldown':null,['blocked','retrying'].includes(w.state)?errorText(w.error):null].filter(Boolean).join(' · ');}
+function commandProgress(w){
+ const progress=w.foreground_command_progress;
+ if(!progress)return null;
+ if(progress.state==='unknown')return 'Foreground command progress unknown';
+ if(progress.state==='frozen')return 'Foreground command frozen at step '+progress.step+' · last verified advance '+new Date(progress.at*1000).toISOString();
+ return 'Foreground command at step '+progress.step+(progress.at?' · last advance '+age(progress.at)+' ago':' · advancement unverified');
+}
+function why(w){return [w.health_reason,commandProgress(w),w.gemini_exhausted?'All enabled Gemini routes attempted · retrying after cooldown':null,['blocked','retrying'].includes(w.state)?errorText(w.error):null].filter(Boolean).join(' · ');}
 function openDetail(id){selected=id;detail();if(!$('detail').open)$('detail').showModal();}
 function renderSummary(rows){
  const labels={responding:'Responding',no_recent_response:'No recent response',unknown:'Unknown',inactive:'No active workers'};
@@ -52,6 +59,8 @@ $('keys-empty').hidden=!!snapshot.provider_keys?.length;
 function workerRow(w){const tr=node('tr');tr.dataset.id=w.id;tr.addEventListener('click',()=>openDetail(w.id));const h=cell(tr,'');const badge=node('span',names[w.health],'badge '+tones[w.health]);badge.title=w.health_reason;h.append(badge,node('small',states[w.state]||'Unknown'));cell(tr,(w.problem||'Unknown').replaceAll('_',' '));const id=cell(tr,'');const b=node('button',w.handle||w.worker,'worker-link');b.title=w.run+'/'+w.worker;id.append(b,node('small',w.worker));cell(tr,w.model,w.host+' · route '+(w.route??'?'));tr.append(timeCell(w.last_response));cell(tr,why(w));return tr;}
 $('workers').replaceChildren(...active.map(workerRow));$('retired-workers').replaceChildren(...retired.map(workerRow));$('empty').hidden=active.length!==0;if(selected&&$('detail').open)detail();}
 function detail(){const w=snapshot.workers.find(x=>x.id===selected);if(!w)return;const d=$('detail');const top=node('div',undefined,'detail-top'),title=node('div');const h=node('h2',w.handle||w.worker);h.id='detail-title';title.append(h,node('p',w.run+'/'+w.worker,'muted'));const close=node('button','Close','button');close.type='button';close.addEventListener('click',()=>d.close());top.append(title,close);d.replaceChildren(top,node('p',why(w),'muted'));
+const freezeDue=w.foreground_command_progress?.freeze_due_at;
+if(w.foreground_command_progress?.state==='observed'&&freezeDue)d.append(node('p','One-hour freeze threshold · '+new Date(freezeDue*1000).toISOString()+' if the counter stays unchanged and verified','muted'));
 if(w.gemini_enabled?.length){
  const routes=node('div',undefined,'detail-grid');
  const outcomes=w.gemini_model_observations?.[w.model]||{};
@@ -74,6 +83,7 @@ function ageUnavailableSnapshot(){
  snapshot.now=Date.now()/1000;
  for(const w of snapshot.workers){
   if(w.health==='intentional')continue;
+  if(w.foreground_command_progress)w.foreground_command_progress={state:'unknown'};
   if(w.attention_due_at!==null&&w.attention_due_at!==undefined&&snapshot.now>=w.attention_due_at){w.health='needs_attention';w.health_reason='No real model response for at least 6 hours';}
   else {w.health='transient_error';w.health_reason='Dashboard connection unavailable';}
   w.needs_attention=w.health==='needs_attention';

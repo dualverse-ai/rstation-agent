@@ -17,6 +17,8 @@ from urllib.parse import urlsplit,quote
 from fleet_collect import label,number,stamp,canonical_key_name
 ROOT=Path(__file__).resolve().parent
 ATTENTION_SECONDS=6*3600
+HOST_FRESH_SECONDS=300
+COMMAND_FREEZE_SECONDS=3600
 ORDER={'needs_attention':0,'transient_error':1,'working':2,'intentional':3}
 
 
@@ -66,15 +68,46 @@ def with_job_progress(row,previous,now):
  def samples(values):
   return {v['id']:v for v in values if isinstance(v,dict) and isinstance(v.get('id'),str) and type(v.get('step'))==int and v['step']>=0}
  current=samples(row.get('job_progress_samples',[]));old=samples(previous.get('job_progress_samples',[]))
- fresh=0<now-previous.get('sampled_at',0)<=300
+ fresh=0<now-previous.get('sampled_at',0)<=HOST_FRESH_SECONDS
+ gemini=row.get('family')=='gemini'
+ tools=row.get('gemini_tool_observation',{}) if gemini else {}
+ command=tools.get('pending_command')
+ comparable=set()
+ for key,value in current.items():
+  prior=old.get(key)
+  if not prior or not fresh or value['step']<prior['step']:continue
+  if gemini and value.get('series')!=prior.get('series'):continue
+  if gemini and 'position' in value:
+   position=prior.get('position')
+   if position is None or not value['window_start']<=position<=value['position']:continue
+   if value.get('reset_at') is not None and value['reset_at']>position:continue
+   if value['step']>prior['step'] and value['position']==position:continue
+  comparable.add(key)
+ # A missing writer, a new arm, or a different command starts a new observation
+ # interval for the whole command, even if a sibling remains readable.
+ if command and (command!=previous.get('foreground_command') or comparable!=current.keys() or current.keys()!=old.keys()
+     or row.get('state') not in ('running','continuing') or previous.get('state') not in ('running','continuing')):
+  comparable.clear()
  entries=[]
  for key,value in current.items():
   last=None
-  if row.get('foreground_job') and fresh and key in old:
+  if row.get('foreground_job') and key in comparable:
    if value['step']>old[key]['step']:last=now
-   elif value['step']==old[key]['step']:last=old[key].get('advanced_at')
-  entries.append({'id':key,'step':value['step'],'advanced_at':last})
- return dict(row,job_progress_samples=entries,last_job_progress=max((e['advanced_at'] for e in entries if e['advanced_at']),default=None))
+   else:last=old[key].get('advanced_at')
+  evidence=value if gemini else {'id':key,'step':value['step']}
+  entries.append(dict(evidence,advanced_at=last))
+ result=dict(row,job_progress_samples=entries,
+             last_job_progress=max((e['advanced_at'] for e in entries if e['advanced_at']),default=None))
+ if not gemini:return result
+ result['foreground_command']=command
+ if command or tools.get('ambiguous_command') or row.get('owned_job'):
+  result['foreground_command_progress']={'state':'unknown'}
+ if command and entries and row.get('foreground_job'):
+  measured=max(entries,key=lambda e:(e['advanced_at'] or 0,e['id']))
+  last=measured['advanced_at']
+  result['foreground_command_progress']={'state':'observed','step':measured['step'],'at':last,
+                                         'freeze_due_at':last+COMMAND_FREEZE_SECONDS if last else None}
+ return result
 
 
 
@@ -99,7 +132,7 @@ def family_summary(rows, now):
 
 
 def with_gemini_incidents(row, previous, now):
- """Track each long-tool wait by native launch and step, across collection restarts."""
+ """Track Gemini incidents across collection restarts."""
  if row.get('family')!='gemini':
   return row
  tools=row.pop('gemini_tool_observation',{})
@@ -110,19 +143,20 @@ def with_gemini_incidents(row, previous, now):
   signals['compaction_blocked']=row['gemini_compaction_block']
  if tools.get('identical_reads'):
   signals['identical_reads']=tools['identical_reads']
- if tools.get('pending_command'):
-  signals['long_command']=tools['pending_command']
  tracking={}
  incidents={}
  for kind,identity in signals.items():
   old=previous.get('gemini_incident_tracking',{}).get(kind,{})
   since=old.get('since',now) if old.get('identity')==identity else now
   tracking[kind]=dict(identity=identity,since=since)
-  if kind=='long_command':
-   progress=max(since,row.get('last_job_progress') or 0)
-   if now-progress<3600:
-    continue
   incidents[kind]=since
+ progress=row.get('foreground_command_progress')
+ if progress and progress.get('at') and row['state'] in ('running','continuing') and not row.get('intentional_stop'):
+  entries=row['job_progress_samples']
+  if now-progress['at']>=COMMAND_FREEZE_SECONDS:
+   progress['state']='frozen'
+   latest=max(entries,key=lambda e:(e['advanced_at'] or 0,e['id']))
+   incidents['long_command']=dict(id=latest['id'],at=progress['at'],step=progress['step'])
  return dict(row,gemini_incident_tracking=tracking,gemini_incidents=incidents)
 
 
@@ -215,11 +249,15 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
  def record(self,snapshot):
   now=snapshot['sampled_at']
   with self.connect() as con:
+   host_before=con.execute('SELECT at,error FROM hosts WHERE host=?',(snapshot['host'],)).fetchone()
    con.execute('INSERT OR REPLACE INTO hosts VALUES(?,?,?)',(snapshot['host'],now,';'.join(snapshot.get('errors',[])) or None))
    for row in snapshot['workers']:
     previous=con.execute('SELECT body FROM current WHERE worker=?',(row['id'],)).fetchone()
     previous=json.loads(previous[0]) if previous else {}
-    row=with_job_progress(row,previous,now)
+    job_before=previous
+    if row.get('family')=='gemini' and (not host_before or host_before[0]!=previous.get('sampled_at') or host_before[1]):
+     job_before={}
+    row=with_job_progress(row,job_before,now)
     row=with_gemini_incidents(row,previous,now)
     retry=row.get('native_provider_retry');old_retry=previous.get('native_provider_retry')
     if isinstance(retry,dict) and isinstance(old_retry,dict) and retry.get('id')==old_retry.get('id'):
@@ -265,9 +303,16 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    for worker,at,state,response,tool,gpus in con.execute('SELECT * FROM samples WHERE at>=? ORDER BY at',(now-7*86400,)):
     samples.setdefault(worker,[]).append((at,state,response,tool,gpus))
   counts={k:0 for k in ORDER};providers={}
+  failed_hosts={h['host'] for h in hosts if h['error']=='collection_failed'}
   for row in rows:
    row.pop('job_progress_samples',None)
+   row.pop('foreground_command',None)
    row.pop('gemini_incident_tracking',None)
+   incidents=row.get('gemini_incidents',{})
+   if not isinstance(incidents.get('long_command'),dict):incidents.pop('long_command',None)
+   if row['host'] in failed_hosts or not 0<=now-row.get('sampled_at',0)<=HOST_FRESH_SECONDS:
+    incidents.pop('long_command',None)
+    if row.get('foreground_command_progress'):row['foreground_command_progress']={'state':'unknown'}
    if isinstance(row.get('native_provider_retry'),dict):row['native_provider_retry'].pop('id',None)
    row.update(attention(row,now))
    row['health'],row['health_reason']=health(row,now);counts[row['health']]+=1

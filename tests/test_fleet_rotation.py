@@ -57,18 +57,51 @@ def test_repeated_reads_require_same_parameters_and_distinct_steps(tmp_path):
     assert not check(events+[{'event':'result'}])
 
 
-def test_long_command_alert_persists_and_advancing_gpu_suppresses(tmp_path):
+def test_long_command_requires_continuously_measured_freeze(tmp_path):
     store=Store(tmp_path/'db')
-    def verify(t, step=None, tool='a'):
+    def verify(t, step=None, tool='a', ident='job'):
         sample=row(sampled_at=t,gemini_tool_observation={'pending_command':tool},foreground_job=step is not None,
-                   job_progress_samples=[dict(id='job',step=step)] if step is not None else [])
+                   job_progress_samples=[dict(id=ident,step=step)] if step is not None else [])
         store.record(dict(host='h4',sampled_at=t,workers=[sample]))
-        return store.view(t)['workers'][0]['gemini_incidents']
-    assert not verify(20000)
-    assert verify(23600)=={'long_command':20000}
-    verify(23610,10)
-    assert not verify(23620,11)
-    assert not verify(23630,11,'b')
+        return store.view(t)['workers'][0]
+    for t in range(20000,23601,120):
+        worker=verify(t)
+        assert not worker['gemini_incidents']
+        assert worker['foreground_command_progress']=={'state':'unknown'}
+    for t in range(23720,27321,120):
+        assert not verify(t,10)['gemini_incidents']
+    assert not verify(27440,11)['gemini_incidents']
+    for t in range(27560,31040,120):
+        assert not verify(t,11)['gemini_incidents']
+    # Rendering an older observation at the cutoff cannot create an incident.
+    assert not store.view(31040)['workers'][0]['gemini_incidents']
+    assert verify(31040,11)['gemini_incidents']=={'long_command':dict(id='job',at=27440,step=11)}
+    assert store.view(31341)['workers'][0]['foreground_command_progress']=={'state':'unknown'}
+    assert not store.view(31341)['workers'][0]['gemini_incidents']
+    assert not verify(31160,12)['gemini_incidents']
+    assert not verify(31280,12,'b')['gemini_incidents']
+
+
+def test_command_gap_and_writer_loss_clear_advancement(tmp_path):
+    store=Store(tmp_path/'db')
+    def record(at, steps, status='running'):
+        worker=row(sampled_at=at,gemini_tool_observation={'pending_command':'tool'},state=status,
+                   foreground_job=bool(steps),job_progress_samples=[dict(id=k,step=v) for k,v in steps.items()])
+        store.record(dict(host='h4',sampled_at=at,workers=[worker]))
+        return store.view(at)['workers'][0]
+    record(20000,{'one':1,'two':1})
+    assert record(20120,{'one':2,'two':2})['last_job_progress']==20120
+    assert record(20240,{'one':2})['last_job_progress'] is None
+    assert record(20360,{'one':3})['last_job_progress']==20360
+    store.failed('h4')
+    assert store.view(20360)['workers'][0]['foreground_command_progress']=={'state':'unknown'}
+    assert record(20480,{'one':3})['last_job_progress'] is None
+    assert record(20600,{'one':4})['last_job_progress']==20600
+    assert record(20720,{'one':4},'paused')['last_job_progress'] is None
+    assert record(20840,{'one':4})['last_job_progress'] is None
+    assert record(20960,{'one':5})['last_job_progress']==20960
+    assert record(21080,{})['foreground_command_progress']=={'state':'unknown'}
+    assert record(21200,{'one':5})['last_job_progress'] is None
 
 
 def test_first_live_attempt_is_distinguishable_from_an_unused_route():

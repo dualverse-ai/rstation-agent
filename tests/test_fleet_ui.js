@@ -33,3 +33,20 @@ const routes=dialog.children.find(e=>e.className==='detail-grid'&&e.children.len
 assert.equal(routes.children.filter(e=>e.children.some(b=>b.className==='badge down'&&b.text==='Provider failed')).length,3);
 assert.match(routes.text,/HTTP 503/);
 console.log('All three failing routes are red inside the individual worker detail.');
+function verifyCommandProgress(progress,pattern){
+ target.foreground_command_progress=progress;
+ render();
+ const worker=elements.workers.children.find(tr=>tr.dataset.id===target.id);
+ assert.match(worker.children.at(-1).text,pattern);
+ vm.runInContext('detail()',context);
+ assert.match(dialog.text,pattern);
+}
+verifyCommandProgress({state:'unknown'},/Foreground command progress unknown/);
+verifyCommandProgress({state:'observed',step:10,at:null},/step 10 · advancement unverified/);
+verifyCommandProgress({state:'observed',step:11,at:100000,freeze_due_at:103600},/step 11 · last advance/);
+assert.match(dialog.text,/One-hour freeze threshold · 1970-01-02T04:46:40.000Z/);
+verifyCommandProgress({state:'frozen',step:11,at:100000,freeze_due_at:103600},
+ /frozen at step 11 · last verified advance 1970-01-02T03:46:40.000Z/);
+vm.runInContext('ageUnavailableSnapshot();render();detail()',context);
+assert.match(dialog.text,/Foreground command progress unknown/);
+assert.doesNotMatch(dialog.text,/frozen at step/);
