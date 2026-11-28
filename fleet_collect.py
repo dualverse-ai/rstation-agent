@@ -464,27 +464,61 @@ def select_job_writer(sources,driver,table):
  return sample,[members]
 
 
+def gpu_helper_process(proc,work,args):
+ import os
+ if len(args)<5:return False
+ python,script,action,run,worker=map(os.fsdecode,args[:5])
+ install=work.parents[2]
+ # Verify the fixed arguments produced by prepare_workspaces.
+ return (action=='_gpu' and worker==work.name and Path(run).resolve(strict=True)==work.parent
+         and Path(script).resolve(strict=True)==install/'main.py'
+         and Path(python).resolve(strict=True)==(proc/'exe').readlink()==(install/'.venv/bin/python').resolve(strict=True))
+
+
 def direct_gpu_command(proc,work,args,command):
  """Bash can replace itself with a simple invocation of the generated helper."""
  import os,shlex
  if any(c in command for c in '${}`<>;|&*?[]()~!#\n\r'):return False
  words=shlex.split(command)
  if words[:1]==['exec']:words=words[1:]
- if not words or '/' not in words[0] or Path(words[0]).name!='gpu-run' or len(args)<5:return False
+ if not words or '/' not in words[0] or Path(words[0]).name!='gpu-run':return False
  cwd=(proc/'cwd').readlink()
- if (cwd/words[0]).resolve(strict=True)!=work/'gpu-run':return False
- python,script,action,run,worker=map(os.fsdecode,args[:5])
- install=work.parents[2]
- # Verify the expansion produced by prepare_workspaces, including its fixed
- # run and worker arguments. The remaining argv must match the tool exactly.
- return (action=='_gpu' and worker==work.name and Path(run).resolve(strict=True)==work.parent
-         and Path(script).resolve(strict=True)==install/'main.py'
-         and Path(python).resolve(strict=True)==(proc/'exe').readlink()==(install/'.venv/bin/python').resolve(strict=True)
+ return ((cwd/words[0]).resolve(strict=True)==work/'gpu-run' and gpu_helper_process(proc,work,args)
          and args[5:]==[os.fsencode(word) for word in words[1:]])
 
 
+LITERAL_PATH=r'(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*'
+EXEC_BASH_APPEND=re.compile(rf'exec bash ({LITERAL_PATH}\.sh) >> ({LITERAL_PATH}\.log) 2>&1')
+
+
+def descriptor_flags(proc,fd):
+ flags=re.search(r'^flags:\s*([0-7]+)$',(proc/'fdinfo'/fd.name).read_text(),re.M)
+ return int(flags[1],8) if flags else 0
+
+
+def bash_append_output(proc,work,args,paths):
+ """Bind an exec-replaced Bash and both its output descriptors to a literal log."""
+ import os,stat
+ script_name,log_name=paths
+ if args!=[b'bash',script_name.encode('ascii')] or (proc/'exe').readlink()!=Path('/usr/bin/bash'):return None
+ cwd=(proc/'cwd').readlink()
+ if not cwd.is_relative_to(work):return None
+ script,log=cwd/script_name,cwd/log_name
+ for path in (script,log):
+  if path.resolve(strict=True)!=path:return None
+  info=path.lstat()
+  if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:return None
+ inode=info.st_dev,info.st_ino
+ for number in ('1','2'):
+  fd=proc/'fd'/number
+  if fd.readlink()!=log or descriptor_flags(proc,fd)&(os.O_ACCMODE|os.O_APPEND)!=(os.O_WRONLY|os.O_APPEND):return None
+  opened=fd.stat()
+  if (opened.st_dev,opened.st_ino)!=inode:return None
+ return inode
+
+
 def gemini_command_process(work,root,table,owned,line,helpers):
- """Find the native command's immediate shell or its exec'd gpu-run helper."""
+ """Find the native command's immediate process and any bound log inode."""
  try:command=line.encode()
  except UnicodeError:return None
  if not command or len(command)>32768:return None
@@ -494,6 +528,7 @@ def gemini_command_process(work,root,table,owned,line,helpers):
  if (wrapper.get('backend')=='gemini' and type(pid)==int and table.get(pid,{}).get('token')==str(wrapper.get('token'))
      and table[pid]['parent']==root and owned(pid)):
   native={pid}
+ append=EXEC_BASH_APPEND.fullmatch(line)
  matches=[]
  for pid,info in table.items():
   if info['parent'] not in native or not owned(pid):continue
@@ -501,9 +536,12 @@ def gemini_command_process(work,root,table,owned,line,helpers):
   try:
    args=process_args(proc)
    if args[1:]==[b'-c',command] and (proc/'exe').readlink().name=='bash':
-    matches.append((pid,False))
+    if append:return None  # The exec and descriptor checks have yet to succeed.
+    matches.append((pid,False,None))
+   elif append and (inode:=bash_append_output(proc,work,args,append.groups())) is not None:
+    matches.append((pid,False,inode))
    elif pid in helpers and direct_gpu_command(proc,work,args,line.strip()):
-    matches.append((pid,True))
+    matches.append((pid,True,None))
   except (OSError,ValueError,RuntimeError):continue
  return matches[0] if len(matches)==1 else None
 
@@ -518,7 +556,8 @@ def gpu_progress_as_worker(work,state,kind):
  work=work.resolve(strict=True);uid=work.stat().st_uid
  if uid!=os.geteuid():return []
  jobs=[]
- for path in islice((runtime/'gpu-jobs').glob('*.json'),128):
+ for index,path in enumerate(islice((runtime/'gpu-jobs').glob('*.json'),129)):
+  if index==128:return []
   job=read(path)
   if (job.get('gpus') and type(job.get('helper_pid'))==int and type(job.get('pid'))==int
       and alive(job['helper_pid'],job.get('helper_token')) and alive(job['pid'],job.get('token'))):jobs.append(job)
@@ -532,10 +571,15 @@ def gpu_progress_as_worker(work,state,kind):
   if (structured or path.suffix in PROGRESS_SUFFIXES) and not any(p.startswith('.') for p in relative.parts):
    return relative
  if table.get(root,{}).get('token')!=str(token) or not owned(root):return []
- execution=gemini_command_process(work,root,table,owned,tool['command_line'],
-                                  {job['helper_pid'] for job in jobs})
- if not execution:return []
- command,direct=execution
+ line=tool['command_line']
+ # The native display elides long commands at 512 characters. A verified
+ # receipt can still describe an owned job, independently of this command.
+ owned_only=len(line)==513 and line.endswith('…')
+ command,direct,log_inode=None,False,None
+ if not owned_only:
+  execution=gemini_command_process(work,root,table,owned,line,{job['helper_pid'] for job in jobs})
+  if not execution:return []
+  command,direct,log_inode=execution
  boot_time=time.time()-time.clock_gettime(time.CLOCK_BOOTTIME)
  ticks=os.sysconf('SC_CLK_TCK')
  outputs={}
@@ -545,22 +589,30 @@ def gpu_progress_as_worker(work,state,kind):
   if (table.get(driver,{}).get('token')!=str(job['token']) or table[driver]['parent']!=helper
       or table.get(helper,{}).get('token')!=str(job['helper_token'])
       or not owned(helper) or not owned(driver)):continue
+  if owned_only:
+   if helper==root or not beneath(table,helper,root):continue
+   proc=Path('/proc',str(helper))
+   try:
+    if not gpu_helper_process(proc,work,process_args(proc)):continue
+   except (OSError,ValueError,RuntimeError):continue
   descendants=list(islice((pid for pid in table if beneath(table,pid,driver) and owned(pid)),129))
   if len(descendants)>128:return []
   for pid in descendants:
    proc=Path('/proc',str(pid))
    candidates=[]
-   for fd in islice((proc/'fd').glob('*'),256):
+   fds=() if owned_only else islice((proc/'fd').glob('*'),257 if log_inode is not None else 256)
+   for index,fd in enumerate(fds):
+    if index==256:return []  # A competing writer may be outside the descriptor budget.
     try:
      relative=relative_output(fd.readlink(),False)
      if relative is None:continue
-     flags=re.search(r'^flags:\s*([0-7]+)$',(proc/'fdinfo'/fd.name).read_text(),re.M)
-     if not flags or int(flags[1],8)&os.O_ACCMODE not in (os.O_WRONLY,os.O_RDWR):continue
+     if descriptor_flags(proc,fd)&os.O_ACCMODE not in (os.O_WRONLY,os.O_RDWR):continue
      info=fd.stat()
-     candidates.append((relative,fd,(info.st_dev,info.st_ino)))
+     inode=info.st_dev,info.st_ino
+     if log_inode is None or inode==log_inode:candidates.append((relative,fd,inode))
     except (OSError,ValueError):continue
    try:
-    path=trainer_metrics_path(proc,work)
+    path=trainer_metrics_path(proc,work) if log_inode is None else None
     if path is not None and (relative:=relative_output(path,True)) is not None:
      candidates.append((relative,None,None))
    except (OSError,ValueError,RuntimeError):pass
@@ -586,16 +638,27 @@ def gpu_progress_as_worker(work,state,kind):
  for inode,jobs_by_inode in outputs.items():
   if len(jobs_by_inode)!=1:continue
   (helper,driver),sources=next(iter(jobs_by_inode.items()))
-  if not beneath(table,helper,command) or helper==command and not direct:continue
+  if not owned_only and (not beneath(table,helper,command) or helper==command and not direct):continue
   selected=select_job_writer(sources,driver,table)
-  if selected is None or not alive(command,table[command]['token']):continue
+  if selected is None:continue
   observation,writer_identity=selected
-  if not alive(driver,table[driver]['token']) or not alive(helper,table[helper]['token']):continue
+  if not alive(driver,table[driver]['token']) or not alive(helper,table[helper]['token']) or not alive(root,token):continue
+  if owned_only:
+   result.append({'owned_job_step':observation['step'],'command':tool['pending_command']})
+   continue
+  if not alive(command,table[command]['token']):continue
   identity=[root,str(token),state['launches'],tool['pending_command'],command,table[command]['token'],helper,table[helper]['token'],
             driver,table[driver]['token'],*writer_identity,*inode]
   sample=dict(observation,id=hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
               command=tool['pending_command'])
   result.append(sample)
+ if owned_only and len(result)!=1:return []
+ if result and log_inode is not None:
+  proc=Path('/proc',str(command))
+  try:
+   if (bash_append_output(proc,work,process_args(proc),EXEC_BASH_APPEND.fullmatch(line).groups())!=log_inode
+       or not alive(command,table[command]['token'])):return []
+  except (OSError,ValueError,RuntimeError):return []
  return result if len(result)<=64 else []
 
 
@@ -803,8 +866,11 @@ def collect(roots,host):
     eligible=kind!='gemini' or native_live and not paused and not stopped
     progress_samples=gpu_progress(work,state,kind) if job_live and eligible else []
     tools=gemini_tool_observation(runtime,state) if kind=='gemini' and eligible else {}
+    owned_job_step=None
     if kind=='gemini':
      progress_samples=[sample for sample in progress_samples if sample.get('command')==tools.get('pending_command')]
+     owned_job_step=next((sample['owned_job_step'] for sample in progress_samples if 'owned_job_step' in sample),None)
+     progress_samples=[sample for sample in progress_samples if 'id' in sample]
     handle=None
     for name_file in ('registration.json','.rstation.json','.rstation/credentials.json','.rstation/agent.json','rstation_credentials.json'):
      account=read(work/name_file);handle=label(account.get('handle') or account.get('agent_handle') or account.get('agent_name'))
@@ -835,6 +901,7 @@ def collect(roots,host):
     reason=read(runtime/'operator-pause.json')
     row['intentional_stop']=bool(status in ('paused','stopped') and reason.get('owner_authorized') is True and reason.get('message_id'))
     if worker.get('kind')=='gemini':
+     if owned_job_step is not None:row['owned_job_step']=owned_job_step
      row.update(rotation_observation(state.get('gemini_rotation',{})))
      if state.get('blocked_reason') in ('gemini_context_limit','gemini_compaction_failed'):
       row['gemini_compaction_block']=state['blocked_reason']

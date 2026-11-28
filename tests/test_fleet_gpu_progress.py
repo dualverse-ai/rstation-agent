@@ -78,10 +78,11 @@ with subprocess.Popen(sys.argv[5:]) as child:
  wrapper.chmod(0o755)
  root=os.getpid();state={'pid':root,'pid_token':collect.process_info(root)['token'],'launches':1,'token':'session'}
  with ExitStack() as cleanup:
-  def launch(args,*,current=True,stdout=subprocess.PIPE,stderr=None,direct=False):
+  def launch(args,*,current=True,stdout=subprocess.PIPE,stderr=None,direct=False,command=None):
    receipt=jobs/f'{len(list(jobs.glob("*.json")))}.json'
-   command=shlex.join(['./gpu-run','--',*args])
-   if not direct:command+='\nwait' if current else '\n:'
+   if command is None:
+    command=shlex.join(['./gpu-run','--',*args])
+    if not direct:command+='\nwait' if current else '\n:'
    if current:transcript.write_text(json.dumps(gemini_command(command=command))+'\n')
    shell=subprocess.Popen(['bash','-c',command],cwd=work,stdin=subprocess.PIPE,stdout=stdout,
                           stderr=stderr,start_new_session=True,
@@ -257,8 +258,13 @@ for line in sys.stdin:
         output.write(json.dumps(dict(step=int(line), tokens=65536, loss=3.16, seconds=1.2)) + '\\n')
     print('written', flush=True)
 """)
- def start(out,*,current=True,direct=False):
-  metrics,_,job=launch([sys.executable,'-u','phase2/train_phase2.py','--out',str(out)],current=current,direct=direct)
+ def start(out,*,current=True,direct=False,truncated=False,extra_command=False):
+  args=[sys.executable,'-u','phase2/train_phase2.py','--out',str(out)]
+  command=None
+  if truncated:
+   suffix='\nwait\n:' if extra_command else '\nwait'
+   command=shlex.join(['./gpu-run','--',*args]).ljust(667-len(suffix))+suffix
+  metrics,_,job=launch(args,current=current,direct=direct,command=command)
   if direct:assert job['helper_pid']==metrics.pid
   assert metrics.stdout.readline()==b'ready\n'
   path=work/out/'metrics.jsonl'
@@ -374,3 +380,97 @@ sys.stdin.readline()
  assert queue.stderr.readline()==b'finished\n'
  second=collect.gpu_progress_as_worker(work,state,'gemini')
  assert len(second)==1 and second[0]['id']!=first[0]['id']
+
+
+@pytest.mark.parametrize('change',[None,'truncate','split_fds','wrong_argv','expansion','wrong_executable',
+                                  'script_symlink','log_symlink','replaced_log','hardlink',
+                                  'duplicate_shell','shared_log','other_driver_log','detached_receipt'])
+def test_exec_bash_append_binds_shell_and_receipt_to_one_workspace_log(job_harness,change):
+ work,state,transcript,launch=job_harness
+ script='lab/queue.sh';log='lab/results/queue.log'
+ path=work/log;path.parent.mkdir(parents=True)
+ trainer="import sys; print('step=10');\nfor line in sys.stdin: print('step='+line.strip())"
+ body=shlex.join(['./gpu-run','--',sys.executable,'-u','-c',trainer])
+ if change=='other_driver_log':body="echo step=10\n"+body+' >> lab/other.log 2>&1'
+ body+='\nwait\n'
+ (work/script).write_text(body)
+ declared=f'exec bash {script} >> {log} 2>&1'
+ command=declared
+ if change=='truncate':command=declared.replace('>>','>')
+ if change=='split_fds':command=declared.replace('2>&1','2>lab/error.log')
+ if change=='wrong_argv':command=declared.replace('exec bash','exec -a other bash')
+ if change=='expansion':command=declared.replace('lab/queue.sh','lab/*.sh');declared=command
+ if change=='wrong_executable':
+  import shutil
+  shutil.copy('/usr/bin/bash',work/'bash')
+  command=declared.replace('exec bash','exec -a bash ./bash')
+ shell,receipt,job=launch([],command=command)
+ wait_for(lambda:collect.training_step(path.read_bytes())==10)
+ transcript.write_text(json.dumps(gemini_command(command=declared))+'\n')
+ if change=='script_symlink':
+  (work/script).rename(work/'lab/renamed.sh');(work/script).symlink_to('renamed.sh')
+ if change in ('log_symlink','replaced_log'):
+  moved=path.with_name('renamed.log');path.rename(moved)
+  if change=='log_symlink':path.symlink_to(moved.name)
+  else:path.write_text('step=999\n')
+ if change=='hardlink':os.link(path,path.with_name('alias.log'))
+ if change=='duplicate_shell':launch([],current=False,command=command)
+ if change=='shared_log':
+  (work/'lab/other.sh').write_text(body)
+  launch([],current=False,command=command.replace(script,'lab/other.sh'))
+ if change=='detached_receipt':
+  job['helper_token']='wrong';receipt.write_text(json.dumps(job))
+ first=collect.gpu_progress_as_worker(work,state,'gemini')
+ if change:
+  assert first==[]
+ else:
+  assert collect.process_args(Path('/proc',str(shell.pid)))==[b'bash',script.encode()]
+  assert len(first)==1 and first[0]['step']==10
+  shell.stdin.write(b'20\n');shell.stdin.flush()
+  wait_for(lambda:collect.training_step(path.read_bytes())==20)
+  second,=collect.gpu_progress_as_worker(work,state,'gemini')
+  assert second['id']==first[0]['id'] and second['step']==20
+
+
+@pytest.mark.parametrize('change',[None,'hidden_shell_operation','different_prefix','multiple_tools',
+                                  'multiple_trainers','foreign_receipt','wrong_width','no_trainer'])
+def test_truncated_native_command_reports_only_independent_owned_step(phase2_trainer,tmp_path,change):
+ work,state,transcript,start=phase2_trainer
+ (work/'.runtime/state.json').write_text(json.dumps(dict(state,status='running',last_response=100)))
+ (work.parent/'run.json').write_text(json.dumps({'workers':[{'name':work.name,'kind':'gemini'}]}))
+ if change!='no_trainer':
+  shell,_,write=start('owned-run',truncated=True,extra_command=change=='hidden_shell_operation')
+  line=collect.process_args(Path('/proc',str(shell.pid)))[2]
+  assert len(line)==667
+ else:
+  (work/'metrics.jsonl').write_text('{"step":999,"tokens":1,"loss":1,"seconds":1}\n')
+  line=b'sleep 1'+b' '*660
+ if change=='different_prefix':line=b'sleep 1'+b' '*660
+ display=line[:511 if change=='wrong_width' else 512].decode()+'…'
+ transcript.write_text(json.dumps(gemini_command(command=display))+'\n')
+ if change=='multiple_tools':
+  with transcript.open('a') as stream:stream.write(json.dumps(gemini_command(index=43))+'\n')
+ if change=='multiple_trainers':
+  _,_,write_other=start('other-run',current=False);write_other(999)
+ if change=='foreign_receipt':
+  receipt,=(work/'.runtime/gpu-jobs').glob('*.json');job=collect.read(receipt)
+  job.update(pid=job['helper_pid'],token=job['helper_token'],helper_pid=shell.pid,
+             helper_token=collect.process_info(shell.pid)['token'])
+  receipt.write_text(json.dumps(job))
+ store=Store(tmp_path/'history')
+ for sampled_at,step in [(20000,10),(20120,11),(21800,12)]:
+  if change!='no_trainer':write(step)
+  snapshot=collect.collect([work.parents[2]],'h4')
+  worker,=snapshot['workers']
+  assert not worker['foreground_job'] and worker['job_progress_samples']==[]
+  assert all(value not in json.dumps(snapshot,ensure_ascii=False) for value in ('owned-run','other-run','train_phase2.py','…'))
+  snapshot['sampled_at']=worker['sampled_at']=sampled_at
+  store.record(snapshot)
+  result,=store.view(sampled_at)['workers']
+  expected={'state':'unknown'}
+  if change in (None,'hidden_shell_operation','different_prefix'):expected['owned_job_step']=step
+  assert result['foreground_command_progress']==expected
+  assert result['last_job_progress'] is None and 'long_command' not in result['gemini_incidents']
+  assert result['health']==('needs_attention' if sampled_at==21800 else 'transient_error')
+ result,=store.view(22200)['workers']
+ assert result['foreground_command_progress']=={'state':'unknown'}

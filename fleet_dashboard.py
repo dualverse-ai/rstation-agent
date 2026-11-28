@@ -102,6 +102,9 @@ def with_job_progress(row,previous,now):
  result['foreground_command']=command
  if command or tools.get('ambiguous_command') or row.get('owned_job'):
   result['foreground_command_progress']={'state':'unknown'}
+ owned_step=result.pop('owned_job_step',None)
+ if command and not entries and type(owned_step)==int and owned_step>=0:
+  result['foreground_command_progress']['owned_job_step']=owned_step
  if command and entries and row.get('foreground_job'):
   measured=max(entries,key=lambda e:(e['advanced_at'] or 0,e['id']))
   last=measured['advanced_at']

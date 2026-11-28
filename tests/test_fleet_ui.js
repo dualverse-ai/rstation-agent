@@ -42,6 +42,9 @@ function verifyCommandProgress(progress,pattern){
  assert.match(dialog.text,pattern);
 }
 verifyCommandProgress({state:'unknown'},/Foreground command progress unknown/);
+verifyCommandProgress({state:'unknown',owned_job_step:11},/Foreground command progress unknown · Owned GPU job observed at step 11/);
+vm.runInContext('ageUnavailableSnapshot();render();detail()',context);
+assert.doesNotMatch(dialog.text,/Owned GPU job observed/);
 verifyCommandProgress({state:'observed',step:10,at:null},/step 10 · advancement unverified/);
 verifyCommandProgress({state:'observed',step:11,at:100000,freeze_due_at:103600},/step 11 · last advance/);
 assert.match(dialog.text,/One-hour freeze threshold · 1970-01-02T04:46:40.000Z/);

@@ -17,7 +17,7 @@ function errorText(error){return error?.category?[error.http_status,error.catego
 function commandProgress(w){
  const progress=w.foreground_command_progress;
  if(!progress)return null;
- if(progress.state==='unknown')return 'Foreground command progress unknown';
+ if(progress.state==='unknown')return 'Foreground command progress unknown'+(Number.isInteger(progress.owned_job_step)?' · Owned GPU job observed at step '+progress.owned_job_step:'');
  if(progress.state==='frozen')return 'Foreground command frozen at step '+progress.step+' · last verified advance '+new Date(progress.at*1000).toISOString();
  return 'Foreground command at step '+progress.step+(progress.at?' · last advance '+age(progress.at)+' ago':' · advancement unverified');
 }
