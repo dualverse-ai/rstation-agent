@@ -4,6 +4,13 @@ from pathlib import Path
 import pytest
 import gemini_failover as g
 
+STREAM_RESET_ERROR = (
+    'agent executor error: generating and executing: Error 400, Message: Generation ended without output. '
+    'Gateway recovery is exhausted; this turn has failed (NATIVE_STREAM_RESET: phase=read, rst=2, frames=0, received=0B)., '
+    'Status: INVALID_ARGUMENT, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo '
+    'domain:gemini-app2api reason:GENERATION_FAILED]]'
+)
+
 
 class Manager:
     probe=False
@@ -80,6 +87,90 @@ def test_gemini_blocks_without_worker_control(tmp_path,diagnostic,reason):
     path.write_text(json.dumps({'event':'result','result':{'status':'ERROR','error':diagnostic}}))
     assert g.schedule(m,'w',SimpleNamespace(transcript_path=path), SimpleNamespace(category='infra_transient'))
     assert s['blocked_reason']==reason and not g.guard(m,'w')
+
+
+def test_exhausted_stream_reset_uses_transport_rotation(tmp_path, monkeypatch):
+    monkeypatch.setattr(g, 'ROOT', tmp_path)
+    monkeypatch.setattr(g.time, 'time', lambda: 1000)
+    m = Manager()
+    state = m.states['w']
+    path = tmp_path/'transcript.jsonl'
+    path.write_text(json.dumps({'event': 'result', 'result': {
+        'status': 'ERROR', 'conversation_id': 'saved', 'error': STREAM_RESET_ERROR}}))
+    session = SimpleNamespace(transcript_path=path)
+    failure = SimpleNamespace(category='infra_transient', resume_token='saved')
+    for launch, (index, next_index, delay) in enumerate(
+            [(0, 0, 10), (0, 1, 10), (1, 2, 10), (2, 0, 300)], start=1):
+        state['launches'] = launch
+        assert g.choose(state, m.routes) == index
+        g.begin(state, m.routes, index, 'carbon')
+        assert g.schedule(m, 'w', session, failure)
+        rotation = state['gemini_rotation']
+        assert rotation['observations'][rotation['key']]['http_status'] == 400
+        assert rotation['await_idle'] and g.choose(state, m.routes) == next_index
+        assert state['status'] == 'retrying' and state['token'] == 'saved'
+        assert state['next'] == 1000 + delay
+    assert rotation['exhausted']
+
+
+@pytest.mark.parametrize(('result', 'reason'), [
+    ({'status': 'SUCCESS'}, 'gemini_unclassified_failure'),
+    ({'conversation_id': None}, 'gemini_unclassified_failure'),
+    ({'conversation_id': ''}, 'session_identity_conflict'),
+    ({'conversation_id': 'other'}, 'session_identity_conflict'),
+    ({'error': 'Error 400: malformed field'}, 'gemini_unclassified_failure'),
+    ({'error': STREAM_RESET_ERROR.replace('frames=0', 'frames=1')}, 'gemini_unclassified_failure'),
+    ({'error': 'Error 400', 'response': STREAM_RESET_ERROR}, 'gemini_unclassified_failure'),
+])
+def test_exhausted_stream_reset_requires_exact_native_error(tmp_path, result, reason):
+    m = Manager()
+    state = m.states['w']
+    g.begin(state, m.routes, 0, 'carbon')
+    event = dict(status='ERROR', conversation_id='saved', error=STREAM_RESET_ERROR)
+    event.update(result)
+    path = tmp_path/'transcript.jsonl'
+    path.write_text(json.dumps({'event': 'result', 'result': event}))
+    assert g.schedule(m, 'w', SimpleNamespace(transcript_path=path),
+                      SimpleNamespace(category='infra_transient', resume_token='saved'))
+    assert state['blocked_reason'] == reason
+    assert 'observations' not in state['gemini_rotation']
+
+
+@pytest.mark.parametrize('condition', ['idle', 'jobs', 'hold', 'active', 'protected', 'wrong_sid'])
+def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, condition):
+    import worker_control
+
+    monkeypatch.setattr(g, 'ROOT', tmp_path)
+    monkeypatch.setattr(worker_control, 'has_jobs', lambda work: condition == 'jobs')
+    m = Manager()
+    m.run = tmp_path
+    state = m.states['w']
+    state.pop('worker_control')
+    state.update(launches=1, status='blocked', blocked_reason='gemini_unclassified_failure')
+    g.begin(state, m.routes, 0, 'carbon')
+    path = g.latest_launch(m, 'w').transcript_path
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({'event': 'result', 'result': {
+        'status': 'ERROR', 'conversation_id': 'other' if condition == 'wrong_sid' else 'saved',
+        'error': STREAM_RESET_ERROR}}))
+    if condition == 'hold':
+        state['worker_control_hold'] = {'session_id': 'saved', 'failure_category': 'owner_hold'}
+    elif condition == 'active':
+        m.active_sessions['w'] = object()
+    elif condition == 'protected':
+        state['blocked_reason'] = 'model_refusal'
+
+    assert g.guard(m, 'w') == (condition == 'idle')
+    if condition in ('idle', 'jobs'):
+        rotation = state['gemini_rotation']
+        assert rotation.get('await_idle', False) == (condition == 'jobs')
+        assert state['status'] == 'retrying' and state['token'] == 'saved'
+        assert state['retry_total'] == 1 and rotation['scheduled_launch'] == 1
+        assert g.choose(state, m.routes) == 0
+        monkeypatch.setattr(worker_control, 'has_jobs', lambda work: False)
+        assert g.guard(m, 'w') and state['retry_total'] == 1
+    else:
+        assert state['status'] == 'blocked' and 'retry_total' not in state
 
 
 def test_backup_native_file_read_after_primary_503_and_restart(tmp_path, monkeypatch):

@@ -13,6 +13,17 @@ HTTP_STATUS = re.compile(r'(?:\bhttp(?:/\d(?:\.\d)?)?\s+|\berror\s*:?\s*|\bstatu
 REFUSAL = re.compile(r'\b(refus(?:al|ed)|safety|safeguard|prohibited|permission.denied|policy violation|blocklist)\b', re.I)
 CONTEXT = re.compile(r'prompt (?:is )?too long|exceeds (?:the )?model.{0,90}context window|input token count.{0,60}exceeds', re.I)
 TRANSPORT = re.compile(r'\b(?:timed? ?out|deadline exceeded|connection (?:refused|reset)|unexpected eof|bad gateway|upstream unavailable|provider unavailable|service unavailable|resource.exhausted)\b', re.I)
+EXHAUSTED_STREAM_RESET = (
+    'agent executor error: generating and executing: Error 400, Message: Generation ended without output. '
+    'Gateway recovery is exhausted; this turn has failed (NATIVE_STREAM_RESET: phase=read, rst=2, frames=0, received=0B)., '
+    'Status: INVALID_ARGUMENT, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo '
+    'domain:gemini-app2api reason:GENERATION_FAILED]]'
+)
+
+
+def exhausted_stream_reset(result, sid):
+    return (bool(sid) and result.get('conversation_id') == sid
+            and result.get('status') == 'ERROR' and result.get('error') == EXHAUSTED_STREAM_RESET)
 
 
 def invalid_tool_result(result):
@@ -226,7 +237,9 @@ def guard(manager, name):
             and rotation.get('scheduled_launch') != state.get('launches')):
         session = latest_launch(manager, name)
         result = native_result(session)
-        if result.get('conversation_id') == sid and (invalid_tool_result(result) or model_unavailable(result, rotation['model'])):
+        if result.get('conversation_id') == sid and (
+                invalid_tool_result(result) or model_unavailable(result, rotation['model'])
+                or exhausted_stream_reset(result, sid)):
             state.pop('blocked_reason')
             if adoption.get('failure_category') == 'gemini_unclassified_failure':
                 adoption.update(status='pending')
@@ -329,7 +342,8 @@ def schedule(manager, name, session, failure):
             r'api.key (?:not valid|invalid|expired)|invalid api.key|unauthenticated', error, re.I))
         incompatible = invalid_tool_result(result) or model_unavailable(result, rotation['model'])
         outage = (incompatible or credential_failed or failure.category == 'provider_unavailable' or http in (408, 429)
-                  or http is not None and 500 <= http <= 599 or TRANSPORT.search(error))
+                  or http is not None and 500 <= http <= 599 or TRANSPORT.search(error)
+                  or exhausted_stream_reset(result, sid))
         interrupted = (failure.category == 'infra_transient' and (
             error.strip().lower() == 'interrupted' or result.get('watchdog_interruption') or
             not error and not http and (getattr(session, 'transcript_idle_timeout_triggered', False)
