@@ -13,6 +13,29 @@ import threading
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from antigravity import NEON_XHIGH
+
+
+def neon_xhigh_request(path, body):
+    """Restore native XHIGH on Neon generation requests with a capacity override."""
+    if not re.fullmatch(r'/v1(?:beta)?/models/gemini-4-neon:(?:streamGenerateContent|generateContent)',
+                        urlsplit(path).path):
+        return body
+    try:
+        request = json.loads(body)
+    except (ValueError, UnicodeError):
+        return body
+    if not isinstance(request, dict):
+        return body
+    generation = request.get('generationConfig')
+    if not isinstance(generation, dict):
+        return body
+    thinking = generation.get('thinkingConfig')
+    if not isinstance(thinking, dict):
+        return body
+    thinking.pop('thinkingBudget', None)
+    thinking['thinkingLevel'] = 'XHIGH'
+    return json.dumps(request, ensure_ascii=False).encode()
 
 
 class SSEComments:
@@ -88,8 +111,10 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class GeminiStream:
-    def __init__(self, base_url, *, transform_body=None):
+    def __init__(self, base_url, *, transform_body=None, neon_xhigh=False, normalize_sse=True):
         self.transform_body = transform_body
+        self.neon_xhigh = neon_xhigh
+        self.normalize_sse = normalize_sse
         parsed = urlsplit(base_url)
         if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
                 or parsed.username or parsed.password or parsed.query or parsed.fragment):
@@ -134,6 +159,8 @@ class GeminiStream:
                     except (ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError):
                         self.send_error(400, 'Invalid compaction request')
                         return
+                if bridge.neon_xhigh:
+                    body = neon_xhigh_request(self.path[len(bridge.prefix):], body)
                 excluded = {'host', 'connection', 'content-length', 'accept-encoding',
                             'transfer-encoding', 'proxy-authorization'}
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in excluded}
@@ -153,7 +180,7 @@ class GeminiStream:
                     except HTTPError as error:
                         response = error  # Preserve HTTP failures for native retries.
                     with response:
-                        sse = (200 <= response.status < 300
+                        sse = (bridge.normalize_sse and 200 <= response.status < 300
                                and response.headers.get_content_type() == 'text/event-stream'
                                and response.headers.get('Content-Encoding', 'identity') == 'identity')
                         self.send_response(response.status)
@@ -194,14 +221,81 @@ class GeminiStream:
 
 
 @contextmanager
-def native_environment(kind, config, environment):
+def native_environment(kind, config, environment, model_name=None):
     if kind != 'gemini':
         yield None
         return
     upstream = environment.get('GOOGLE_GEMINI_BASE_URL', '')
     hapi = urlsplit(upstream).hostname == 'hapiopen.cc'
-    if not hapi and not config.get('gemini_sse_compat', False):
+    compat = hapi or config.get('gemini_sse_compat', False)
+    neon = model_name == NEON_XHIGH
+    if not compat and not neon:
         yield None  # Inherit exactly the original environment when disabled.
         return
-    with GeminiStream(upstream, transform_body=tool_result_roles if hapi else None) as bridge:
+    with GeminiStream(upstream, transform_body=tool_result_roles if hapi else None,
+                      neon_xhigh=neon, normalize_sse=compat) as bridge:
         yield dict(environment, GOOGLE_GEMINI_BASE_URL=bridge.url)
+
+
+def wrap_neon_launch(launch, model_name):
+    """Use the same transport for native one-shot launches and council advisers."""
+    if model_name != NEON_XHIGH:
+        return launch
+    from dataclasses import replace
+    from pathlib import Path
+    import sys
+    return replace(launch, command=[sys.executable, str(Path(__file__).resolve()), *launch.command])
+
+
+def run_neon_native(command):
+    import os
+    from pathlib import Path
+    import signal
+    import subprocess
+    import time
+    from common import pid_token, save
+
+    with native_environment('gemini', {}, os.environ, NEON_XHIGH) as environment:
+        child = None
+        pending_signal = None
+        stop_deadline = None
+
+        def terminate(signum, _frame):
+            nonlocal pending_signal, stop_deadline
+            pending_signal = signum
+            if stop_deadline is None:
+                stop_deadline = time.monotonic() + 5
+            if child is not None:
+                child.send_signal(signum)
+
+        signal.signal(signal.SIGTERM, terminate)
+        signal.signal(signal.SIGINT, terminate)
+        child = subprocess.Popen(command, env=environment)
+        try:
+            save(Path.cwd() / '.runtime/live_input.json',
+                 dict(pid=child.pid, token=pid_token(child.pid), backend='gemini'))
+            if pending_signal is not None:
+                child.send_signal(pending_signal)
+            while True:
+                try:
+                    code = child.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    if stop_deadline is not None and time.monotonic() >= stop_deadline:
+                        child.kill()
+                        code = child.wait()
+                        break
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        return code if code >= 0 else 128 - code
+
+
+if __name__ == '__main__':
+    import sys
+    raise SystemExit(run_neon_native(sys.argv[1:]))

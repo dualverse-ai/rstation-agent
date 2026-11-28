@@ -1,10 +1,14 @@
+from dataclasses import dataclass
 import http.server
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -14,6 +18,104 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gemini_stream import GeminiStream, SSEComments, native_environment
 from antigravity import prepare_profile
+
+
+@pytest.mark.parametrize('model', ['gemini-4-neon-xhigh', 'gemini-4-neon', 'gemini-api://gemini-4-neon-xhigh'])
+def test_neon_wire_scope(upstream, model):
+    payload = b'{"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingBudget":-1}}}'
+    with native_environment('gemini', {'gemini_sse_compat': True},
+                            {'GOOGLE_GEMINI_BASE_URL': upstream.url}, model) as env:
+        for target in ('gemini-4-neon', 'gemini-3.8-flash', 'gemini-4-carbon'):
+            path = '/v1beta/models/' + target + ':streamGenerateContent?alt=sse'
+            with urlopen(Request(env['GOOGLE_GEMINI_BASE_URL'] + path, payload)) as response:
+                response.read()
+            body = upstream.calls[-1][1]
+            if model == 'gemini-4-neon-xhigh' and target == 'gemini-4-neon':
+                assert json.loads(body)['generationConfig']['thinkingConfig'] == {
+                    'includeThoughts': True, 'thinkingLevel': 'XHIGH'}
+            else:
+                assert body == payload
+
+
+@pytest.mark.skipif(not os.environ.get('RSTATION_TEST_ANTIGRAVITY_BIN'), reason='Native CLI opt-in')
+def test_native_neon_capacity_and_xhigh_on_resume(tmp_path, upstream):
+    from antigravity import AntigravityResume, NEON_XHIGH, refresh_context_budget
+    from common import save
+    from gemini_stream import wrap_neon_launch
+    work = tmp_path / 'gemini_1'
+    prepare_profile(work, True, NEON_XHIGH, 300000)
+    save(tmp_path / 'run.json', {'gemini_context_tokens': 300000})
+    def reply(path, body):
+        data = {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'Mock reply'}]},
+                                'finishReason': 'STOP'}],
+                'usageMetadata': {'promptTokenCount': 100, 'candidatesTokenCount': 2}}
+        return 200, {'Content-Type': 'text/event-stream'}, [b'data: ' + json.dumps(data).encode() + b'\n\n']
+    upstream.reply = reply
+    proxy = 'http://127.0.0.1:1'
+    env = dict(PATH=os.defpath, HOME=str(work / '.home'), GEMINI_API_KEY='mock-only',
+               GOOGLE_GEMINI_BASE_URL=upstream.url, NO_PROXY='127.0.0.1,localhost',
+               HTTP_PROXY=proxy, HTTPS_PROXY=proxy, ALL_PROXY=proxy)
+    backend = AntigravityResume()
+    kwargs = dict(executable=os.environ['RSTATION_TEST_ANTIGRAVITY_BIN'], run_dir=str(work),
+                  model_name=NEON_XHIGH, prompt='Reply briefly.')
+    sid = None
+    evidence = []
+    for _ in range(2):
+        refresh_context_budget(work, NEON_XHIGH)
+        launch = backend.prepare_resume_launch(resume_token=sid, **kwargs) if sid else backend.prepare_launch(**kwargs)
+        assert launch.command[launch.command.index('--model') + 1] == NEON_XHIGH
+        launch = wrap_neon_launch(launch, NEON_XHIGH)
+        first_request = len(upstream.calls)
+        logs = work / '.home/.gemini/antigravity-cli/log'
+        old_sizes = {path: path.stat().st_size for path in logs.glob('*.log')}
+        turn = subprocess.run(launch.command, cwd=work, env=env, capture_output=True, text=True, timeout=40)
+        results = [e['result'] for e in map(json.loads, turn.stdout.splitlines()) if e.get('event') == 'result']
+        assert turn.returncode == 0 and results[-1]['status'] == 'SUCCESS', turn.stderr
+        assert not sid or results[-1]['conversation_id'] == sid
+        new_logs = b'\n'.join(path.read_bytes()[old_sizes.get(path, 0):] for path in logs.glob('*.log'))
+        assert re.search(rb'\bmax_tokens:\s*300000\b', new_logs)
+        neon = [json.loads(body) for path, body, _ in upstream.calls[first_request:] if '/gemini-4-neon:' in path]
+        assert neon
+        for body in neon:
+            assert body['generationConfig']['thinkingConfig'] == {'includeThoughts': True, 'thinkingLevel': 'XHIGH'}
+        evidence.append({'turn': 'resume' if sid else 'launch', 'selector': NEON_XHIGH,
+                         'native_max_tokens': 300000, 'thinking_level': 'XHIGH',
+                         'neon_requests': len(neon), 'same_conversation': True if sid else None})
+        sid = results[-1]['conversation_id']
+    print(json.dumps(evidence))
+
+
+def test_one_shot_forwards_termination_to_native(tmp_path, upstream):
+    from common import alive, read
+    from gemini_stream import wrap_neon_launch
+    script = tmp_path / 'native.py'
+    script.write_text(
+        'import pathlib, signal, time\n'
+        'signal.signal(signal.SIGTERM, lambda *_: exit(23))\n'
+        'pathlib.Path("ready").touch()\n'
+        'while True: time.sleep(.1)\n'
+    )
+    @dataclass
+    class Launch:
+        command: list[str]
+
+    launch = wrap_neon_launch(Launch([sys.executable, str(script)]), 'gemini-4-neon-xhigh')
+    env = dict(os.environ, GOOGLE_GEMINI_BASE_URL=upstream.url)
+    child = subprocess.Popen(launch.command, cwd=tmp_path, env=env, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 5
+        receipt = tmp_path / '.runtime/live_input.json'
+        while time.monotonic() < deadline and not (receipt.exists() and (tmp_path / 'ready').exists()):
+            time.sleep(.02)
+        native = read(receipt)
+        assert alive(native['pid'], native['token'])
+        child.terminate()
+        assert child.wait(timeout=6) == 23
+        assert not alive(native['pid'], native['token'])
+    finally:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
 
 
 @pytest.mark.parametrize('width', [1, 2, 3, 17, 4096])

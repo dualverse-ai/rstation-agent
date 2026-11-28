@@ -14,6 +14,7 @@ import uuid
 
 from common import lock, read, save
 from gemini_stream import GeminiStream
+from antigravity import NEON_XHIGH
 
 
 def note_excerpt(path):
@@ -116,6 +117,8 @@ def compact_once(work, sid, command, env, launch):
             try:
                 args = list(command)
                 if (str(uuid.UUID(sid)) != sid or args.count('--conversation') != 1
+                        or args.count('--model') != 1 or args.index('--model') + 1 >= len(args)
+                        or args[args.index('--model') + 1].startswith('--')
                         or args[args.index('--conversation') + 1] != sid
                         or Path(env['HOME']).resolve() != (work / '.home').resolve()):
                     raise ValueError('Conversation identity mismatch')
@@ -127,7 +130,8 @@ def compact_once(work, sid, command, env, launch):
                 record.update(backup=backup.name, original_last_step=last_step)
                 save(receipt, record)
                 with GeminiStream(env['GOOGLE_GEMINI_BASE_URL'],
-                                  transform_body=lambda raw: summary_body(raw, work)) as bridge:
+                                  transform_body=lambda raw: summary_body(raw, work),
+                                  neon_xhigh=args[args.index('--model') + 1] == NEON_XHIGH) as bridge:
                     with tempfile.TemporaryFile(dir=folder) as transcript:
                         subprocess.run(args, cwd=work, env=dict(env, GOOGLE_GEMINI_BASE_URL=bridge.url),
                                        stdin=subprocess.DEVNULL, stdout=transcript, stderr=subprocess.DEVNULL,

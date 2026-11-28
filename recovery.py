@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import shutil
 import tempfile
 import sys
-from antigravity import AntigravityResume, prepare_profile, completed_turn, provider_account_error
+from antigravity import AntigravityResume, prepare_profile, completed_turn, provider_account_error, validate_context_budget
 
 from common import ROOT, read, save, initial_prompt, pid_token, alive, workspace_bytes, url
 from proxy import Router
@@ -352,8 +352,7 @@ class ResearchManager(CliJobManager):
             # other researchers or their experiments in this running controller.
             context_tokens=int(read(self.run/"run.json",{}).get("gemini_context_tokens",
                                self.config.get("gemini_context_tokens",500000)))
-            if context_tokens<=65536:
-                raise ValueError("Context must exceed Gemini's 65,536-token output reserve.")
+            validate_context_budget(context_tokens)
             from council import enabled
             current_config=read(self.run/"run.json",self.config)
             current_worker=next((v for v in current_config.get('workers',[]) if v['name']==w['name']),w)
@@ -473,6 +472,9 @@ class ResearchManager(CliJobManager):
                      "--model",spec.model_name,"--conversation",decision.resume_token or "",
                      "--",*prepared.command]
             prepared=replace(prepared,command=command,stdin_text=None)
+        elif spec.backend == "gemini":
+            from gemini_stream import wrap_neon_launch
+            prepared = wrap_neon_launch(prepared, spec.model_name)
         compact_sid = spec.env.get("RSTATION_CLAUDE_COMPACT")
         if compact_sid and spec.backend == "claude" and compact_sid == decision.resume_token:
             prepared = replace(prepared, command=[sys.executable, str(ROOT/"claude_compaction.py"),

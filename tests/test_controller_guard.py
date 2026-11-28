@@ -24,9 +24,10 @@ def test_large_journal_defers_and_codex_symlink_is_recognized(tmp_path):
     assert not native_child({'args':['node',str(tmp_path/'experiment.js')]})
 
 
-def fixture_run(path):
-    run=path/'run';runtime=run/'claude_1/.runtime';runtime.mkdir(parents=True)
-    cfg={'workers':[{'name':'claude_1','kind':'claude'}]}
+def fixture_run(path, kind='claude'):
+    name=f'{kind}_1'
+    run=path/'run';runtime=run/name/'.runtime';runtime.mkdir(parents=True)
+    cfg={'workers':[{'name':name,'kind':kind}]}
     save(run/'run.json',cfg)
     return run,runtime,cfg
 
@@ -79,12 +80,12 @@ def test_failed_child_backoff(tmp_path):
     assert read(run/'guardian.json')['status']=='waiting'
 
 
-@pytest.mark.parametrize('protection',['none','tool','journal','unknown_journal','node_tool'])
+@pytest.mark.parametrize('protection',['none','tool','journal','unknown_journal','node_tool','forged_receipt'])
 def test_reclaim_preserves_work_and_unfreezes(tmp_path,protection):
-    run,runtime,cfg=fixture_run(tmp_path)
+    run,runtime,cfg=fixture_run(tmp_path, 'gemini' if protection=='forged_receipt' else 'claude')
     child_line=""
-    if protection in {'tool','node_tool'}:
-        args="['sleep','60']" if protection=='tool' else "['bash','-c','exec -a node sleep 60']"
+    if protection in {'tool','node_tool','forged_receipt'}:
+        args="['bash','-c','exec -a node sleep 60']" if protection=='node_tool' else "['sleep','60']"
         child_line=f"p=subprocess.Popen({args});pathlib.Path(sys.argv[1]).write_text(str(p.pid))\n"
     code='import subprocess,time,pathlib,sys\n'+child_line+'time.sleep(60)'
     p=subprocess.Popen([sys.executable,'-c',code,str(tmp_path/'child')],start_new_session=True)
@@ -94,6 +95,10 @@ def test_reclaim_preserves_work_and_unfreezes(tmp_path,protection):
             while not (tmp_path/'child').exists() and time.monotonic()<deadline:time.sleep(.01)
             assert (tmp_path/'child').exists()
         save(runtime/'state.json',dict(pid=p.pid,pid_token=pid_token(p.pid),launches=1))
+        if protection=='forged_receipt':
+            child_pid=int((tmp_path/'child').read_text())
+            assert os.getpgid(child_pid)==p.pid
+            save(runtime/'live_input.json',dict(pid=child_pid,token=pid_token(child_pid),backend='gemini'))
         launch=runtime/'launch_000001';launch.mkdir()
         if protection!='unknown_journal':
             event={'type':'assistant','message':{'content':[{'type':'tool_use','id':'a','name':'Bash'}]}} if protection=='journal' else {'type':'result','is_error':False}

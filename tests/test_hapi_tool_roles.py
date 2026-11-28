@@ -58,9 +58,9 @@ def test_only_hapi_selects_role_correction(monkeypatch):
     import gemini_stream
     selected = []
     class Bridge:
-        def __init__(self, upstream, *, transform_body=None):
+        def __init__(self, upstream, *, transform_body=None, neon_xhigh=False, normalize_sse=True):
             self.url = 'http://127.0.0.1:42/fixture'
-            selected.append((upstream, transform_body))
+            selected.append((upstream, transform_body, neon_xhigh, normalize_sse))
         def __enter__(self):
             return self
         def __exit__(self, *args):
@@ -73,4 +73,4 @@ def test_only_hapi_selects_role_correction(monkeypatch):
                                 {'GOOGLE_GEMINI_BASE_URL': route}) as env:
             assert bool(env) == expected
             if env:
-                assert selected[-1] == (route, tool_result_roles if host == 'hapiopen.cc' else None)
+                assert selected[-1] == (route, tool_result_roles if host == 'hapiopen.cc' else None, False, True)

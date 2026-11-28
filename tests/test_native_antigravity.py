@@ -162,7 +162,11 @@ def test_native_distinct_errors_then_finish_keep_conversation(tmp_path):
             else:
                 assert not fresh_errors
                 assert any(e.get('step_update',{}).get('step_type')=='finish' and e['step_update']['state']=='DONE' for e in events)
-                assert terminal['status']=='ERROR' and errors[1] in terminal['error']
+                # Older agy releases retain the previous error after a completed finish.
+                if terminal['status']=='ERROR':
+                    assert errors[1] in terminal['error']
+                else:
+                    assert terminal['status']=='SUCCESS' and not terminal.get('error')
                 assert m.states['gemini_1']['status']=='probe_ok'
         settings=json.loads((tmp_path/'gemini_1/.home/.gemini/antigravity-cli/settings.json').read_text())
         assert settings['customModelsConfig']['customModels']['gemini-api://gemini-4-argon']['maxTokens']==300000

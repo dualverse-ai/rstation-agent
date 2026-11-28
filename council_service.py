@@ -13,6 +13,7 @@ from common import ROOT, alive, lock, pid_token, read, save
 from council import Store, TERMINAL, directory
 from recovery import BACKOFF, ClaudeResume, ResearchManager, executable, routes
 from antigravity import AntigravityResume, prepare_profile
+from gemini_stream import wrap_neon_launch
 from station.workers.cli import CodexCliWorkerBackend, PreparedCliWorkerLaunch
 from station.workers.job_manager import CliJobManager, CliJobState, CliJobLaunchSpec
 from subagents import reasoning_effort
@@ -41,7 +42,7 @@ class CouncilGemini(AntigravityResume):
         # human prompt, including absolute paths in the researcher's workspace.
         command=list(launch.command)
         command[command.index('--agent')+1]='rstation-council'
-        return replace(launch,command=command)
+        return wrap_neon_launch(replace(launch,command=command), kwargs.get('model_name'))
 
 
 class CouncilCodex(CodexCliWorkerBackend):

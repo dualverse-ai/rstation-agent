@@ -27,7 +27,7 @@ def conversation(tmp_path):
         conn.execute('create table steps(idx integer primary key, step_type, status, step_payload)')
         conn.execute('insert into steps values(1,23,3,?)', (b'old saved summary',))
     env = {'HOME': str(tmp_path / '.home'), 'GOOGLE_GEMINI_BASE_URL': 'http://127.0.0.1:1'}
-    command = ['agy', '--conversation', sid, '-p', 'continue', '--print-timeout', '0']
+    command = ['agy', '--conversation', sid, '-p', 'continue', '--print-timeout', '0', '--model', 'gemini-api://gemini-4-carbon']
     return tmp_path, sid, db, command, env
 
 
@@ -81,6 +81,13 @@ def test_interrupted_and_concurrent_compaction_never_rerun(conversation, monkeyp
     assert read(folder / 'gemini-compaction.json')['status'] == 'started'
 
 
+@pytest.mark.parametrize('model_args', [[], ['--model'], ['--model', '--other'], ['--model', 'a', '--model', 'b']])
+def test_compaction_rejects_invalid_model_argument(conversation, monkeypatch, model_args):
+    work, sid, db, command, env = conversation
+    monkeypatch.setattr(compact.subprocess, 'run', lambda *a, **kw: pytest.fail('invalid command invoked'))
+    assert not compact.compact_once(work, sid, command[:-2] + model_args, env, 'model-check')
+
+
 def test_shorten_only_summary_and_skip_linked_files(tmp_path):
     (tmp_path / 'outside').write_text('unrelated workspace secret')
     (tmp_path / 'PLAN.md').symlink_to(tmp_path / 'outside')
@@ -102,7 +109,7 @@ def test_real_checkpoint_resume_and_file_read(tmp_path):
     secret = secrets.token_hex(7)
     fixture = tmp_path / 'fixture.txt'
     fixture.write_text(secret)
-    prepare_profile(tmp_path, context_tokens=300000)
+    prepare_profile(tmp_path, model_name='gemini-4-carbon', context_tokens=300000)
     (tmp_path / 'CONTINUATION.md').write_text('Run the bounded read test.')
     bodies = []
     phase = {'name': 'seed', 'tool': None}

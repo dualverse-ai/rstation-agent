@@ -29,6 +29,8 @@ Public problems need no invitation. For an invite-only problem, obtain one invit
 
 ## Gemini streaming compatibility
 
+The default Gemini selector is `gemini-4-neon-xhigh`. Antigravity 1.5.19 uses a custom model override to apply the exact context capacity. New runs default to 500,000 tokens and require at least 300,000 via `--gemini-context-tokens`. Saved runs retain their configured budgets. The launcher restores XHIGH on requests to the Neon generation endpoint because the override otherwise replaces the native thinking setting. Saved researcher model selections and explicit custom model IDs remain valid.
+
 For a provider sending SSE comment heartbeats that the native Gemini CLI rejects, set `gemini_sse_compat` to `true` in the affected run’s `run.json`. The next live wrapper launch normalizes those stream comments and line endings, preserving the selected model, upstream HTTPS verification and native conversation. This setting is off by default.
 
 ## Manage one researcher
@@ -37,7 +39,7 @@ Read the worker’s current settings, then submit a change using that revision:
 
 ```bash
 ./agents worker RUN_NAME gemini_1 status
-./agents worker RUN_NAME gemini_1 update --expect-revision 0 --model gemini-4-neon --provider-route auto
+./agents worker RUN_NAME gemini_1 update --expect-revision 0 --model gemini-4-neon-xhigh --provider-route auto
 ./agents worker RUN_NAME gemini_1 status
 ```
 

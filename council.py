@@ -10,8 +10,9 @@ import time
 import urllib.request
 
 from common import ROOT, NAME, alive, initial_prompt, lock, read, save
+from antigravity import NEON_XHIGH
 
-MODELS = {'codex': ['gpt-6-astra'], 'claude': ['claude-opus-5-5'], 'gemini': ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']}
+MODELS = {'codex': ['gpt-6-astra'], 'claude': ['claude-opus-5-5'], 'gemini': [NEON_XHIGH, 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']}
 TERMINAL = {'complete', 'failed', 'cancelled'}
 MAX_INPUT_BYTES = 2 * 1024 * 1024
 
@@ -48,8 +49,9 @@ class Store:
         policy = read(self.root/'policy.json', {})
         models = policy.get('models', {})
         choices = models.get('gemini', [])
-        if choices[:1] == ['gemini-4-carbon']:
-            models['gemini'] = ['gemini-4-neon', *(m for m in choices if m != 'gemini-4-neon')]
+        if choices in [['gemini-4-carbon', 'gemini-4-argon'],
+                       ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']]:
+            models['gemini'] = list(MODELS['gemini'])
         return policy
 
     def worker(self, name):

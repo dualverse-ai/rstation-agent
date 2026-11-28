@@ -151,7 +151,7 @@ def test_native_child_refreshes_only_configured_gemini_model_budget(tmp_path,kin
     from antigravity import prepare_profile
     work=tmp_path/'worker';w=worker(work,kind)
     w.args.model='gemini-test';w.args.conversation='saved-conversation';w.args.prompt='Continue.'
-    prepare_profile(work,model_name=w.args.model,context_tokens=131072)
+    prepare_profile(work,model_name=w.args.model,context_tokens=400000)
     profile=work/'.home/.gemini/antigravity-cli/settings.json'
     settings=read(profile);settings['telemetryEnabled']=False
     models=settings['customModelsConfig']['customModels']

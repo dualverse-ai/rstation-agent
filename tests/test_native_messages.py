@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import read, save, alive
+from antigravity import model_selector
 from main import parser, build_config, prepare_workspaces
 from recovery import ResearchManager
 from messages import Messages
@@ -145,7 +146,7 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
             def old_controller_profile(*args):
                 spec=original_build(*args)
                 settings=read(profile)
-                settings['customModelsConfig']['customModels']['gemini-api://'+config['workers'][0]['model']]['maxTokens']=131072
+                settings['customModelsConfig']['customModels'][model_selector(config['workers'][0]['model'])]['maxTokens']=131072
                 save(profile,settings)
                 return spec
             monkeypatch.setattr(manager,'_build_cli_job_launch_spec',old_controller_profile)
@@ -165,7 +166,7 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
             assert 'NEWEST_PRIORITY_SAME_INPUT' in json.dumps(calls[resumed_request])
             wait_for(manager,lambda:next(m for m in mail.list() if m['id']==fourth)['status']=='delivered')
         if kind=='gemini':
-            assert read(profile)['customModelsConfig']['customModels']['gemini-api://'+config['workers'][0]['model']]['maxTokens']==300000
+            assert read(profile)['customModelsConfig']['customModels'][model_selector(config['workers'][0]['model'])]['maxTokens']==300000
             logs=list((tmp_path/name/'.home/.gemini/antigravity-cli/log').glob('*.log'))
             assert any('max_tokens:300000' in p.read_text() or 'max_tokens: 300000' in p.read_text() for p in logs)
         if kind in {'claude','gemini'}:

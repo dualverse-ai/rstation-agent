@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from antigravity import provider_account_error
+from antigravity import NEON_XHIGH, provider_account_error
 from common import ROOT, read
 
 HTTP_STATUS = re.compile(r'(?:\bhttp(?:/\d(?:\.\d)?)?\s+|\berror\s*:?\s*|\bstatus(?:_code)?["\s:=]+)([45]\d\d)\b', re.I)
@@ -54,7 +54,7 @@ def model_unavailable(result, model):
             return False
     if status == '400':
         return message == '模型已停用，请选择其他模型'
-    requested = re.escape(model.removeprefix('gemini-api://'))
+    requested = re.escape('gemini-4-neon' if model == NEON_XHIGH else model.removeprefix('gemini-api://'))
     return bool(re.fullmatch(r'(?:model not found|(?:models/|model (?:models/)?)' + requested +
                              r' (?:is |was )?not found(?: for API version [a-z0-9]+'
                              r'(?:, or is not supported for generateContent)?(?:\. Call ListModels'

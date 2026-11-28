@@ -185,7 +185,10 @@ def test_backup_native_file_read_after_primary_503_and_restart(tmp_path, monkeyp
     monkeypatch.setattr(g,'ROOT',tmp_path)
     accounts=[]
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
+        def do_POST(self):
+            assert self.path == '/v1beta/models/gemini-4-neon:streamGenerateContent'
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            assert body['generationConfig']['thinkingConfig'] == {'thinkingLevel': 'XHIGH'}
             accounts.append(self.server.status)
             self.send_response(self.server.status)
             self.end_headers()
@@ -211,7 +214,9 @@ sid='test-saved'
 if '--conversation' in sys.argv: assert sys.argv[sys.argv.index('--conversation')+1]==sid
 emit({'event':'init','conversation_id':sid})
 try:
-    assert urllib.request.urlopen(os.environ['GOOGLE_GEMINI_BASE_URL']).read()==b'view_file'
+    url = os.environ['GOOGLE_GEMINI_BASE_URL']+'/v1beta/models/gemini-4-neon:streamGenerateContent'
+    body = b'{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}'
+    assert urllib.request.urlopen(urllib.request.Request(url, body)).read()==b'view_file'
 except urllib.error.HTTPError as exc:
     emit({'event':'result','result':{'conversation_id':sid,'status':'ERROR','error':'HTTP '+str(exc.code)}})
     sys.exit(1)

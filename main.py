@@ -18,6 +18,7 @@ from monitor import show_status, show_logs
 from common import ROOT, NAME, save, read, lock, alive, pid_token, url, problem_info, safe_environment
 from recovery import ResearchManager, routes, executable
 from subagents import check_cli_version
+from antigravity import NEON_XHIGH
 
 def positive(value):
     value=float(value)
@@ -33,7 +34,7 @@ def gpu_list(value):
 
 def gemini_context_tokens(value):
     value=int(value)
-    if value<=65536:raise argparse.ArgumentTypeError("Context must exceed Gemini's 65,536-token output reserve.")
+    if value<300000:raise argparse.ArgumentTypeError("New Gemini runs require at least 300,000 context tokens.")
     return value
 
 def run_dir(name):
@@ -312,7 +313,7 @@ def parser():
     s.add_argument("--name");s.add_argument("--codex",type=int,default=1);s.add_argument("--claude",type=int,default=1)
     s.add_argument("--codex-model",default="gpt-6.2-astra");s.add_argument("--claude-model",default="claude-opus-5-5")
     s.add_argument("--gemini",type=int,default=1)
-    s.add_argument("--gemini-model",default="gemini-4-neon")
+    s.add_argument("--gemini-model",default=NEON_XHIGH)
     s.add_argument("--gemini-context-tokens",type=gemini_context_tokens,default=500000)
     s.add_argument("--subagents",type=int,default=0,help="Concurrent assistant slots per researcher (default: 0).")
     s.add_argument('--council',action=argparse.BooleanOptionalAction,default=True,help='Research council (default: on).')

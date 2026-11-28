@@ -136,8 +136,8 @@ def test_dedicated_routes_rotate_without_station_fallback(tmp_path):
 def test_profile_tools_and_no_timeout(tmp_path):
     prepare_profile(tmp_path,False)
     settings=read(tmp_path/'.home/.gemini/antigravity-cli/settings.json')
-    assert settings['customModelsConfig']['customModels']['gemini-api://gemini-4-neon']=={
-        'modelName':'gemini-api://gemini-4-neon','maxTokens':500000}
+    assert settings['customModelsConfig']['customModels']['gemini-4-neon-xhigh']=={
+        'modelName':'gemini-4-neon-xhigh','maxTokens':500000}
     text=(tmp_path/'.home/.gemini/config/agents/rstation-researcher.md').read_text()
     assert 'search_web' in text and 'invoke_subagent' not in text and 'browser_subagent' not in text
     prepare_profile(tmp_path,True)
@@ -163,7 +163,7 @@ def test_context_budget_is_configurable_and_defaults_for_existing_runs(tmp_path)
         d=CliJobLaunchDecision('resume',1,1,'saved',1)
         m._build_cli_job_launch_spec('gemini_1','test',d,m.states['gemini_1'])
         p=tmp_path/'gemini_1/.home/.gemini/antigravity-cli/settings.json'
-        assert read(p)['customModelsConfig']['customModels']['gemini-api://gemini-4-neon']['maxTokens']==500000
+        assert read(p)['customModelsConfig']['customModels']['gemini-4-neon-xhigh']['maxTokens']==500000
     finally:m.close()
 
 
@@ -172,19 +172,19 @@ def test_running_manager_reloads_context_budget_on_same_session_resume(tmp_path)
     save(tmp_path/'run.json',c);prepare_workspaces(tmp_path,c)
     m=ResearchManager(tmp_path,c,environment(tmp_path));name='gemini_1'
     settings=tmp_path/name/'.home/.gemini/antigravity-cli/settings.json'
-    model='gemini-api://gemini-4-neon'
+    model='gemini-4-neon-xhigh'
     try:
         assert m.launch_cli_job(name);drain(m)
         assert m.states[name]['status']=='retrying'
         token=m.states[name]['token']
         assert token=='retained-gemini'
         assert read(settings)['customModelsConfig']['customModels'][model]['maxTokens']==131072
-        save(tmp_path/'run.json',{**c,'gemini_context_tokens':100000})
+        save(tmp_path/'run.json',{**c,'gemini_context_tokens':400000})
         assert m.config['gemini_context_tokens']==131072
         m.states[name]['next']=0
         assert m.launch_cli_job(name);drain(m)
         assert m.states[name]['status']=='continuing'
-        assert read(settings)['customModelsConfig']['customModels'][model]['maxTokens']==100000
+        assert read(settings)['customModelsConfig']['customModels'][model]['maxTokens']==400000
         assert m.states[name]['token']==token
         args=read(tmp_path/name/'args2.json')
         assert args[args.index('--conversation')+1]==token
@@ -204,7 +204,7 @@ def test_reloaded_context_budget_preserves_cli_output_reserve(tmp_path,context_t
 
 def test_native_context_refresh_rejects_output_reserve_without_changing_profile(tmp_path):
     from antigravity import refresh_context_budget
-    work=tmp_path/'gemini_1';prepare_profile(work,context_tokens=131072)
+    work=tmp_path/'gemini_1';prepare_profile(work,context_tokens=300000)
     path=work/'.home/.gemini/antigravity-cli/settings.json';before=read(path)
     save(tmp_path/'run.json',{'gemini_context_tokens':65536})
     with pytest.raises(ValueError,match='65,536-token output reserve'):
@@ -327,7 +327,7 @@ def test_stalled_gemini_retries_once_on_same_route_and_resumes_same_conversation
     binary.write_text('#!'+sys.executable+'\n'+'''import os,sys,json,time,pathlib
 p=pathlib.Path.cwd();n=int((p/'count').read_text())+1 if (p/'count').exists() else 1
 (p/'count').write_text(str(n));(p/('args'+str(n)+'.json')).write_text(json.dumps(sys.argv))
-(p/('route'+str(n))).write_text(os.environ['GOOGLE_GEMINI_BASE_URL'])
+(p/('route'+str(n))).write_text(os.environ['GEMINI_API_KEY'])
 print(json.dumps({'event':'init','conversation_id':'retained-gemini'}),flush=True)
 if '--input-format' in sys.argv:
  sys.stdin.readline()
@@ -350,7 +350,7 @@ print(json.dumps({'event':'result','result':{'conversation_id':'retained-gemini'
         assert m.launch_cli_job('gemini_1');drain(m)
         args=read(work/'args2.json')
         assert args[args.index('--conversation')+1]=='retained-gemini'
-        assert (work/'route2').read_text()=='http://127.0.0.1:1'
+        assert (work/'route2').read_text()=='gemini-test-key'
         assert m.states['gemini_1'].get('last_tool_completed')
         assert (work/'research.txt').read_text()=='preserved'
     finally:m.close()
@@ -398,11 +398,16 @@ def test_gemini_reserved_experiment_protects_silence_but_stale_record_does_not(t
     finally:m.close()
 
 @pytest.mark.parametrize('protection',[None,'gpu','pending_tool','child','paused'])
-def test_gemini_retry_chatter_recovers_only_without_live_work(tmp_path,protection):
+def test_gemini_retry_chatter_recovers_only_without_live_work(tmp_path,protection,monkeypatch):
     from common import pid_token
+    import controller_guard
     c=config(tmp_path);c['idle_seconds']=.3
     save(tmp_path/'run.json',c);prepare_workspaces(tmp_path,c)
     e=environment(tmp_path)
+    native_child = controller_guard.native_child
+    fixture_binary = [sys.executable, e['ANTIGRAVITY_BIN_PATH']]
+    monkeypatch.setattr(controller_guard, 'native_child',
+                        lambda child, *args: child['args'][:2] == fixture_binary or native_child(child, *args))
     e.update(RSTATION_WORKER_GEMINI_BACKUP_API_KEY='backup',
              RSTATION_WORKER_GEMINI_BACKUP_BASE_URL='http://127.0.0.1:2')
     Path(e['ANTIGRAVITY_BIN_PATH']).write_text('#!'+sys.executable+'\n'+'''

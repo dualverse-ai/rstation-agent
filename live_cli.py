@@ -338,7 +338,7 @@ class LiveCLI:
                 emit({'event': 'result', 'result': {'status': 'ERROR', 'error': 'native compaction failed',
                       'conversation_id': self.args.conversation}})
                 return 1
-        with native_environment(self.args.kind, config, os.environ) as environment:
+        with native_environment(self.args.kind, config, os.environ, self.args.model) as environment:
             return self.run_native(environment)
 
     def run_native(self, environment=None):

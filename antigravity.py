@@ -6,6 +6,21 @@ from pathlib import Path
 from common import read, save
 from station.workers.cli import BaseCliWorkerBackend, PreparedCliWorkerLaunch
 
+NEON_XHIGH = "gemini-4-neon-xhigh"
+
+
+def model_selector(model_name):
+    model = model_name or NEON_XHIGH
+    if model == NEON_XHIGH or model.startswith("gemini-api://"):
+        return model
+    return "gemini-api://" + model
+
+
+def validate_context_budget(budget):
+    if budget <= 65536:
+        raise ValueError("Context must exceed Gemini's 65,536-token output reserve.")
+    return budget
+
 
 def provider_account_error(text):
     """Some gateways put an account-level error in a successful text response."""
@@ -107,9 +122,10 @@ def completed_turn(events):
                      and response_matches)))
 
 
-def prepare_profile(work, disable_web=False, model_name="gemini-4-neon", context_tokens=500000, *, council=False, coder=False, adviser=False):
+def prepare_profile(work, disable_web=False, model_name=NEON_XHIGH, context_tokens=500000, *, council=False, coder=False, adviser=False):
     home = Path(work) / ".home/.gemini"
-    model = model_name if model_name.startswith("gemini-api://") else "gemini-api://" + model_name
+    model = model_selector(model_name)
+    validate_context_budget(context_tokens)
     # This is the native model context budget, not an output or lifetime cap.
     # The bare custom-model selector otherwise leaves max_tokens unspecified.
     save(home / "antigravity-cli/settings.json", {
@@ -148,12 +164,12 @@ def refresh_context_budget(work, model_name):
     if "gemini_context_tokens" not in config:
         return
     budget = int(config["gemini_context_tokens"])
-    if budget <= 65536:
-        raise ValueError("Context must exceed Gemini's 65,536-token output reserve.")
+    validate_context_budget(budget)
     path = Path(work) / ".home/.gemini/antigravity-cli/settings.json"
     settings = read(path)
-    model = model_name if model_name.startswith("gemini-api://") else "gemini-api://" + model_name
-    settings["customModelsConfig"]["customModels"][model]["maxTokens"] = budget
+    model = model_selector(model_name)
+    models = settings.setdefault("customModelsConfig", {}).setdefault("customModels", {})
+    models.setdefault(model, {"modelName": model})["maxTokens"] = budget
     save(path, settings)
 
 
@@ -164,9 +180,7 @@ class AntigravityResume(BaseCliWorkerBackend):
     def prepare_launch(self, *, executable, run_dir, model_name, prompt, **kwargs):
         # API-key mode's built-in catalog can lag new Gemini releases. The native
         # custom-model selector passes the actual model ID to the configured API.
-        model = model_name or "gemini-4-neon"
-        if not model.startswith("gemini-api://"):
-            model = "gemini-api://" + model
+        model = model_selector(model_name)
         return PreparedCliWorkerLaunch(
             backend="gemini",
             command=[executable, "--model", model, "--agent", "rstation-researcher",
