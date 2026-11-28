@@ -564,10 +564,14 @@ class ResearchManager(CliJobManager):
         model_refusal="the selected model cannot continue this conversation"
         turn_model_refusal=False
         confirmed_model_refusal=False
+        native_sid=None
+        last_event=None
         try:texts.append(Path(session.stderr_path).read_text(errors="replace")[-16000:])
         except OSError:pass
         for event in self._read_transcript_events(session.transcript_path):
             if not isinstance(event,dict):continue
+            native_sid=native_sid or event.get("session_id")
+            last_event=event
             # Claude can emit this notice as ordinary assistant text; only a
             # failed terminal result confirms that the turn could not continue.
             if getattr(session,"backend",None)=="claude" and event.get("type")=="assistant":
@@ -603,16 +607,43 @@ class ResearchManager(CliJobManager):
         if any(marker in detail for marker in markers):
             self.states[name]["session_unavailable"]=True
             return CliJobFailure("session_unavailable",False,"The CLI reports that the saved conversation is unavailable.")
+        if self._confirmed_claude_watchdog(name,session,native_sid,last_event):
+            return CliJobFailure("claude_watchdog_resume",True,"Claude watchdog confirmed an idle CLI.")
         if provider_unavailable(detail):
             return CliJobFailure("provider_unavailable",True,
                                  "Provider unavailable; retain the saved conversation.")
         return super()._classify_cli_job_failure(name,session)
+
+    def _confirmed_claude_watchdog(self,name,session,sid,event):
+        if (session.backend!="claude" or self.active_sessions.get(name) is not session
+                or getattr(session,"same_session_resume_disabled",False)
+                or getattr(session,"same_session_resume_disabled_reason",None)):
+            return False
+        state=self.states[name]
+        if (not isinstance(sid,str) or not sid or sid!=state.get("token")
+                or state.get("session_unavailable") or state.get("pid")!=session.process.pid
+                or session.session_id!=f"launch_{state['launches']:06d}"):
+            return False
+        if "--resume" in session.command and session.command[session.command.index("--resume")+1]!=sid:
+            return False
+        if getattr(session,"claude_watchdog_sid",None)==sid:
+            return True
+        from live_cli import CLAUDE_WATCHDOG_EXIT
+        return (str(ROOT/"live_cli.py") in session.command
+                and session.process.returncode==CLAUDE_WATCHDOG_EXIT and event is not None
+                and event.get("type")=="watchdog" and event.get("action")=="resume_native"
+                and event.get("launch")==session.session_id and event.get("sid")==sid
+                and event.get("wrapper_pid")==session.process.pid)
 
     @serialize_failure
     def _schedule_cli_job_fresh_attempt(self,name,session,failure):
         from worker_control import handle_failure
         from gemini_failover import schedule
         if schedule(self,name,session,failure):return
+        if failure.category=="claude_watchdog_resume":
+            # The shared lifecycle calls this hook at the resume limit when
+            # fresh attempts are enabled. A watchdog stop only grants resume.
+            failure.resume_budget_exhausted=True
         if self._schedule_explicit_fresh_compaction(name,session,failure):return
         if handle_failure(self,name,failure):return
         if self._block_model_refusal(name,failure):return
@@ -824,6 +855,7 @@ class ResearchManager(CliJobManager):
         now=time.time()
         from supervision import sleeping
         from controller_guard import reclaim_idle_clis
+        from worker_control import has_jobs
         for name,session in list(self.active_sessions.items()):
             state=self.states[name]
             if session.process.poll() is not None or session.transcript_idle_timeout_triggered:continue
@@ -833,11 +865,18 @@ class ResearchManager(CliJobManager):
             if ((self.run/"STOP").exists() or (work/".runtime/PAUSE").exists() or sleeping(work)):continue
             if any(alive(job.get("pid"),job.get("token")) for job in
                    (read(path,{}) for path in (work/".runtime/gpu-jobs").glob("*.json"))):continue
+            if session.backend=="claude" and has_jobs(work):continue
             # This fences native groups and checks their journals and descendants,
             # including detached Codex hosts, before reclaiming only idle CLIs.
-            if not reclaim_idle_clis(self.run,{"workers":[self.worker(name)]}):continue
+            scope={"workers":[self.worker(name)]}
+            if session.backend=="claude":
+                if not reclaim_idle_clis(self.run,scope,expected_process=(session.process.pid,state.get("pid_token"))):
+                    continue
+            elif not reclaim_idle_clis(self.run,scope):continue
             session.transcript_idle_timeout_triggered=True
             session.transcript_idle_timeout_reason="Provider retries without research progress exceeded the idle limit."
+            if session.backend=="claude":
+                session.claude_watchdog_sid=state.get("token")
             if session.backend=="gemini":
                 state["gemini_recovery_route"]=(state.get("route_index",0)+1)%len(self.provider_pool(name))
                 self.persist(name)

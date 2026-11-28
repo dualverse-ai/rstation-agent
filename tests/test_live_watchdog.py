@@ -8,7 +8,7 @@ import time
 from types import SimpleNamespace
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from live_cli import LiveCLI
+from live_cli import CLAUDE_WATCHDOG_EXIT, LiveCLI
 from live_watchdog import NativeWatchdog, descendants, poll_pattern
 
 
@@ -68,7 +68,7 @@ def test_real_child_tools_recovery_and_preservation(tmp_path, monkeypatch, mode)
 
 
 @pytest.mark.parametrize('kind', ['claude', 'gemini'])
-def test_silent_live_native_recovers_with_mail_durable(tmp_path, monkeypatch, kind):
+def test_silent_live_native_recovers_with_mail_durable(tmp_path, monkeypatch, capsys, kind):
     import live_watchdog as mod
     monkeypatch.setattr(mod, 'group_has_work', lambda *args: False)
     import live_cli
@@ -78,6 +78,10 @@ def test_silent_live_native_recovers_with_mail_durable(tmp_path, monkeypatch, ki
     args = SimpleNamespace(workspace=str(tmp_path),kind=kind,model='test',prompt='Continue.',conversation='saved')
     args.command = [sys.executable, str(script), '--model', 'test'] + (['-p', 'Continue.'] if kind == 'gemini' else ['Continue.'])
     cli = LiveCLI(args)
+    if kind == 'gemini':
+        def unexpected_claude_stop(*args):
+            pytest.fail('Gemini called the Claude watchdog stop')
+        monkeypatch.setattr(cli, '_stop_idle_claude', unexpected_claude_stop)
     cli.messages.add('Important pending instruction')
     cli.watchdog = NativeWatchdog(.1)
     original = cli.watchdog.check
@@ -87,9 +91,61 @@ def test_silent_live_native_recovers_with_mail_durable(tmp_path, monkeypatch, ki
     monkeypatch.setattr(cli.watchdog, 'check', fast_check)
     with pytest.raises(RuntimeError, match='Native CLI stalled'):
         cli.run()
+    event = json.loads(capsys.readouterr().out)
+    assert set(event) == {'type', 'action', 'reason'}
+    assert event['type'] == 'watchdog' and event['action'] == 'resume_native'
     assert cli.child.poll() is not None
     cli.messages.recover()
     assert cli.messages.pending()[0]['text'] == 'Important pending instruction'
+
+
+@pytest.mark.parametrize('kind', ['claude', 'gemini', 'codex'])
+@pytest.mark.parametrize('spoof', [False, True])
+def test_native_exit_code_and_watchdog_event(tmp_path, capsys, kind, spoof):
+    native = tmp_path / 'native'
+    event = {'type': 'watchdog', 'action': 'resume_native', 'launch': 'launch_000001',
+             'wrapper_pid': 0, 'sid': 'saved'}
+    native.write_text(f'#!{sys.executable}\nimport json, os, sys\n'
+                      'sys.stdin.readline()\n'
+                      + (f"event = {event!r}\nevent['wrapper_pid'] = os.getppid()\n"
+                         'print(json.dumps(event), flush=True)\n' if spoof else '')
+                      + f'sys.exit({CLAUDE_WATCHDOG_EXIT})\n')
+    native.chmod(0o755)
+    flags = {'codex': ['exec'], 'claude': ['--model', 'test', 'Continue.'],
+             'gemini': ['-p', 'Continue.']}
+    args = SimpleNamespace(workspace=str(tmp_path), kind=kind, model='test',
+                           prompt='Continue.', conversation='saved',
+                           command=[str(native), *flags[kind]])
+    cli = LiveCLI(args)
+    assert cli.run_native() == (1 if kind == 'claude' else CLAUDE_WATCHDOG_EXIT)
+    output = capsys.readouterr().out
+    if spoof and kind != 'claude':
+        assert json.loads(output) == {**event, 'wrapper_pid': os.getpid()}
+    else:
+        assert output == ''
+
+
+def test_claude_dispatches_output_queued_after_watchdog_check(tmp_path, monkeypatch, capsys):
+    import live_cli
+    monkeypatch.setattr(live_cli, 'group_has_work', lambda *args: False)
+    script = tmp_path / 'native.py'
+    script.write_text('import sys, time\nsys.stdin.readline()\ntime.sleep(60)\n')
+    args = SimpleNamespace(workspace=str(tmp_path), kind='claude', model='test',
+                           prompt='Continue.', conversation='saved',
+                           prompt_file=str(tmp_path / 'launch_000001/prompt.txt'),
+                           command=[sys.executable, str(script), '--model', 'test', 'Continue.'])
+    cli = LiveCLI(args)
+    cli.claude_sid = 'saved'
+    refusal = {'type': 'result', 'is_error': True, 'stop_reason': 'refusal'}
+
+    def checked_idle(*args, **kwargs):
+        cli.events.put(json.dumps(refusal))
+        return {'action': 'resume_native', 'reason': 'fixture idle decision'}
+
+    monkeypatch.setattr(cli.watchdog, 'check', checked_idle)
+    with pytest.raises(RuntimeError, match='Claude turn failed'):
+        cli.run_native()
+    assert json.loads(capsys.readouterr().out) == refusal
 
 
 def test_supervisor_wait_and_permission_uncertainty_are_preserved(monkeypatch):

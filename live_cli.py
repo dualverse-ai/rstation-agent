@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+from select import select
 import signal
 import subprocess
 import sys
@@ -16,6 +17,9 @@ from common import pid_token, save, read
 from messages import Messages, prompt
 from live_watchdog import NativeWatchdog, descendants, group_has_work
 from subagents import reasoning_effort
+
+
+CLAUDE_WATCHDOG_EXIT = 75
 
 
 def emit(event):
@@ -73,6 +77,7 @@ class LiveCLI:
         self.request_id = 0
         self.requests = {}
         self.child = None
+        self.claude_sid = None
         self.gemini_events = []
         from claude_preference import Preference
         self.claude_preference = Preference()
@@ -285,6 +290,12 @@ class LiveCLI:
             emit(event)
 
     def stream_event(self, event):
+        if self.args.kind == 'claude':
+            # This event is reserved for the wrapper's own exit.
+            if event.get('type') == 'watchdog' and event.get('action') == 'resume_native':
+                return
+            if event.get('type') == 'system' and event.get('subtype') == 'init':
+                self.claude_sid = event.get('session_id')
         emit(event)
         if self.args.kind == "claude":
             self.claude_preference.observe(event)
@@ -341,6 +352,46 @@ class LiveCLI:
         with native_environment(self.args.kind, config, os.environ, self.args.model) as environment:
             return self.run_native(environment)
 
+    def _stop_idle_claude(self, recovery, child_token):
+        from controller_guard import pending_tools, stopped
+        from worker_control import has_jobs
+
+        work = Path(self.args.workspace)
+        pid = self.child.pid
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except ProcessLookupError:
+            return None
+        try:
+            if (not stopped(pid, child_token) or descendants(pid)
+                    or group_has_work(os.getpgrp(), {os.getpid(), pid})):
+                return None
+            if self.run_worker:
+                folder = work / '.runtime'
+                state = read(folder / 'state.json', {})
+                if ((work.parent / 'STOP').exists() or (folder / 'PAUSE').exists()
+                        or has_jobs(work) or pending_tools(work.parent, self.run_worker, state)):
+                    return None
+            # Give the stream reader a chance to dispatch late output before retrying.
+            if select([self.child.stdout], [], [], 0)[0] or not self.events.empty():
+                return None
+            self.child.terminate()
+            event = {'type': 'watchdog', **recovery}
+            if (self.claude_sid and (not self.args.conversation or self.args.conversation == self.claude_sid)
+                    and getattr(self.args, 'prompt_file', None)):
+                emit(dict(event, launch=Path(self.args.prompt_file).parent.name,
+                          wrapper_pid=os.getpid(), sid=self.claude_sid))
+                return CLAUDE_WATCHDOG_EXIT
+            emit(event)
+            raise RuntimeError('Native CLI stalled; resume saved conversation')
+        except (PermissionError, FileNotFoundError, ProcessLookupError):
+            return None
+        finally:
+            try:
+                os.kill(pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+
     def run_native(self, environment=None):
         fresh_start = os.environ.pop('RSTATION_FRESH_START', None)
         if self.args.kind == 'claude' and '--session-id' in self.args.command and not fresh_start:
@@ -357,7 +408,8 @@ class LiveCLI:
         self.child = subprocess.Popen(native, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       text=True, bufsize=1, env=environment)
         info = Path(self.args.workspace) / '.runtime/live_input.json'
-        save(info, dict(pid=self.child.pid, token=pid_token(self.child.pid), backend=self.args.kind))
+        child_token = pid_token(self.child.pid)
+        save(info, dict(pid=self.child.pid, token=child_token, backend=self.args.kind))
         os.set_blocking(self.child.stdin.fileno(), False)
         def read_output():
             try:
@@ -396,7 +448,8 @@ class LiveCLI:
                 except queue.Empty:
                     line = ''
                 if line is None:
-                    return self.child.wait() or 1  # An unrequested native exit needs recovery.
+                    code = self.child.wait() or 1  # An unrequested native exit needs recovery.
+                    return 1 if self.args.kind == 'claude' and code == CLAUDE_WATCHDOG_EXIT else code
                 if line:
                     try:
                         event = json.loads(line)
@@ -412,8 +465,13 @@ class LiveCLI:
                     recovery = self.watchdog.check(self.child.pid, waiting=waiting,
                                                    missing_replay=self.missing_replay_after_result)
                     if recovery:
-                        emit({'type': 'watchdog', **recovery})
-                        if recovery['action'] == 'resume_native':
+                        if self.args.kind == 'claude' and recovery['action'] == 'resume_native':
+                            code = self._stop_idle_claude(recovery, child_token)
+                            if code is not None:
+                                return code
+                        else:
+                            emit({'type': 'watchdog', **recovery})
+                        if self.args.kind == 'gemini' and recovery['action'] == 'resume_native':
                             # Close the race with a tool starting after inspection.
                             os.kill(self.child.pid, signal.SIGSTOP)
                             try:

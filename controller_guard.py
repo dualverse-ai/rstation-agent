@@ -74,7 +74,7 @@ def stopped(pid, token):
     return False
 
 
-def reclaim_idle_clis(run, config):
+def reclaim_idle_clis(run, config, *, expected_process=None):
     """Fence orphan CLIs together, and never signal a live research tool."""
     frozen = []
     try:
@@ -90,7 +90,11 @@ def reclaim_idle_clis(run, config):
         for worker in config['workers']:
             state = read(run/worker['name']/'.runtime/state.json', {})
             pid = state.get('pid')
+            if expected_process is not None and (pid, state.get('pid_token')) != expected_process:
+                return False
             if not alive(pid, state.get('pid_token')):
+                if expected_process is not None:
+                    return False
                 continue
             if os.getpgid(pid) != pid:
                 return False
@@ -122,6 +126,8 @@ def reclaim_idle_clis(run, config):
             if pending_tools(run, worker, state):
                 return False
         from gpu import stop_group
+        if expected_process is not None and (expected_process not in frozen or not alive(*expected_process)):
+            return False
         for pid, token in frozen:
             if alive(pid, token):
                 stop_group(pid)

@@ -660,8 +660,18 @@ def handle_failure(manager, name, failure):
         from provider_control import failure_control
         control = failure_control(manager,name)
     request = checkpoint_requested(manager.run / name)
-    if not control and not request: return False
-    session_id = control['session_id'] if control else request['session_id']
+    watchdog = failure.category == 'claude_watchdog_resume'
+    if not control and not request and not watchdog: return False
+    session_id = control['session_id'] if control else request['session_id'] if request else state.get('token')
+    if (watchdog and session_id and session_id == state.get('token') == failure.resume_token
+            and not state.get('session_unavailable') and not state.get('blocked_reason')
+            and not state.get('worker_control_hold') and not failure.resume_budget_exhausted):
+        state.update(status='retrying', pid=None, resumes=failure.resume_count,
+                     next=failure.next_resume_timestamp or time.time() + 10)
+        state['retry_total'] = state.get('retry_total', 0) + 1
+        manager.persist(name)
+        manager.log(name, 'Claude watchdog stopped an idle CLI; retrying the saved conversation after backoff.')
+        return True
     state['token'] = session_id
     state.pop('session_unavailable', None)
     outage = failure.category == 'provider_unavailable' or (
