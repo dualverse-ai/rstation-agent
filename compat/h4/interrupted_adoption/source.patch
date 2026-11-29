@@ -1,0 +1,138 @@
+diff --git a/recovery.py b/recovery.py
+index a35cf1a..16b7e83 100755
+--- a/recovery.py
++++ b/recovery.py
+@@ -211,9 +211,20 @@ class ResearchManager(CliJobManager):
+         with (self.run/name/".runtime/console.log").open("a") as f:f.write(line)
+     def _load_cli_job_state(self,name):
+         from provider_control import refresh
+-        refresh(self,name)
+         from worker_control import guard_launch
+-        if self.states[name].get("blocked_reason") in {"model_refusal","claude_compaction_failed"} or not guard_launch(self,name):
++        s=self.states[name]
++        if s.get("blocked_reason")=="session_adoption_interrupted":
++            from session_adoption import apply_adoption
++            with control_lock(self.run/name/'.runtime'):
++                try:
++                    apply_adoption(self.run,name,s,retry_manager=self)
++                except OSError:
++                    # Retry a filesystem failure through the next controller tick.
++                    return CliJobState(self.worker(name)["kind"],s["spawn"],s["resumes"],2**31,14,
++                                       s.get("token"),s.get("next",0),False,False)
++        if s.get("blocked_reason")!="session_adoption_interrupted":
++            refresh(self,name)
++        if self.states[name].get("blocked_reason") in {"model_refusal","claude_compaction_failed","session_adoption_interrupted"} or not guard_launch(self,name):
+             s=self.states[name]
+             return CliJobState(self.worker(name)["kind"],s["spawn"],s["resumes"],2**31,14,s.get("token"),s.get("next",0),False,False)
+         s=self.states[name]
+diff --git a/session_adoption.py b/session_adoption.py
+index 444d319..71934d2 100755
+--- a/session_adoption.py
++++ b/session_adoption.py
+@@ -137,14 +137,82 @@ def queue_adoption(run, name, sid, provider_route=None, environment=None):
+         return request
+ 
+ 
+-def apply_adoption(run, name, state, route_pool=None):
++def _interrupted_retry_allowed(manager, name, state, request):
++    from controller_guard import pending_tools
++    from fresh_approval import canonical_uuid, fields, integer, valid_workspace
++    from provider_control import provider_update_pending
++    from worker_control import base_settings, fresh_process_absent, has_jobs
++
++    run = manager.run
++    work = run / name
++    runtime = work / '.runtime'
++    adoption = state.get('session_adoption', {})
++    control = state.get('worker_control', {})
++    provider = state.get('providers', {})
++    rotation = state.get('gemini_rotation', {})
++    sid = state.get('token')
++    if (manager.probe or name in manager.active_sessions or
++            state.get('blocked_reason') != 'session_adoption_interrupted' or
++            adoption.get('status') != 'interrupted' or not canonical_uuid(adoption.get('id')) or
++            not canonical_uuid(sid) or
++            adoption.get('session_id') != sid or 'provider_route' in adoption or
++            'fresh_session' in state or state.get('worker_control_hold') or
++            state.get('session_unavailable') or state.get('claude_compaction') or
++            rotation.get('compact_pending') or rotation.get('compact_launch') or
++            rotation.get('session', sid) not in (None, sid) or
++            state.get('last_failure_category') in ('model_refusal', 'session_unavailable') or
++            any(record.get('session_id', sid) not in (None, sid) or
++                record.get('failure_category') in ('model_refusal', 'session_unavailable')
++                for record in (control, adoption, provider))):
++        return False
++    if (not fields(request, 'id', 'session_id', 'created_at', 'workspace', 'backend',
++                   'store', 'expected_launches', 'expected_token') or
++            not canonical_uuid(request['id']) or request['id'] == adoption.get('id') or
++            request['session_id'] != sid or request['expected_token'] != sid or
++            type(request['created_at']) not in (int, float) or
++            not 0 < request['created_at'] < float('inf') or
++            not integer(request['expected_launches'], minimum=1) or
++            request['expected_launches'] != state.get('launches') or
++            not valid_workspace(request['workspace']) or not valid_workspace(request['store'])):
++        return False
++    worker = manager.worker(name)
++    current = base_settings(read(run / 'run.json', {}), name)
++    if (request['backend'] != worker['kind'] or
++            current != base_settings(manager.config, name) or
++            (control and (control.get('session_id') != sid or
++                          control.get('base_sha256') != fingerprint(current) or
++                          control.get('pool_sha256') != fingerprint(manager.provider_pool(name)))) or
++            any(os.path.lexists(path) for path in (
++                run / 'STOP', runtime / 'PAUSE', runtime / 'worker-control-request.json')) or
++            provider_update_pending(run, name, state) or not fresh_process_absent(runtime, state) or
++            has_jobs(work) or manager.pending_tools.get(name) or pending_tools(run, worker, state)):
++        return False
++    if worker['kind'] == 'gemini':
++        from gemini_failover import latest_launch, native_denial, native_result, REFUSAL, provider_account_error
++        result = native_result(latest_launch(manager, name))
++        if (native_denial(result) or REFUSAL.search(str(result.get('error') or '')) or
++                provider_account_error(result.get('response'))):
++            return False
++    return True
++
++
++def apply_adoption(run, name, state, route_pool=None, *, retry_manager=None):
+     work = Path(run) / name
+     runtime = work / '.runtime'
+     path = runtime / 'session-adoption.json'
+     if not path.exists() or (runtime / 'PAUSE').exists():
+         return
+     with lock(runtime / 'session-adoption.lock'):
+-        request = read(path)
++        if retry_manager is None:
++            request = read(path)
++        else:
++            from fresh_approval import read_record
++            try:
++                request = read_record(path)
++                if not _interrupted_retry_allowed(retry_manager, name, state, request):
++                    return
++            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
++                return
+         if not request:
+             return
+         previous = state.get('session_adoption', {})
+@@ -176,12 +244,15 @@ def apply_adoption(run, name, state, route_pool=None):
+             return
+         save(runtime / 'session-adoption-history' / (request['id'] + '.json'),
+              dict(request=request, previous_state=state))
+-        state.pop('session_unavailable', None)
+-        state.pop('blocked_reason', None)
+-        state.update(token=request['session_id'], resumes=0, next=0, pid=None, status='continuing',
+-                     session_adoption=dict(id=request['id'], session_id=request['session_id'], status='pending'))
+-        save(runtime / 'state.json', state)
+-        path.unlink()
++        updated = dict(state)
++        updated.pop('session_unavailable', None)
++        updated.pop('blocked_reason', None)
++        updated.update(token=request['session_id'], resumes=0, next=0, pid=None, status='continuing',
++                       session_adoption=dict(id=request['id'], session_id=request['session_id'], status='pending'))
++        save(runtime / 'state.json', updated)
++        state.clear()
++        state.update(updated)
++        path.unlink(missing_ok=True)
+ 
+ 
+ def main():
