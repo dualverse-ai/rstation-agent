@@ -116,6 +116,99 @@ def test_pending_request_survives_restart_and_duplicate(tmp_path):
     finally:m.close()
 
 
+def test_explicit_uuid_preserves_legacy_rejection_receipt(tmp_path):
+    _, e, manager = setup(tmp_path)
+    folder = tmp_path / 'codex_1' / '.runtime'
+    receipt = folder / 'worker-control-receipt.json'
+    legacy = b'{"status":"rejected", "reason":"Malformed worker control request.", "finished_at":123.5}\n'
+    receipt.write_bytes(legacy)
+    state = (folder / 'state.json').read_bytes()
+    request_id = str(uuid.uuid4())
+    try:
+        request = queue(tmp_path, e, request_id=request_id, restart=True)
+        assert request['id'] == request_id
+        assert request['status'] == 'pending'
+        assert receipt.read_bytes() == legacy
+        assert (folder / 'state.json').read_bytes() == state
+        assert queue(tmp_path, e, request_id=request_id, restart=True) == request
+
+        process_requests(manager)
+        assert read(receipt)['id'] == request_id
+        assert read(receipt)['status'] == 'applied'
+        archives = list(folder.glob('worker-control-legacy-receipt-*.json'))
+        assert len(archives) == 1
+        assert archives[0].read_bytes() == legacy
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize('filename', ['worker-control-request.json', 'worker-control-receipt.json'])
+@pytest.mark.parametrize('damage', ['missing_id', 'missing_spec', 'missing_status', 'invalid_spec', 'array', 'broken_json'])
+def test_malformed_control_records_cannot_be_replayed(tmp_path, filename, damage):
+    _, e, manager = setup(tmp_path)
+    folder = tmp_path / 'codex_1' / '.runtime'
+    request_id = str(uuid.uuid4())
+    path = folder / filename
+    try:
+        record = queue(tmp_path, e, request_id=request_id, restart=True)
+        if filename == 'worker-control-receipt.json':
+            process_requests(manager)
+            record = read(path)
+        if damage.startswith('missing_'):
+            record.pop(damage.removeprefix('missing_'))
+        if damage == 'invalid_spec':
+            record['spec'] = []
+        payload = {'array': '[]', 'broken_json': '{'}.get(damage, json.dumps(record))
+        path.write_text(payload)
+
+        for supplied_id in (request_id, None):
+            with pytest.raises(ValueError, match='Malformed worker control'):
+                queue(tmp_path, e, request_id=supplied_id, restart=True)
+        assert path.read_text() == payload
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize('outcome', ['applied', 'rejected'])
+def test_complete_receipt_explicit_duplicate_and_conflict(tmp_path, outcome):
+    _, e, manager = setup(tmp_path)
+    name = 'codex_1'
+    folder = tmp_path / name / '.runtime'
+    receipt = folder / 'worker-control-receipt.json'
+    request_id = str(uuid.uuid4())
+    try:
+        request = queue(tmp_path, e, request_id=request_id, restart=True)
+        assert queue(tmp_path, e, request_id=request_id, restart=True) == request
+        with pytest.raises(ValueError, match='different settings'):
+            queue(tmp_path, e, request_id=request_id, model='other')
+        if outcome == 'rejected':
+            manager.states[name]['token'] = 'different-session'
+        process_requests(manager)
+        complete = read(receipt)
+        assert complete['status'] == outcome
+        assert queue(tmp_path, e, request_id=request_id, restart=True) == complete
+        with pytest.raises(ValueError, match='different settings'):
+            queue(tmp_path, e, request_id=request_id, model='other')
+        assert read(receipt) == complete
+        assert not (folder / 'worker-control-request.json').exists()
+    finally:
+        manager.close()
+
+
+def test_implicit_retry_cannot_return_old_receipt_with_different_request_pending(tmp_path):
+    _, e, manager = setup(tmp_path)
+    try:
+        queue(tmp_path, e, restart=True)
+        manager.states['codex_1']['token'] = 'different-session'
+        process_requests(manager)
+        assert status(tmp_path, 'codex_1')['receipt']['status'] == 'rejected'
+        queue(tmp_path, e, model='other')
+        with pytest.raises(ValueError, match='pending'):
+            queue(tmp_path, e, restart=True)
+    finally:
+        manager.close()
+
+
 @pytest.mark.parametrize('change',['sid','model','pool','revision'])
 def test_conflicts_rejected_without_launch_or_settings_change(tmp_path,change):
     c,e,m=setup(tmp_path)

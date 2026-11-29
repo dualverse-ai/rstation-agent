@@ -356,6 +356,44 @@ def validate_fresh_wrapper(workspace, request_id, model, command, kind, conversa
             raise RuntimeError('Fresh conversation launch is no longer authorized.')
 
 
+RECEIPT = 'worker-control-receipt.json'
+
+
+def read_control_receipt(folder):
+    try:
+        receipt = read_record(folder / RECEIPT)
+        if not isinstance(receipt, dict) or not valid_timestamp(receipt.get('finished_at')):
+            raise ValueError()
+        if receipt.get('status') == 'rejected' and isinstance(receipt.get('reason'), str):
+            if fields(receipt, 'status', 'reason', 'finished_at'):
+                return receipt
+            details = ('reason', 'finished_at')
+        elif receipt.get('status') == 'applied' and integer(receipt.get('revision'), 1):
+            details = ('revision', 'finished_at')
+        else:
+            raise ValueError()
+        request = {key: value for key, value in receipt.items() if key not in details}
+        request['status'] = 'pending'
+        if valid_settings_request(request) or valid_request(request):
+            if receipt['status'] == 'rejected' or receipt['revision'] == request['spec']['expected_revision'] + 1:
+                return receipt
+        raise ValueError()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        raise ValueError('Malformed worker control receipt.') from None
+
+
+def archive_legacy_receipt(folder, receipt):
+    archive = folder / f'worker-control-legacy-receipt-{fingerprint(receipt)}.json'
+    try:
+        os.link(folder / RECEIPT, archive, follow_symlinks=False)
+    except FileExistsError:
+        if read_record(archive) != receipt:
+            raise ValueError('Legacy worker control receipt archive differs.')
+    sync_directory(folder)
+
+
 def queue_request(run, name, *, expected_revision, model=None, provider_route=None,
                   change_route=False, restart=False, environment=None, request_id=None):
     run = Path(run)
@@ -377,15 +415,20 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
         control = state.get('worker_control', {})
         spec = dict(expected_revision=expected_revision, model=model, provider_route=provider_route,
                     change_route=change_route, restart=restart)
-        previous = read(folder / 'worker-control-request.json', None)
-        receipt = read(folder / 'worker-control-receipt.json', None)
         if request_id and (folder / fresh_receipt(request_id)).exists():
             raise ValueError('Request ID already belongs to a fresh request.')
-        for existing in (previous, receipt):
-            if existing and (existing['id'] == request_id if request_id else existing.get('spec') == spec):
-                if existing['spec'] != spec: raise ValueError('Request ID already has different settings.')
-                return existing
-        if previous: raise ValueError('Another worker change is pending.')
+        previous = read_request(folder, strict=True)
+        receipt = read_control_receipt(folder)
+        if request_id:
+            matches = [record for record in (previous, receipt) if record and record.get('id') == request_id]
+            if any(record['spec'] != spec for record in matches):
+                raise ValueError('Request ID already has different settings.')
+            if matches:
+                return matches[0]
+        elif (previous or receipt or {}).get('spec') == spec:
+            return previous or receipt
+        if previous:
+            raise ValueError('Another worker change is pending.')
         if control.get('revision', 0) != expected_revision:
             raise ValueError('Worker settings changed; read status and use its current revision.')
         if not state.get('token') or state.get('session_unavailable'):
@@ -407,6 +450,9 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
         request = dict(id=request_id or str(uuid.uuid4()), spec=spec, created_at=time.time(),
                        session_id=state['token'], process_group=state.get('pid') or state.get('last_process_group'), expected_block=state.get('blocked_reason'), workspace=dict(path=str(work), device=stat.st_dev, inode=stat.st_ino),
                        base_sha256=fingerprint(base), pool_sha256=fingerprint(pool), status='pending')
+        if receipt and 'id' not in receipt:
+            # The controller replaces the latest receipt when this request finishes.
+            archive_legacy_receipt(folder, receipt)
         write(folder, 'worker-control-request.json', request)
         return request
 
@@ -414,26 +460,33 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
 REQUEST = 'worker-control-request.json'
 
 
+def valid_timestamp(value):
+    return type(value) in (float, int) and 0 <= value <= 2**53
+
+
+def valid_settings_request(value):
+    if not fields(value, 'id', 'spec', 'created_at', 'session_id', 'process_group', 'expected_block',
+                  'workspace', 'base_sha256', 'pool_sha256', 'status'):
+        return False
+    spec = value['spec']
+    return (fields(spec, 'expected_revision', 'model', 'provider_route', 'change_route', 'restart') and
+            canonical_uuid(value['id']) and value['status'] == 'pending' and
+            integer(spec['expected_revision']) and (spec['model'] is None or identifier(spec['model'])) and
+            (spec['provider_route'] is None or integer(spec['provider_route'], 1, 4096)) and
+            type(spec['change_route']) is bool and type(spec['restart']) is bool and
+            (spec['change_route'] or spec['provider_route'] is None) and
+            valid_timestamp(value['created_at']) and
+            identifier(value['session_id']) and valid_workspace(value['workspace']) and
+            digest(value['base_sha256']) and digest(value['pool_sha256']) and
+            (value['process_group'] is None or integer(value['process_group'], 1, 2**31-1)) and
+            (value['expected_block'] is None or identifier(value['expected_block'])))
+
+
 def read_request(folder, *, strict=False):
     try:
         value = read_record(folder / REQUEST)
-        if valid_request(value):
+        if valid_request(value) or valid_settings_request(value):
             return value
-        if fields(value, 'id', 'spec', 'created_at', 'session_id', 'process_group', 'expected_block',
-                  'workspace', 'base_sha256', 'pool_sha256', 'status'):
-            spec = value['spec']
-            if (fields(spec, 'expected_revision', 'model', 'provider_route', 'change_route', 'restart') and
-                    canonical_uuid(value['id']) and value['status'] == 'pending' and
-                    integer(spec['expected_revision']) and (spec['model'] is None or identifier(spec['model'])) and
-                    (spec['provider_route'] is None or integer(spec['provider_route'], 1, 4096)) and
-                    type(spec['change_route']) is bool and type(spec['restart']) is bool and
-                    (spec['change_route'] or spec['provider_route'] is None) and
-                    type(value['created_at']) in (float, int) and 0 <= value['created_at'] <= 2**53 and
-                    identifier(value['session_id']) and valid_workspace(value['workspace']) and
-                    digest(value['base_sha256']) and digest(value['pool_sha256']) and
-                    (value['process_group'] is None or integer(value['process_group'], 1, 2**31-1)) and
-                    (value['expected_block'] is None or identifier(value['expected_block']))):
-                return value
         raise ValueError()
     except FileNotFoundError:
         return None
