@@ -173,6 +173,161 @@ def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, conditi
         assert state['status'] == 'blocked' and 'retry_total' not in state
 
 
+@pytest.mark.parametrize('condition', [
+    'recovered', 'wrong_sid', 'wrong_launch', 'foreign_step', 'structured',
+    'refusal', 'result_error', 'malformed', 'missing', 'wrong_stderr', 'jobs',
+    'hold', 'active', 'orphan', 'native_pid', 'pending_tool', 'wrong_adoption',
+    'paused', 'stopped', 'session_unavailable', 'ordinary_success',
+])
+def test_reclassify_only_proven_idle_wrapper_failure(tmp_path, monkeypatch, condition):
+    import os
+    import live_watchdog
+    from common import pid_token, save
+    from test_recovered_gemini_turn import recovered, step
+
+    manager = Manager()
+    manager.run = tmp_path
+    persisted = []
+    manager.persist = persisted.append
+    state = manager.states['w']
+    state.pop('worker_control')
+    state.update(launches=12, status='continuing', blocked_reason='gemini_unclassified_failure',
+                 last_process_group=424242, resumes=3)
+    g.begin(state, manager.routes, 0, 'carbon')
+    rotation = state['gemini_rotation']
+    rotation_before = dict(rotation)
+    path = g.latest_launch(manager, 'w').transcript_path
+    runtime = path.parent.parent
+    path.parent.mkdir(parents=True)
+    adoption = dict(backend='gemini', session_id='saved', expected_token='saved', expected_launches=12)
+    if condition == 'wrong_adoption':
+        adoption['session_id'] = 'foreign'
+    save(runtime / 'session-adoption.json', adoption)
+    events = recovered()
+    events[1]['step_update']['text_delta'] = 'Earlier reply.\n'
+    if condition != 'ordinary_success':
+        events.insert(-1, step('agent_response', 8, text_delta='\n'))
+    for event in events:
+        (event['step_update'] if 'step_update' in event else event['result'])['conversation_id'] = 'saved'
+    result = events[-1]['result']
+    if condition == 'wrong_sid':
+        result['conversation_id'] = 'foreign'
+    elif condition == 'wrong_launch':
+        rotation['launch'] = 11
+    elif condition == 'foreign_step':
+        events[-2]['step_update']['conversation_id'] = 'foreign'
+    elif condition == 'structured':
+        events[4]['step_update']['error'] = {'message': 'Synthetic failure'}
+    elif condition == 'refusal':
+        result['stop_reason'] = 'refusal'
+    elif condition == 'result_error':
+        result['error'] = 'Synthetic failure'
+    elif condition == 'hold':
+        state['worker_control_hold'] = {'session_id': 'saved', 'failure_category': 'owner_hold'}
+    elif condition == 'active':
+        manager.active_sessions['w'] = object()
+    elif condition == 'native_pid':
+        save(runtime / 'live_input.json', {'pid': os.getpid(), 'token': pid_token(os.getpid())})
+    elif condition == 'pending_tool':
+        events[3]['step_update'].update(step_type='tool', state='ACTIVE')
+    elif condition == 'paused':
+        (runtime / 'PAUSE').touch()
+    elif condition == 'stopped':
+        (tmp_path / 'STOP').touch()
+    elif condition == 'session_unavailable':
+        state['session_unavailable'] = True
+    elif condition == 'jobs':
+        save(runtime / 'gpu-jobs' / 'active.json', {'pid': os.getpid(), 'token': pid_token(os.getpid())})
+    monkeypatch.setattr(live_watchdog, 'group_has_work', lambda *args: condition == 'orphan')
+    if condition != 'missing':
+        path.write_text(('malformed\n' if condition == 'malformed' else '') +
+                        ''.join(json.dumps(event) + '\n' for event in events))
+    path.with_name('stderr.txt').write_text(
+        'unrelated failure\n' if condition == 'wrong_stderr' else
+        'Live CLI stopped: RuntimeError: Gemini turn failed\n')
+
+    assert g.guard(manager, 'w') == (condition == 'recovered')
+    assert state['token'] == 'saved' and state['launches'] == 12 and state['resumes'] == 3
+    assert (runtime / 'session-adoption.json').exists()
+    if condition == 'recovered':
+        assert state['status'] == 'continuing' and 'blocked_reason' not in state
+        assert rotation == {**rotation_before, 'reclassified_launch': 12}
+        assert g.guard(manager, 'w') and persisted == ['w']
+    else:
+        assert state['blocked_reason'] == 'gemini_unclassified_failure'
+        assert not persisted
+
+
+@pytest.mark.parametrize('condition', [
+    'recovered', 'pending_prior_tool', 'prior_foreign_sid', 'failed_prior_result',
+    'duplicate_marker', 'marker_before_result', 'malformed_prior_line',
+    'final_marker', 'final_error', 'final_structured_error', 'final_pending_tool',
+    'final_partial', 'final_mismatch', 'final_foreign_sid', 'final_truncated',
+])
+def test_wrapper_reclassification_reads_complete_multi_turn_journal(tmp_path, condition):
+    from test_recovered_gemini_turn import recovered, step
+
+    def bind(event):
+        payload = event.get('step_update', event.get('result'))
+        payload['conversation_id'] = 'saved'
+        return {'event': 'step_update', **event} if 'step_update' in event else event
+
+    def result(text):
+        return {'event': 'result', 'result': {'status': 'SUCCESS', 'response': text}}
+
+    marker = {'type': 'turn.completed'}
+    prior = [
+        bind(step('user_input', 1)),
+        bind(step('tool', 2, state='ACTIVE')),
+        bind(step('tool', 2)),
+        bind(step('agent_response', 3, text_delta='Prior turn.')),
+        bind(result('Prior turn.')),
+        marker,
+    ]
+    current = recovered()
+    current[1]['step_update']['text_delta'] += '\n'
+    current.insert(-1, step('agent_response', 8, text_delta='\n'))
+    for event in current[:-1]:
+        event['step_update']['step_index'] += 3
+    current = [bind(event) for event in current]
+
+    if condition == 'pending_prior_tool':
+        prior.pop(2)
+    elif condition == 'prior_foreign_sid':
+        prior[4]['result']['conversation_id'] = 'other'
+    elif condition == 'failed_prior_result':
+        prior[4]['result']['status'] = 'ERROR'
+    elif condition == 'duplicate_marker':
+        prior.append(marker)
+    elif condition == 'marker_before_result':
+        prior.insert(-2, prior.pop())
+    elif condition == 'final_marker':
+        current.append(marker)
+    elif condition == 'final_error':
+        current.append(bind(step('error_message', 12)))
+    elif condition == 'final_structured_error':
+        current[4]['step_update']['error'] = {'message': 'Synthetic failure'}
+    elif condition == 'final_pending_tool':
+        current.insert(-1, bind(step('tool', 12, state='ACTIVE')))
+    elif condition == 'final_partial':
+        current[-2]['step_update']['state'] = 'ACTIVE'
+    elif condition == 'final_mismatch':
+        current[-1]['result']['response'] = 'Only some of the text.'
+    elif condition == 'final_foreign_sid':
+        current[-1]['result']['conversation_id'] = 'other'
+
+    transcript = tmp_path / 'transcript.jsonl'
+    journal = ''.join(json.dumps(event) + '\n' for event in prior + current)
+    if condition == 'malformed_prior_line':
+        journal = '{malformed}\n' + journal
+    elif condition == 'final_truncated':
+        journal = journal[:-1]
+    transcript.write_text(journal)
+    transcript.with_name('stderr.txt').write_text('Live CLI stopped: RuntimeError: Gemini turn failed\n')
+    assert g.recovered_wrapper_turn(SimpleNamespace(transcript_path=transcript), 'saved') == (
+        condition == 'recovered')
+
+
 def test_backup_native_file_read_after_primary_503_and_restart(tmp_path, monkeypatch):
     """Use the real controller lifecycle and a disposable CLI with local HTTP endpoints."""
     import http.server

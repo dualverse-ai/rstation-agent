@@ -71,6 +71,68 @@ def test_success_can_match_native_raw_concatenation_including_blank_replies():
  assert not completed_turn(events)
 
 
+@pytest.mark.parametrize('fault', [
+    None, 'structured', 'mismatch', 'last_reply_only', 'fresh_error', 'partial',
+    'trailing_tool', 'incomplete_finish', 'terminal_error', 'error_result', 'refusal',
+    'duplicate_index', 'old_index',
+])
+def test_trailing_whitespace_after_retry_in_raw_and_live(tmp_path, monkeypatch, fault):
+    import live_cli
+    from test_messages import worker
+
+    events = recovered()
+    events[1]['step_update']['text_delta'] = 'Earlier reply.\n'
+    events[-1:-1] = [
+        step('tool', 8),
+        step('agent_response', 9, state='ACTIVE', text_delta=' '),
+        step('agent_response', 9, text_delta='\n'),
+    ]
+    result = events[-1]['result']
+    if fault == 'structured':
+        events[4]['step_update']['error'] = {'message': 'Synthetic error'}
+    elif fault == 'mismatch':
+        result['response'] = 'Earlier reply. Recovered reply.'
+    elif fault == 'last_reply_only':
+        result['response'] = 'Recovered reply.'
+    elif fault == 'fresh_error':
+        events.insert(-4, step('error_message', 8))
+    elif fault == 'partial':
+        events[-2]['step_update']['state'] = 'ACTIVE'
+    elif fault == 'trailing_tool':
+        events.insert(-1, step('tool', 10))
+    elif fault == 'incomplete_finish':
+        events.insert(-1, step('finish', 10, state='ACTIVE'))
+    elif fault == 'terminal_error':
+        result['error'] = 'Synthetic failure'
+    elif fault == 'error_result':
+        result['status'] = 'ERROR'
+    elif fault == 'refusal':
+        refusal = 'Request is blocked due to the account restrictions for prohibited use policy'
+        events[6]['step_update']['text_delta'] = refusal
+        events[7]['step_update']['text_delta'] = ''
+        result['response'] = 'Earlier reply.\n' + refusal
+    elif fault == 'duplicate_index':
+        events.insert(-1, step('agent_response', 9, text_delta=''))
+    elif fault == 'old_index':
+        for event in events[-3:-1]:
+            event['step_update']['step_index'] = 4
+
+    assert completed_turn(events) is (fault is None)
+    cli = worker(tmp_path, 'gemini')
+    finished = []
+    monkeypatch.setattr(live_cli, 'emit', lambda event: None)
+    monkeypatch.setattr(cli, 'finish', lambda: finished.append(True))
+    for event in events[:-1]:
+        cli.stream_event(event)
+    if fault is None:
+        cli.stream_event(events[-1])
+        assert finished == [True]
+    else:
+        with pytest.raises(RuntimeError, match='Gemini turn failed'):
+            cli.stream_event(events[-1])
+        assert not finished
+
+
 @pytest.mark.parametrize('structured',[False,True])
 def test_live_projection_preserves_explicit_error_evidence(tmp_path,monkeypatch,structured):
  import live_cli

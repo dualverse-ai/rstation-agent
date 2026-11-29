@@ -7,6 +7,24 @@ from common import read, save
 from station.workers.cli import BaseCliWorkerBackend, PreparedCliWorkerLaunch
 
 NEON_XHIGH = "gemini-4-neon-xhigh"
+STREAM_CANCELLED = "stream input cancelled: context canceled"
+
+
+def cancelled_after_success(previous, current, sid):
+    if not sid or any(event.get("event") != "result" for event in (previous, current)):
+        return False
+    success, error = previous.get("result"), current.get("result")
+    if not isinstance(success, dict) or not isinstance(error, dict):
+        return False
+    response = success.get("response")
+    return (all(event.get("conversation_id", sid) == sid and result.get("conversation_id") == sid
+                and not result.get("is_error") and result.get("stop_reason") != "refusal"
+                for event, result in ((previous, success), (current, error)))
+            and success.get("status") == "SUCCESS" and not success.get("error")
+            and error.get("status") == "ERROR" and error.get("finished_reason") == "interrupted"
+            and error.get("error") == STREAM_CANCELLED
+            and isinstance(response, str) and bool(response.strip())
+            and error.get("response") == response and not provider_account_error(response))
 
 
 def model_selector(model_name):
@@ -36,7 +54,7 @@ def bare_retry_error(step):
             and step.get("step_type") == "error_message" and step.get("state") == "DONE")
 
 
-def completed_turn(events):
+def completed_turn(events, *, require_whitespace_recovery=False):
     """Use current-turn evidence when agy repeats an earlier terminal error."""
     completed_replies = []
     raw_replies = []
@@ -99,6 +117,8 @@ def completed_turn(events):
             result_is_latest = True
     if finish_incomplete or provider_account_error(response) or provider_account_error(result.get("response")):
         return False
+    if result.get("status") == "ERROR" and result.get("error") == STREAM_CANCELLED:
+        return False
     # In agy 1.3.5, a successful resumed turn exits zero but its JSON result
     # can retain ERROR from history. Partial responses and fresh errors fail.
     terminal_response = result.get("response", "").strip()
@@ -109,12 +129,21 @@ def completed_turn(events):
         # A bare native retry marker can precede a recovered response in the
         # same turn. Require explicit terminal SUCCESS and an exactly matched,
         # later completed reply; ERROR fallback never forgives such a marker.
-        return bool(result.get("status") == "SUCCESS" and not result.get("error")
-                    and result_is_latest and saw_user and recoverable_errors
-                    and completed_replies_valid and raw_replies_valid and finished and response.strip()
-                    and type(response_step) is int and response_step > last_error_step
-                    and (response_matches or terminal_response ==
-                         "".join(text for _, text in raw_replies).strip()))
+        if not (result.get("status") == "SUCCESS" and not result.get("error")
+                and result_is_latest and saw_user and recoverable_errors
+                and completed_replies_valid and raw_replies_valid and finished
+                and type(response_step) is int and response_step > last_error_step):
+            return False
+        raw_match = terminal_response == "".join(text for _, text in raw_replies).strip()
+        if response.strip():
+            return not require_whitespace_recovery and (response_matches or raw_match)
+        # A whitespace-only final step needs an exact match to the complete stream.
+        if not raw_match or not completed_replies:
+            return False
+        reply_step, reply_text = completed_replies[-1]
+        return last_error_step < reply_step < response_step and not provider_account_error(reply_text)
+    if require_whitespace_recovery:
+        return False
     if result.get("status") == "SUCCESS":
         return True
     return bool(result.get("status") == "ERROR" and saw_user and terminal_response

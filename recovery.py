@@ -530,6 +530,7 @@ class ResearchManager(CliJobManager):
         s.update(token=token or s.get("token"),resumes=0,next=time.time()+5,status="probe_ok" if self.probe else "continuing",
                  pid=None,last_success=time.time(),route_count=0,route_offset=index-seed)
         self._endpoint_resume_counts[name]=0
+        s.get('gemini_rotation', {}).pop('cancelled_retry_sid', None)
         s.pop('claude_compaction',None)
         self.persist(name);self.log(name,"Turn completed; continuing research." if not self.probe else "Model connectivity check passed.")
     def _block_model_refusal(self,name,failure):

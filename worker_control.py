@@ -390,7 +390,8 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
             raise ValueError('Worker settings changed; read status and use its current revision.')
         if not state.get('token') or state.get('session_unavailable'):
             raise ValueError('A usable saved session is required; this command never starts a new conversation.')
-        if state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed'):
+        if (state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed')
+                and not cancelled_control(run, name, base['worker']['kind'], state)):
             raise ValueError('Resolve the existing worker block before requesting a settings change.')
         if any(state.get(key, {}).get('failure_category') in ('model_refusal', 'session_unavailable')
                for key in ('session_adoption', 'worker_control', 'worker_control_hold')):
@@ -488,6 +489,15 @@ def _reject(folder, request, reason):
     (folder / 'worker-control-ready.json').unlink(missing_ok=True)
 
 
+def cancelled_control(run, name, kind, state):
+    if kind != 'gemini' or state.get('blocked_reason') != 'gemini_unclassified_failure':
+        return False
+    from types import SimpleNamespace
+    from gemini_failover import checkpoint_cancellation
+    return checkpoint_cancellation(SimpleNamespace(run=run, states={name: state}, active_sessions={}),
+                                   name, require_idle=False)
+
+
 def _process_requests(manager):
     """Called after polling, before scheduling launches. Never inspect a sibling's jobs."""
     if manager.probe or (manager.run / 'STOP').exists(): return
@@ -505,7 +515,9 @@ def _process_requests(manager):
                 process_fresh(manager, name, folder, request)
                 continue
             state = manager.states[name]; control = state.get('worker_control', {})
-            if (state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed') or
+            cancelled = cancelled_control(manager.run, name, original['kind'], state)
+            if ((state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed')
+                    and not cancelled) or
                     any(state.get(key, {}).get('failure_category') in ('model_refusal', 'session_unavailable')
                         for key in ('session_adoption', 'worker_control', 'worker_control_hold'))):
                 reject_malformed(folder, 'Resolve the existing worker block before requesting a settings change.')
@@ -521,7 +533,10 @@ def _process_requests(manager):
             work = folder.parent.resolve(); stat = work.stat()
             if (control.get('revision', 0) != request['spec']['expected_revision'] or
                     state.get('token') != request['session_id'] or state.get('session_unavailable') or
-                    state.get('blocked_reason') != request.get('expected_block') or (folder / 'session-adoption.json').exists() or
+                    (state.get('blocked_reason') != request.get('expected_block')
+                     and not (cancelled and request.get('expected_block') is None))
+                    or (cancelled and request.get('process_group') != state.get('last_process_group'))
+                    or (folder / 'session-adoption.json').exists() or
                     request['base_sha256'] != fingerprint(base_settings(current, name)) or
                     request['base_sha256'] != fingerprint(base_settings(manager.config, name)) or
                     request['pool_sha256'] != fingerprint(pool) or
@@ -533,6 +548,9 @@ def _process_requests(manager):
                 _reject(folder, request, 'Provider route is unavailable for this worker.')
                 continue
             if has_jobs(work): continue
+            if cancelled:
+                from gemini_failover import checkpoint_cancellation
+                if not checkpoint_cancellation(manager, name): continue
             from live_watchdog import group_has_work
             group = state.get('pid') or state.get('last_process_group') or request.get('process_group')
             if group and not alive(state.get('pid'), state.get('pid_token')) and group_has_work(group, set()): continue
@@ -551,6 +569,9 @@ def _process_requests(manager):
                 session.process.wait(timeout=5)
                 manager._close_cli_job_session_handles(session)
                 manager.active_sessions.pop(name, None)
+            if original['kind'] == 'gemini' and not cancelled:
+                from gemini_failover import checkpoint_cancellation
+                cancelled = checkpoint_cancellation(manager, name)
             updated = copy.deepcopy(state)
             settings = dict(control.get('settings', {}))
             if request['spec']['model'] is not None: settings['model'] = request['spec']['model']
@@ -564,6 +585,14 @@ def _process_requests(manager):
             updated.pop('gemini_recovery_route', None)
             updated.pop('blocked_reason', None)
             updated.pop('worker_control_hold', None)
+            if cancelled:
+                from antigravity import STREAM_CANCELLED
+                from gemini_failover import observe
+                rotation = updated['gemini_rotation']
+                observe(rotation, 'interrupted', time.time())
+                rotation.update(cancelled_retry_sid=state['token'], scheduled_launch=state['launches'],
+                                await_idle=True)
+                updated['last_error'] = STREAM_CANCELLED
             # This explicit control request supersedes the target's prior route pin only.
             if request['spec']['change_route'] and 'session_adoption' in updated:
                 updated['session_adoption'].pop('provider_route', None)

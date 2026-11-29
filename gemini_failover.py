@@ -6,8 +6,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from antigravity import NEON_XHIGH, provider_account_error
-from common import ROOT, read
+from antigravity import NEON_XHIGH, STREAM_CANCELLED, cancelled_after_success, completed_turn, provider_account_error
+from common import ROOT, alive, read
 
 HTTP_STATUS = re.compile(r'(?:\bhttp(?:/\d(?:\.\d)?)?\s+|\berror\s*:?\s*|\bstatus(?:_code)?["\s:=]+)([45]\d\d)\b', re.I)
 REFUSAL = re.compile(r'\b(refus(?:al|ed)|safety|safeguard|prohibited|permission.denied|policy violation|blocklist)\b', re.I)
@@ -196,7 +196,10 @@ def native_result(session):
                     continue
                 if event.get('type') == 'watchdog' and event.get('action') == 'resume_native':
                     return {'watchdog_interruption': True}
-                if event.get('step_update', {}).get('step_type') == 'user_input':
+                step = event.get('step_update', {})
+                if not isinstance(step, dict):
+                    return {}
+                if step.get('step_type') == 'user_input':
                     return {}
                 if event.get('event') == 'result' and isinstance(event.get('result'), dict):
                     return event['result']
@@ -213,6 +216,103 @@ def block(manager, name, reason):
         adoption.update(status='failed', failure_category=reason)
     manager.persist(name)
     return True
+
+
+def recovered_wrapper_turn(session, sid):
+    """Verify the specific false-negative against the unprojected terminal turn."""
+    path = Path(session.transcript_path)
+    try:
+        with path.with_name('stderr.txt').open('rb') as stderr:
+            if stderr.read(1024).strip() != b'Live CLI stopped: RuntimeError: Gemini turn failed':
+                return False
+        with path.open('rb') as transcript:
+            limit = 32 * 1024 * 1024
+            raw = transcript.read(limit + 1)
+        if len(raw) > limit or not raw.endswith(b'\n'):
+            return False
+        events = []
+        pending_tools = set()
+        last = None
+        completion_seen = False
+        for line in raw.split(b'\n')[:-1]:
+            event = json.loads(line)
+            if not isinstance(event, dict) or event.get('type') == 'watchdog':
+                return False
+            step, result = event.get('step_update', {}), event.get('result', {})
+            if any(not isinstance(part, dict) or part.get('conversation_id', sid) != sid
+                   for part in (event, step, result)):
+                return False
+            if event == {'type': 'turn.completed'}:
+                # A wrapper completion can sit between a prior result and the next input.
+                if (completion_seen or not last or last.get('conversation_id') != sid
+                        or last.get('status') != 'SUCCESS' or last.get('error')
+                        or last.get('is_error') or last.get('stop_reason') == 'refusal'
+                        or not completed_turn(events)):
+                    return False
+                completion_seen = True
+                continue
+            if event.get('event') == 'result':
+                if last is not None:
+                    return False
+                last = result
+            elif last is not None and step.get('step_type') != 'user_input':
+                return False
+            kind = step.get('step_type')
+            if kind == 'user_input':
+                if step.get('state') != 'DONE' or step.get('conversation_id') != sid:
+                    return False
+                events.clear()
+                last = None
+                completion_seen = False
+            elif kind == 'tool':
+                index = step.get('step_index')
+                if type(index) is not int or index < 0:
+                    return False
+                if step.get('state') in {'DONE', 'ERROR', 'FAILED', 'CANCELLED'}:
+                    pending_tools.discard(index)
+                else:
+                    pending_tools.add(index)
+            events.append(event)
+        return bool(last and event.get('event') == 'result'
+                    and last.get('conversation_id') == sid and last.get('status') == 'SUCCESS'
+                    and isinstance(last.get('response'), str) and last['response'].strip()
+                    and not last.get('error') and not last.get('is_error')
+                    and last.get('stop_reason') != 'refusal' and not pending_tools
+                    and completed_turn(events, require_whitespace_recovery=True))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def can_reclassify_turn(manager, name, state, session):
+    from live_watchdog import group_has_work
+    from worker_control import has_jobs
+
+    work = manager.run / name
+    runtime = work / '.runtime'
+    group = state.get('last_process_group')
+    rotation = state['gemini_rotation']
+    if (type(group) is not int or group <= 0 or state.get('fresh_session')
+            or state.get('status') not in {'blocked', 'continuing'}
+            or rotation.get('compact_launch') or rotation.get('compact_pending')
+            or (manager.run / 'STOP').exists() or (runtime / 'PAUSE').exists()
+            or (runtime / 'worker-control-request.json').exists()
+            or state.get('last_failure_category') in {'model_refusal', 'session_unavailable'}
+            or any(state.get(key, {}).get('failure_category') in {'model_refusal', 'session_unavailable'}
+                   for key in ('worker_control', 'session_adoption'))
+            or state.get('session_adoption', {}).get('status') in {'running', 'interrupted'}):
+        return False
+    try:
+        request = read(runtime / 'session-adoption.json')
+        if request is not None and (
+                request.get('backend') != 'gemini' or request.get('session_id') != state['token']
+                or request.get('expected_token') != state['token']
+                or request.get('expected_launches') != state['launches']):
+            return False
+        native = read(runtime / 'live_input.json', {})
+        return (not alive(native.get('pid'), native.get('token')) and not group_has_work(group, set())
+                and not has_jobs(work) and recovered_wrapper_turn(session, state['token']))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def guard(manager, name):
@@ -233,10 +333,15 @@ def guard(manager, name):
     if (state.get('blocked_reason') == 'gemini_unclassified_failure' and not hold
             and not state.get('session_unavailable') and not state.get('pid')
             and name not in manager.active_sessions and sid and rotation.get('session') == sid
-            and rotation.get('launch') == state.get('launches') and rotation.get('key')
+            and type(state.get('launches')) is int and state['launches'] > 0
+            and rotation.get('launch') == state['launches'] and rotation.get('key')
             and rotation.get('scheduled_launch') != state.get('launches')):
         session = latest_launch(manager, name)
         result = native_result(session)
+        if (result.get('error') == STREAM_CANCELLED
+                and not (manager.run / name / '.runtime/worker-control-request.json').exists()
+                and checkpoint_cancellation(manager, name)):
+            return retry_checkpoint_cancellation(manager, name)
         if result.get('conversation_id') == sid and (
                 invalid_tool_result(result) or model_unavailable(result, rotation['model'])
                 or exhausted_stream_reset(result, sid)):
@@ -245,6 +350,15 @@ def guard(manager, name):
                 adoption.update(status='pending')
                 adoption.pop('failure_category')
             schedule(manager, name, session, SimpleNamespace(category='infra_transient', resume_token=sid))
+        elif (rotation.get('reclassified_launch') != state['launches']
+                and can_reclassify_turn(manager, name, state, session)):
+            state.pop('blocked_reason')
+            rotation['reclassified_launch'] = state['launches']
+            state.update(status='continuing', next=0)
+            changed = True
+        else:
+            from gemini_saved_approval import recover
+            changed = recover(manager, name, session.transcript_path)
     if (state.get('blocked_reason') == 'worker_control_failed' and sid and not state.get('session_unavailable')
             and hold.get('failure_category') in ('provider_unavailable', 'infra_transient', 'resume_limit_exceeded')):
         # Migrate only diagnosed interruptions; inconclusive legacy failures need review.
@@ -294,6 +408,79 @@ def latest_launch(manager, name):
     return SimpleNamespace(transcript_path=path)
 
 
+def checkpoint_cancellation(manager, name, session=None, *, require_idle=True):
+    """Verify a saved interruption and that its original worker is idle."""
+    from controller_guard import pending_tools
+    from worker_control import fresh_process_absent, has_jobs
+
+    state = manager.states[name]
+    rotation = state.get('gemini_rotation', {})
+    sid, launch = state.get('token'), state.get('launches')
+    folder = manager.run / name / '.runtime'
+    active = manager.active_sessions.get(name)
+    path = latest_launch(manager, name).transcript_path
+    if (not sid or type(launch) is not int or launch < 1 or rotation.get('session') != sid
+            or rotation.get('launch') != launch or not rotation.get('key')
+            or rotation.get('cancelled_retry_sid') == sid
+            or rotation.get('scheduled_launch') == launch
+            or state.get('blocked_reason') not in (None, 'gemini_unclassified_failure')
+            or (state.get('blocked_reason') and state.get('status') != 'blocked')
+            or state.get('session_unavailable') or state.get('worker_control_hold')
+            or state.get('fresh_session') or rotation.get('compact_pending') or rotation.get('compact_launch')
+            or state.get('last_failure_category') in ('model_refusal', 'session_unavailable')
+            or state.get('session_adoption', {}).get('status') in ('pending', 'running', 'interrupted')
+            or any(record.get('session_id', sid) != sid
+                   or record.get('failure_category') in ('model_refusal', 'session_unavailable')
+                   for record in (state.get('worker_control', {}), state.get('session_adoption', {})))
+            or (require_idle and ((manager.run / 'STOP').exists() or (folder / 'PAUSE').exists()))
+            or (folder / 'session-adoption.json').exists()
+            or (session is not None and Path(session.transcript_path) != path)
+            or (active is not None and (active is not session or active.process.poll() is None))):
+        return False
+    try:
+        if path.resolve(strict=True) != path.absolute():
+            return False
+        limit = 32 * 1024 * 1024
+        with path.open('rb') as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit or not raw.endswith(b'\n'):
+            return False
+        events = [json.loads(line) for line in raw.split(b'\n')[:-1]]
+        if len(events) < 3 or not cancelled_after_success(*events[-2:], sid):
+            return False
+        if (events[0].get('event') != 'init' or events[0].get('conversation_id') != sid
+                or any(event.get('type') in ('watchdog', 'turn.failed') or
+                       any(part.get('conversation_id', sid) != sid
+                           or part.get('stop_reason') == 'refusal' or part.get('is_error')
+                           or part.get('denied_actions')
+                           for part in (event, event.get('step_update', {}), event.get('result', {})))
+                       for event in events)
+                or any(REFUSAL.search(str(event.get('result', {}).get('error') or ''))
+                       or provider_account_error(event.get('result', {}).get('response'))
+                       for event in events[:-2])
+                or not any(event.get('step_update', {}).get('step_type') == 'user_input'
+                           and event['step_update'].get('state') == 'DONE' for event in events[:-2])):
+            return False
+        return (not pending_tools(manager.run, dict(name=name, kind='gemini'), state)
+                and (not require_idle or fresh_process_absent(folder, state) and not has_jobs(folder.parent)))
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return False
+
+
+def retry_checkpoint_cancellation(manager, name):
+    state = manager.states[name]
+    rotation = state['gemini_rotation']
+    now = time.time()
+    observe(rotation, 'interrupted', now)
+    rotation.update(cancelled_retry_sid=state['token'], scheduled_launch=state['launches'],
+                    next_key=rotation['key'], await_idle=True)
+    state.pop('blocked_reason', None)
+    state.update(status='retrying', pid=None, next=now + 10, last_error=STREAM_CANCELLED,
+                 retry_total=state.get('retry_total', 0) + 1)
+    manager.persist(name)
+    return True
+
+
 def schedule(manager, name, session, failure):
     if manager.probe or manager.worker(name)['kind'] != 'gemini':
         return False
@@ -315,6 +502,12 @@ def schedule(manager, name, session, failure):
             or sid and getattr(failure, 'resume_token', None) not in (None, sid)
             or sid and result.get('conversation_id') not in (None, sid)):
         return block(manager, name, 'session_identity_conflict')
+    if error == STREAM_CANCELLED:
+        request = manager.run / name / '.runtime/worker-control-request.json'
+        if (failure.category == 'infra_transient' and checkpoint_cancellation(manager, name, session)
+                and not request.exists()):
+            return retry_checkpoint_cancellation(manager, name)
+        return block(manager, name, 'gemini_unclassified_failure')
     if not rotation.get('key'):
         # A legacy controller can reach its budget check before its first new launch.
         if session is None and failure.category == 'resume_limit_exceeded' and sid:
