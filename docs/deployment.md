@@ -8,6 +8,8 @@ The guardian and root issuer must use the same absolute `RSTATION_UPGRADE_STORE`
 
 Use `RSTATION_FRESH_APPROVAL_DIR`, `RSTATION_GEMINI_SAVED_APPROVAL_DIR`, and `RSTATION_GEMINI_FAILED_CLAIM_DIR` for the corresponding protected approval and permit readers and issuers. When migrating, point each at its existing store. Set the applicable variables in the worker controller service and root issuer environments. The approval checks still require protected directory ownership and modes. Missing configuration leaves protected actions unavailable until the operator configures them. [Protected handoff](controller-upgrades.md)
 
+For the ordinary launcher, put reader settings in the installation's ignored `.env` or export them in the launcher environment. Exported settings take precedence. The launcher passes its effective settings to newly started controllers and guardians, and manual fresh and failed-claim commands use the same configuration. Process environment changes take effect on startup. Root issuers require explicit environment settings from a trusted operator and do not load the launcher's `.env`.
+
 Set `RSTATION_GEMINI_TOOL_RESULT_HOSTS` to the comma-separated exact upstream hostnames requiring Gemini tool-result correction. The selection also enables SSE normalization for those hosts. Apply the same setting to the controller and to the account that prepares explicit failed-claim recovery. Recovery still verifies the existing policy and root permit. Ordinary configurable SSE compatibility remains available through the run configuration.
 
 ## Fleet dashboard

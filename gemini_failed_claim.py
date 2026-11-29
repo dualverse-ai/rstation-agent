@@ -273,8 +273,8 @@ def request_at(folder):
     return request['id']
 
 
-def workspace_permit(folder, request_id):
-    permit = permits.load(request_id)
+def workspace_permit(folder, request_id, *, directory=None):
+    permit = permits.load(request_id, directory=directory) if directory is not None else permits.load(request_id)
     work = folder.parent
     info = work.stat()
     identity = dict(path=str(work), device=info.st_dev, inode=info.st_ino)
@@ -293,7 +293,7 @@ def queue(run, name, request_id, environment):
     require(folder.resolve(strict=True) == folder and folder.stat().st_uid == os.geteuid() != 0,
             'Use the unprivileged controller account in the original workspace.')
     with control_lock(folder):
-        permit = workspace_permit(folder, request_id)
+        permit = workspace_permit(folder, request_id, directory=environment.get('RSTATION_GEMINI_FAILED_CLAIM_DIR'))
         state = permits.decode(evidence(folder / 'state.json'))
         if APPLIED in state:
             _, expected = authenticated_correction(folder, state, permit)

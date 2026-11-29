@@ -99,6 +99,42 @@ def test_native_error_with_zero_exit_resumes_same_session(tmp_path):
     finally:m.close()
 
 
+@pytest.mark.parametrize('configured', [True, False])
+def test_dotenv_compatibility_reaches_live_native_launch(tmp_path, monkeypatch, configured):
+    import common
+    from urllib.parse import urlsplit
+
+    c = config(tmp_path)
+    c.update(live_input=True, gemini_sse_compat=False)
+    c['workers'][0]['model'] = 'gemini-4-argon'
+    save(tmp_path / 'run.json', c)
+    prepare_workspaces(tmp_path, c)
+    native = tmp_path / 'agy'
+    native.write_text('#!' + sys.executable + '\n' + '''import os,pathlib
+from urllib.parse import urlsplit
+pathlib.Path('observed-host').write_text(urlsplit(os.environ['GOOGLE_GEMINI_BASE_URL']).hostname)
+''')
+    native.chmod(0o755)
+    monkeypatch.setattr(common, 'ROOT', tmp_path)
+    monkeypatch.delenv('RSTATION_MANAGED_ENVIRONMENT', raising=False)
+    for key in ('ANTIGRAVITY_BIN_PATH', 'RSTATION_WORKER_GEMINI_API_KEY',
+                'RSTATION_WORKER_GEMINI_BASE_URL', 'RSTATION_GEMINI_TOOL_RESULT_HOSTS',
+                'GEMINI_API_KEY', 'GEMINI_BASE_URL'):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / '.env').write_text(
+        f'ANTIGRAVITY_BIN_PATH={native}\nRSTATION_WORKER_GEMINI_API_KEY=synthetic-key\n'
+        'RSTATION_WORKER_GEMINI_BASE_URL=https://relay.example\n'
+        f'RSTATION_GEMINI_TOOL_RESULT_HOSTS={"relay.example" if configured else "other.example"}\n')
+    manager = ResearchManager(tmp_path, c, common.safe_environment())
+    try:
+        assert manager.launch_cli_job('gemini_1')
+        drain(manager)
+        expected = '127.0.0.1' if configured else urlsplit('https://relay.example').hostname
+        assert (tmp_path / 'gemini_1/observed-host').read_text() == expected
+    finally:
+        manager.close()
+
+
 def test_invalid_gemini_route_defers_claim_and_uses_repaired_snapshot(tmp_path, monkeypatch):
     import gemini_failover
 

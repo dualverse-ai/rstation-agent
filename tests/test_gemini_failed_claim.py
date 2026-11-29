@@ -313,6 +313,27 @@ def test_cli_proposal_is_read_only_and_valid(incident, monkeypatch, capsys):
     assert (incident.folder / 'state.json').read_bytes() == incident.raw
 
 
+def test_manual_queue_reads_permit_store_from_dotenv(incident, tmp_path, monkeypatch, capsys):
+    import common
+
+    store = tmp_path / 'reviewed-permits'
+    monkeypatch.setattr(common, 'ROOT', tmp_path)
+    monkeypatch.setenv('RSTATION_AGENT_DATA', str(incident.run.parent))
+    for key in ('RSTATION_MANAGED_ENVIRONMENT', 'RSTATION_GEMINI_FAILED_CLAIM_DIR',
+                'RSTATION_GEMINI_TOOL_RESULT_HOSTS'):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / '.env').write_text(f'RSTATION_GEMINI_FAILED_CLAIM_DIR={store}\n'
+                                  'RSTATION_GEMINI_TOOL_RESULT_HOSTS=provider.example\n')
+
+    def load(request_id, *, directory):
+        assert request_id == REQUEST_ID and directory == str(store)
+        return incident.record
+
+    monkeypatch.setattr(permits, 'load', load)
+    repair.cli(['queue', incident.run.name, NAME, '--request-id', REQUEST_ID])
+    assert capsys.readouterr().out == 'queued\n'
+
+
 def test_unprivileged_standalone_issuer_is_rejected(incident):
     script = Path(permits.__file__).resolve()
     proc = subprocess.run([sys.executable, '-IS', str(script), 'issue', '--attest-prestart'],

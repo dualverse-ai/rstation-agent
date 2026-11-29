@@ -125,7 +125,8 @@ def queue_fresh(run, name, *, expected_revision, expected_session, request_id, e
     spec = dict(action='fresh', expected_revision=expected_revision, expected_session=expected_session)
     with control_lock(folder):
         previous = read_request(folder)
-        approval = approved(request_id)
+        directory = (environment or {}).get('RSTATION_FRESH_APPROVAL_DIR')
+        approval = approved(request_id, directory=directory) if directory is not None else approved(request_id)
         receipt = read_receipt(folder, request_id) if approval and approval['request']['workspace'] == workspace_identity(folder) else None
         for existing in (receipt, previous):
             if existing and existing['id'] == request_id:

@@ -91,6 +91,33 @@ def finish_mock_turn(manager, *, expected_deliveries=()):
     drain(manager)
 
 
+def test_fresh_cli_reads_approval_store_from_dotenv(slot, monkeypatch, capsys):
+    import common
+    import worker_control
+    from controller_guard import code_revision
+    import os
+
+    manager, _, env, _ = slot
+    proposal = submit(manager, env)
+    store = manager.run / 'test-approvals'
+    monkeypatch.setattr(common, 'ROOT', manager.run)
+    monkeypatch.setenv('RSTATION_AGENT_DATA', str(manager.run.parent))
+    monkeypatch.delenv('RSTATION_MANAGED_ENVIRONMENT', raising=False)
+    monkeypatch.delenv('RSTATION_FRESH_APPROVAL_DIR', raising=False)
+    (manager.run / '.env').write_text(f'RSTATION_FRESH_APPROVAL_DIR={store}\n')
+    save(manager.run / 'controller.json', dict(pid=os.getpid(), token=pid_token(os.getpid()),
+                                               code_revision=code_revision()))
+
+    def approved(request_id, *, directory):
+        assert directory == str(store)
+        return read(store / request_id)
+
+    monkeypatch.setattr(worker_control, 'approved', approved)
+    worker_control.cli([manager.run.name, NAME, 'fresh', '--expect-revision', '0',
+                        '--expect-session', manager.states[NAME]['token'], '--request-id', proposal['id']])
+    assert json.loads(capsys.readouterr().out) == proposal
+
+
 def test_explicit_fresh_native_lifecycle_with_gpu_and_mail(slot):
     m, config, env, work = slot
     folder = work / '.runtime'

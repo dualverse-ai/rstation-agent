@@ -64,6 +64,32 @@ def test_restart_then_stop_and_secret_not_written(tmp_path):
         if service.child:cleanup(service.child)
 
 
+def test_dotenv_guardian_restarts_with_configured_store(tmp_path, monkeypatch):
+    import common
+
+    run, _, _ = fixture_run(tmp_path)
+    path = tmp_path / 'operator'
+    path.mkdir()
+    monkeypatch.setattr(common, 'ROOT', tmp_path)
+    monkeypatch.delenv('RSTATION_MANAGED_ENVIRONMENT', raising=False)
+    monkeypatch.delenv('RSTATION_UPGRADE_STORE', raising=False)
+    (tmp_path / '.env').write_text(f'RSTATION_UPGRADE_STORE={path}\n')
+    command = [sys.executable, '-c',
+               'import os,pathlib; pathlib.Path("observed-store").write_text(os.environ["RSTATION_UPGRADE_STORE"])']
+    monkeypatch.chdir(run)
+    service = ControllerGuard(run, common.safe_environment(), command)
+    try:
+        assert service.tick()
+        assert service.child.wait(timeout=5) == 0
+        service.next_start = 0
+        assert service.tick()
+        assert service.child.wait(timeout=5) == 0
+        assert (run / 'observed-store').read_text() == str(path)
+    finally:
+        if service.child:
+            cleanup(service.child)
+
+
 def test_solved_does_not_disable_research_guard(tmp_path):
     run,_,_=fixture_run(tmp_path)
     save(run/'controller.json',dict(reason='problem_solved'))

@@ -1,5 +1,7 @@
 # rStation Agent
 
+This repository is public. Keep real hostnames, accounts, deployment paths and ports, credentials, inventory, and per-host artifacts out of every tracked file. Use reserved names and disposable values in tests and keep real settings in ignored local files. Run the staged publication check before committing. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Worker context policy
 
 **Every rStation worker must have a context window of at least 300,000 tokens. Only the human user can explicitly approve a reduction, including a temporary reduction or a change from a larger window to 300,000. Agents cannot grant this approval.**

@@ -118,9 +118,9 @@ def read_at(directory, request_id):
     return record
 
 
-def load(request_id):
-    with trusted_directory(DIRECTORY) as directory:
-        return read_at(directory, request_id)
+def load(request_id, *, directory=None):
+    with trusted_directory(DIRECTORY if directory is None else directory) as fd:
+        return read_at(fd, request_id)
 
 
 def issue(record):

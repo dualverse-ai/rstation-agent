@@ -78,8 +78,8 @@ def read_record(path, *, directory=None, trusted=False):
 
 
 @contextmanager
-def approval_directory():
-    path = Path(APPROVALS or '')
+def approval_directory(directory):
+    path = Path(directory or '')
     if not path.is_absolute() or '..' in path.parts or path == Path('/'):
         raise ValueError('Configure an absolute RSTATION_FRESH_APPROVAL_DIR.')
     flags = OPEN | os.O_DIRECTORY
@@ -94,11 +94,11 @@ def approval_directory():
         yield fd
 
 
-def approved(request_id):
+def approved(request_id, *, directory=None):
     if not canonical_uuid(request_id):
         return None
     try:
-        with approval_directory() as fd:
+        with approval_directory(APPROVALS if directory is None else directory) as fd:
             record = read_record(request_id + '.json', directory=fd, trusted=True)
         if (fields(record, 'request', 'native_id') and valid_request(record['request']) and
                 record['request']['id'] == request_id and canonical_uuid(record['native_id']) and
@@ -115,7 +115,7 @@ def issue(request):
     if not valid_request(request):
         raise ValueError('Invalid fresh conversation proposal.')
     filename = request['id'] + '.json'
-    with approval_directory() as fd:
+    with approval_directory(APPROVALS) as fd:
         existing = approved(request['id'])
         if existing and existing['request'] == request:
             return existing

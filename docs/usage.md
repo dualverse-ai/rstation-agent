@@ -83,7 +83,7 @@ Use the launcher revision that the running controller has loaded. Read the slot'
 ```sh
 ./agents worker RUN claude_1 status
 ./agents worker RUN claude_1 fresh --expect-session SID --expect-revision REVISION --request-id UUID > proposal.json
-sudo /usr/bin/python3 -I /trusted/launcher/fresh_approval.py < proposal.json
+sudo RSTATION_FRESH_APPROVAL_DIR="$approval_store" /usr/bin/python3 -I /trusted/launcher/fresh_approval.py < proposal.json
 ./agents worker RUN claude_1 status
 ```
 
