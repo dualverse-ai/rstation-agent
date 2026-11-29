@@ -128,12 +128,61 @@ def test_hapi_ambiguous_image_results_are_preserved(variant):
     assert tool_result_roles(encoded) == encoded
 
 
-def test_hapi_parallel_results_keep_image_nested_and_repair_role():
+def test_hapi_parallel_plain_text_and_image_results():
     request = example()
-    request['contents'][1]['parts'][1] = image_example()['contents'][1]['parts'][0]
+    calls, replies = request['contents']
+    image_result = image_example()['contents'][1]['parts'][0]
+    image_result['functionResponse']['id'] = 'c'
+    calls['parts'].append({'functionCall': {'name': 'read_file', 'id': 'c', 'args': {'Path': 'c'}}})
+    replies['parts'].append(image_result)
+    replies['parts'][1]['functionResponse']['parts'] = [{'text': 'fixture\ud800'}]
     expected = copy.deepcopy(request)
-    expected['contents'][1]['role'] = 'user'
+    reply = expected['contents'][1]
+    reply['role'] = 'user'
+    converted = reply['parts'][1]['functionResponse']
+    converted['response']['parts'] = converted.pop('parts')
+    reply['parts'].extend(reply['parts'][2]['functionResponse'].pop('parts'))
     repaired = tool_result_roles(json.dumps(request).encode())
+    assert json.loads(repaired) == expected
+    assert tool_result_roles(repaired) == repaired
+
+
+@pytest.mark.parametrize('variant', ['matched', 'duplicate', 'reordered', 'mismatched_name',
+                                     'mismatched_id', 'image_metadata', 'response_ref'])
+def test_hapi_parallel_images_follow_their_own_results(variant):
+    request = example()
+    calls, replies = [turn['parts'] for turn in request['contents']]
+    first, second = [reply['functionResponse'] for reply in replies]
+    first['parts'] = image_example()['contents'][1]['parts'][0]['functionResponse']['parts']
+    second['parts'] = [
+        {'inlineData': {'mimeType': 'image/jpeg', 'data': 'CAkKCw=='}},
+        {'inlineData': {'mimeType': 'image/png', 'data': 'DA0ODw=='}},
+    ]
+    if variant == 'duplicate':
+        calls[1]['functionCall']['id'] = second['id'] = first['id']
+    elif variant == 'reordered':
+        calls.reverse()
+    elif variant == 'mismatched_name':
+        calls[1]['functionCall']['name'] = 'unrelated'
+    elif variant == 'mismatched_id':
+        calls[1]['functionCall']['id'] = 'unrelated'
+    elif variant == 'image_metadata':
+        first['parts'][0]['inlineData']['displayName'] = 'fixture.png'
+    elif variant == 'response_ref':
+        first['response']['output'] = [{'$ref': 'fixture.png'}]
+
+    encoded = json.dumps(request).encode()
+    repaired = tool_result_roles(encoded)
+    if variant in ('duplicate', 'reordered', 'mismatched_name', 'mismatched_id'):
+        assert repaired == encoded
+        return
+    expected = copy.deepcopy(request)
+    reply = expected['contents'][1]
+    reply['role'] = 'user'
+    first_reply, second_reply = reply['parts']
+    first_images = first_reply['functionResponse'].pop('parts') if variant == 'matched' else []
+    second_images = second_reply['functionResponse'].pop('parts')
+    reply['parts'] = [first_reply, *first_images, second_reply, *second_images]
     assert json.loads(repaired) == expected
     assert tool_result_roles(repaired) == repaired
 

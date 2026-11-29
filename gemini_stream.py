@@ -132,17 +132,19 @@ def tool_result_roles(body):
             turn['role'] = 'user'
             changed = True
 
-        # Gemini CLI's compatibility format places media after the tool result.
-        # A single matched call avoids ambiguity when the images become siblings.
-        if len(results) == 1:
-            result = results[0]
+        # Gemini CLI's compatibility format places media after its own tool result.
+        adapted = []
+        for reply, result in zip(replies, results):
+            adapted.append(reply)
             extra = result.get('parts')
             response = result.get('response')
             if (set(result) == {'id', 'name', 'response', 'parts'} and isinstance(response, dict)
                     and 'parts' not in response and isinstance(extra, list) and extra
                     and all(inline_image_part(part) for part in extra) and not has_part_reference(response)):
-                replies.extend(result.pop('parts'))
-                changed = True
+                adapted.extend(result.pop('parts'))
+        if len(adapted) > len(replies):
+            turn['parts'] = adapted
+            changed = True
 
     for turn in history:
         parts = turn.get('parts') if isinstance(turn, dict) else None
