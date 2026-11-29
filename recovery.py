@@ -204,8 +204,13 @@ class ResearchManager(CliJobManager):
     def _load_cli_job_state(self,name):
         from provider_control import refresh
         refresh(self,name)
+        if not self.probe and self.worker(name)["kind"] == "gemini":
+            from gemini_failed_claim import apply_pending
+            repair_ready = apply_pending(self, name)
+        else:
+            repair_ready = True
         from worker_control import guard_launch
-        if self.states[name].get("blocked_reason") in {"model_refusal","claude_compaction_failed"} or not guard_launch(self,name):
+        if not repair_ready or self.states[name].get("blocked_reason") in {"model_refusal","claude_compaction_failed"} or not guard_launch(self,name):
             s=self.states[name]
             return CliJobState(self.worker(name)["kind"],s["spawn"],s["resumes"],2**31,14,s.get("token"),s.get("next",0),False,False)
         s=self.states[name]
@@ -250,6 +255,10 @@ class ResearchManager(CliJobManager):
                     self._gemini_route_log_after[name] = now + 60
                 return None
             self._gemini_route_log_after.pop(name, None)
+            if 'gemini_failed_claim_repair' in s:
+                from gemini_failed_claim import first_resume_allowed
+                if not first_resume_allowed(self, name, s, pool, decision):
+                    return None
         s.update(spawn=decision.spawn_count,resumes=decision.resume_count,launches=s["launches"]+1,
                  status="starting",route_count=decision.endpoint_resume_count or 0)
         fresh=s.get('fresh_session', {})
@@ -1058,10 +1067,13 @@ class ResearchManager(CliJobManager):
     def check_storage(self):
         if time.time()-self.last_storage<600:return
         self.last_storage=time.time()
+        from gemini_failed_claim import preserve_state_snapshot
         for w in self.config["workers"]:
             work=self.run/w["name"];size=workspace_bytes(work)
-            self.states[w["name"]]["workspace_bytes"]=size
-            self.persist(w["name"])
+            state = self.states[w["name"]]
+            if not preserve_state_snapshot(work / ".runtime", state):
+                state["workspace_bytes"] = size
+                self.persist(w["name"])
             text=f"Workspace use: {size/1e9:.2f} GB / {self.config['storage_gb']:g} GB advisory budget.\n"
             if size>self.config["storage_gb"]*1e9*.9:
                 text+="Approaching or exceeding your budget: remove disposable files while preserving research results.\n"

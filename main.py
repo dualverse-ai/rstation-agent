@@ -404,6 +404,10 @@ def main(argv=None):
         try: cli(argv[1:])
         except (ValueError, OSError) as exc: raise SystemExit(str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
         return
+    if argv and argv[0] == 'gemini-failed-claim':
+        from gemini_failed_claim import cli
+        cli(argv[1:])
+        return
     if argv and argv[0]=='restart-timer':
         from restart_timer import cli
         try: cli(argv[1:])
