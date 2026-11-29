@@ -134,6 +134,7 @@ class ResearchManager(CliJobManager):
         self.run,self.config,self.env=Path(run),config,dict(env)
         self.probe=probe
         self.states={};self.routers={};self.log_offsets={};self.pending_tools={}
+        self._gemini_route_log_after={}
         from provider_control import initial_routes
         self.route_lists=initial_routes(run,config,env)
         self.bin_paths={kind:executable(kind,env) for kind in self.route_lists}
@@ -236,6 +237,19 @@ class ResearchManager(CliJobManager):
         from worker_control import guard_launch
         if self.states[name].get("blocked_reason") in {"model_refusal","claude_compaction_failed"} or not guard_launch(self,name):return None
         s=self.states[name]
+        gemini_routes = None
+        if not self.probe and self.worker(name)["kind"] == "gemini":
+            from gemini_failover import choose, eligible
+            try:
+                pool = [dict(route) for route in eligible(self, name)]
+                gemini_routes = pool, choose(s, pool)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                now = time.monotonic()
+                if now >= self._gemini_route_log_after.get(name, 0):
+                    self.log(name, "Gemini launch deferred. Check the enabled routes and installation profile.")
+                    self._gemini_route_log_after[name] = now + 60
+                return None
+            self._gemini_route_log_after.pop(name, None)
         s.update(spawn=decision.spawn_count,resumes=decision.resume_count,launches=s["launches"]+1,
                  status="starting",route_count=decision.endpoint_resume_count or 0)
         fresh=s.get('fresh_session', {})
@@ -246,6 +260,9 @@ class ResearchManager(CliJobManager):
             sync_directory(self.run/name/'.runtime')
         else:
             self.persist(name)
+        if gemini_routes is not None:
+            # Pass the validated routes to this attempt without persisting credentials.
+            return {**s, 'gemini_launch_routes': gemini_routes}
         return s
     def _build_cli_job_launch_spec(self,name,session_id,decision,claimed):
         w=self.worker(name);work=(self.run/name).resolve()
@@ -255,18 +272,20 @@ class ResearchManager(CliJobManager):
         explicit_fresh=fresh.get('phase')=='started' and not decision.is_resume
         # Reconsider the preferred route only when launching a new native turn.
         # A small probe must never interrupt a productive backup conversation.
-        launch_pool = self.provider_pool(name)
         if w["kind"] == "gemini":
             from gemini_failover import begin, choose, eligible
-            launch_pool = eligible(self, name)
-            if self.probe:
-                index = w.get('route_seed', 0) % len(launch_pool)
+            gemini_routes = claimed.get('gemini_launch_routes')
+            if gemini_routes is None:
+                launch_pool = eligible(self, name)
+                index = w.get('route_seed', 0) % len(launch_pool) if self.probe else choose(self.states[name], launch_pool)
             else:
-                index = choose(self.states[name], launch_pool)
+                launch_pool, index = gemini_routes
+            if not self.probe:
                 begin(self.states[name], launch_pool, index, w['model'])
                 self._provider_secrets.update(r['api_key'] for r in launch_pool)
             route = launch_pool[index]
         else:
+            launch_pool = self.provider_pool(name)
             index=(w.get("route_seed",0)+self.states[name].get("route_offset",0)+count//2)%len(launch_pool)
             recovery_route=self.states[name].pop("gemini_recovery_route",None)
             from worker_control import selected_route

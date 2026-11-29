@@ -1,10 +1,12 @@
 """Native Antigravity event fixtures and subprocess recovery regressions."""
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 import sys
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 import pytest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from antigravity import AntigravityResume, prepare_profile, completed_turn
@@ -95,6 +97,122 @@ def test_native_error_with_zero_exit_resumes_same_session(tmp_path):
         assert m.launch_cli_job(name);drain(m)
         assert read(tmp_path/name/'args3.json')[-1]=='retained-gemini'
     finally:m.close()
+
+
+def test_invalid_gemini_route_defers_claim_and_uses_repaired_snapshot(tmp_path, monkeypatch):
+    import gemini_failover
+
+    name = 'gemini_1'
+    sid = 'retained-gemini'
+    config_data = config(tmp_path)
+    config_data['workers'][0]['model'] = 'gemini-fixture'
+    env = environment(tmp_path)
+    save(tmp_path / 'run.json', config_data)
+    prepare_workspaces(tmp_path, config_data)
+    manager = ResearchManager(tmp_path, config_data, env)
+    monkeypatch.setattr(gemini_failover, 'ROOT', tmp_path)
+    runtime = tmp_path / name / '.runtime'
+    added = {'base_url': 'https://added.invalid', 'api_key': 'added-fixture-key'}
+    added_key = gemini_failover.key_id(added)
+    enabled = [gemini_failover.key_id(manager.provider_pool(name)[0]), added_key]
+    policy_path = tmp_path / 'gemini-routing.json'
+    policy = {'enabled': enabled, 'include_installation_profile': False}
+    save(policy_path, policy)
+    (tmp_path / '.env').write_text(
+        f"RSTATION_WORKER_GEMINI_BASE_URL={added['base_url']}\n"
+        f"RSTATION_WORKER_GEMINI_API_KEY={added['api_key']}\n"
+    )
+    state = manager.states[name]
+    state.update(token=sid, status='retrying', spawn=1, resumes=3, launches=7,
+                 route_count=4, retry_total=2,
+                 gemini_rotation={'launch': 7, 'session': sid, 'next_key': added_key, 'failures': 1})
+    manager._endpoint_resume_counts[name] = 4
+    manager.persist(name)
+    before = deepcopy(state)
+    log_path = runtime / 'console.log'
+    try:
+        with monkeypatch.context() as clock:
+            now = 100
+            clock.setattr(time, 'monotonic', lambda: now)
+            for now in (100, 101, 159):
+                assert not manager.launch_cli_job(name)
+                assert manager.states[name] == read(runtime / 'state.json') == before
+                assert manager._endpoint_resume_counts[name] == 4
+                assert not manager.active_sessions
+                assert not list(runtime.glob('launch_*'))
+            assert len(log_path.read_text().splitlines()) == 1
+            now = 160
+            assert not manager.launch_cli_job(name)
+            assert len(log_path.read_text().splitlines()) == 2
+
+        save(policy_path, {**policy, 'include_installation_profile': True})
+        # Change policy immediately after the claim. The spec must still use
+        # the same eligible routes that were used to validate this claim.
+        persist = manager.persist
+
+        def change_policy_after_claim(worker):
+            persist(worker)
+            if manager.states[worker]['status'] == 'starting':
+                save(policy_path, policy)
+
+        monkeypatch.setattr(manager, 'persist', change_policy_after_claim)
+        (tmp_path / name / 'count').write_text('1')
+        assert manager.launch_cli_job(name)
+        assert not manager.launch_cli_job(name)
+        claimed = read(runtime / 'state.json')
+        assert (claimed['launches'], claimed['resumes'], claimed['route_count']) == (8, 4, 5)
+        assert manager._endpoint_resume_counts[name] == 5
+        assert claimed['gemini_rotation']['key'] == added_key
+        assert claimed['gemini_rotation']['enabled'] == enabled
+        assert read(policy_path) == policy
+        drain(manager)
+        args = read(tmp_path / name / 'args2.json')
+        assert args[args.index('--conversation') + 1] == sid
+        assert manager.states[name]['token'] == sid
+        assert (tmp_path / name / 'count').read_text() == '2'
+        logs = log_path.read_text()
+        assert logs.count('Gemini launch deferred.') == 2
+        for private_value in (added['api_key'], added['base_url'], env['RSTATION_WORKER_GEMINI_API_KEY']):
+            assert private_value not in logs
+            assert private_value not in (runtime / 'state.json').read_text()
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize('condition', ['active', 'blocked', 'hold', 'backoff', 'job'])
+def test_gemini_route_preflight_respects_existing_launch_gates(tmp_path, monkeypatch, condition):
+    import gemini_failover
+    import worker_control
+
+    name = 'gemini_1'
+    manager = ResearchManager(tmp_path, config(tmp_path), environment(tmp_path))
+    state = manager.states[name]
+    state.update(token='saved', status='continuing')
+    if condition == 'active':
+        manager.active_sessions[name] = SimpleNamespace()
+    elif condition == 'blocked':
+        state.update(status='blocked', blocked_reason='gemini_unclassified_failure')
+    elif condition == 'hold':
+        state['worker_control_hold'] = {'session_id': 'saved', 'failure_category': 'infra_transient'}
+    elif condition == 'backoff':
+        state['next'] = time.time() + 600
+    elif condition == 'job':
+        state['gemini_rotation'] = {'await_idle': True}
+        monkeypatch.setattr(worker_control, 'has_jobs', lambda work: True)
+    manager.persist(name)
+    snapshot = deepcopy(state)
+
+    def unexpected_route_lookup(*args):
+        pytest.fail('Ineligible workers must not resolve routes for a launch.')
+
+    monkeypatch.setattr(gemini_failover, 'eligible', unexpected_route_lookup)
+    try:
+        assert not manager.launch_cli_job(name)
+        assert manager.states[name] == read(tmp_path / name / '.runtime/state.json') == snapshot
+        assert manager._endpoint_resume_counts[name] == 0
+    finally:
+        manager.active_sessions.clear()
+        manager.close()
 
 
 def test_interruption_and_pause_preserve_workspace(tmp_path):
