@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from antigravity import NEON_XHIGH
 
 
-def neon_xhigh_request(path, body):
+def neon_xhigh_request(path, body, *, hapi=False):
     """Restore native XHIGH on Neon generation requests with a capacity override."""
     if not re.fullmatch(r'/v1(?:beta)?/models/gemini-4-neon:(?:streamGenerateContent|generateContent)',
                         urlsplit(path).path):
@@ -35,7 +35,8 @@ def neon_xhigh_request(path, body):
         return body
     thinking.pop('thinkingBudget', None)
     thinking['thinkingLevel'] = 'XHIGH'
-    return json.dumps(request, ensure_ascii=False).encode()
+    # Keep escaped lone surrogates intact when rewriting HAPI tool output.
+    return json.dumps(request, ensure_ascii=False).encode(errors='backslashreplace' if hapi else 'strict')
 
 
 class SSEComments:
@@ -72,8 +73,33 @@ class SSEComments:
         return bytes(output)
 
 
+def inline_image_part(part):
+    if not isinstance(part, dict) or set(part) != {'inlineData'}:
+        return False
+    image = part['inlineData']
+    if not isinstance(image, dict) or set(image) != {'data', 'mimeType'}:
+        return False
+    mime, data = image['mimeType'], image['data']
+    return (isinstance(mime, str) and re.fullmatch(r'image/[a-zA-Z0-9][a-zA-Z0-9.+-]*', mime)
+            and isinstance(data, str) and len(data) % 4 == 0
+            and re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', data) is not None)
+
+
+def has_part_reference(response):
+    pending = [response]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if '$ref' in value:
+                return True
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    return False
+
+
 def tool_result_roles(body):
-    """Match native result-only model turns to the immediately preceding calls."""
+    """Adapt native tool-result roles and parts to HAPI's Gemini interface."""
     if b'"functionResponse"' not in body:
         return body
     try:
@@ -85,7 +111,8 @@ def tool_result_roles(body):
         return body
     changed = False
     for previous, turn in zip(history, history[1:]):
-        if not all(isinstance(row, dict) and row.get('role') == 'model' for row in (previous, turn)):
+        if (not isinstance(previous, dict) or previous.get('role') != 'model'
+                or not isinstance(turn, dict) or turn.get('role') not in ('model', 'user')):
             continue
         replies = turn.get('parts')
         parts = previous.get('parts')
@@ -99,10 +126,42 @@ def tool_result_roles(body):
                    and isinstance(item.get('id'), str) and item['id'] for item in calls + results):
             continue
         ids = [(call['id'], call['name']) for call in calls]
-        if len({ident for ident, name in ids}) == len(ids) and ids == [(r['id'], r['name']) for r in results]:
+        if len({ident for ident, name in ids}) != len(ids) or ids != [(r['id'], r['name']) for r in results]:
+            continue
+        if turn['role'] == 'model':
             turn['role'] = 'user'
             changed = True
-    return json.dumps(request, ensure_ascii=False).encode() if changed else body
+
+        # Gemini CLI's compatibility format places media after the tool result.
+        # A single matched call avoids ambiguity when the images become siblings.
+        if len(results) == 1:
+            result = results[0]
+            extra = result.get('parts')
+            response = result.get('response')
+            if (set(result) == {'id', 'name', 'response', 'parts'} and isinstance(response, dict)
+                    and 'parts' not in response and isinstance(extra, list) and extra
+                    and all(inline_image_part(part) for part in extra) and not has_part_reference(response)):
+                replies.extend(result.pop('parts'))
+                changed = True
+
+    for turn in history:
+        parts = turn.get('parts') if isinstance(turn, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            result = part.get('functionResponse') if isinstance(part, dict) else None
+            if not isinstance(result, dict):
+                continue
+            extra = result.get('parts')
+            response = result.get('response')
+            if (isinstance(response, dict) and 'parts' not in response
+                    and isinstance(extra, list)
+                    and all(isinstance(item, dict) and set(item) == {'text'}
+                            and isinstance(item['text'], str) for item in extra)):
+                response['parts'] = result.pop('parts')
+                changed = True
+
+    return json.dumps(request, ensure_ascii=False).encode(errors='backslashreplace') if changed else body
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -160,7 +219,8 @@ class GeminiStream:
                         self.send_error(400, 'Invalid compaction request')
                         return
                 if bridge.neon_xhigh:
-                    body = neon_xhigh_request(self.path[len(bridge.prefix):], body)
+                    body = neon_xhigh_request(self.path[len(bridge.prefix):], body,
+                                              hapi=bridge.transform_body is tool_result_roles)
                 excluded = {'host', 'connection', 'content-length', 'accept-encoding',
                             'transfer-encoding', 'proxy-authorization'}
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in excluded}

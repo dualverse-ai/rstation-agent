@@ -54,6 +54,103 @@ def test_other_shapes_are_preserved(defect):
     assert tool_result_roles(encoded) == encoded
 
 
+def image_example(role='model'):
+    request = example()
+    calls, replies = request['contents']
+    calls['parts'] = calls['parts'][1:]
+    replies['parts'] = replies['parts'][1:]
+    replies['role'] = role
+    result = replies['parts'][0]['functionResponse']
+    result['parts'] = [
+        {'inlineData': {'mimeType': 'image/png', 'data': 'AAECAw=='}},
+        {'inlineData': {'mimeType': 'image/jpeg', 'data': 'BAUGBw=='}},
+    ]
+    return request
+
+
+@pytest.mark.parametrize('role', ['model', 'user'])
+def test_hapi_inline_images_follow_their_tool_result(role):
+    request = image_example(role)
+    request['contents'].append({'role': 'user', 'parts': [{'text': 'Continue.'}]})
+    expected = copy.deepcopy(request)
+    reply = expected['contents'][1]
+    images = reply['parts'][0]['functionResponse'].pop('parts')
+    reply['parts'].extend(images)
+    reply['role'] = 'user'
+    repaired = tool_result_roles(json.dumps(request).encode())
+    assert json.loads(repaired) == expected
+    assert tool_result_roles(repaired) == repaired
+
+
+@pytest.mark.parametrize('variant', ['display_name', 'reference', 'blob_metadata', 'part_metadata',
+                                     'response_metadata', 'nested_parts', 'nested_reference', 'non_image', 'bad_data',
+                                     'empty_data', 'mixed', 'multiple_calls', 'multiple_results',
+                                     'mismatched_id', 'wrong_role', 'reference_part'])
+def test_hapi_ambiguous_image_results_are_preserved(variant):
+    request = image_example('user')
+    calls, replies = request['contents']
+    result = replies['parts'][0]['functionResponse']
+    part = result['parts'][0]
+    data = part['inlineData']
+    if variant == 'display_name':
+        data['displayName'] = 'fixture.png'
+    elif variant == 'reference':
+        data['$ref'] = 'fixture.png'
+    elif variant == 'blob_metadata':
+        data['metadata'] = {'kind': 'synthetic'}
+    elif variant == 'part_metadata':
+        part['thoughtSignature'] = 'opaque'
+    elif variant == 'response_metadata':
+        result['metadata'] = {'kind': 'synthetic'}
+    elif variant == 'nested_parts':
+        result['response']['parts'] = [{'text': 'already present'}]
+    elif variant == 'nested_reference':
+        result['response']['output'] = [{'$ref': 'fixture.png'}]
+    elif variant == 'non_image':
+        data['mimeType'] = 'audio/wav'
+    elif variant == 'bad_data':
+        data['data'] = '===='
+    elif variant == 'empty_data':
+        data['data'] = ''
+    elif variant == 'mixed':
+        result['parts'].append({'text': 'Image caption'})
+    elif variant == 'multiple_calls':
+        calls['parts'].insert(0, example()['contents'][0]['parts'][0])
+    elif variant == 'multiple_results':
+        replies['parts'].append({'text': 'Additional content'})
+    elif variant == 'mismatched_id':
+        result['id'] = 'different'
+    elif variant == 'wrong_role':
+        replies['role'] = 'other'
+    else:
+        result['parts'].append({'fileData': {'fileUri': 'gs://fixture/image.png'}})
+    encoded = json.dumps(request).encode()
+    assert tool_result_roles(encoded) == encoded
+
+
+def test_hapi_parallel_results_keep_image_nested_and_repair_role():
+    request = example()
+    request['contents'][1]['parts'][1] = image_example()['contents'][1]['parts'][0]
+    expected = copy.deepcopy(request)
+    expected['contents'][1]['role'] = 'user'
+    repaired = tool_result_roles(json.dumps(request).encode())
+    assert json.loads(repaired) == expected
+    assert tool_result_roles(repaired) == repaired
+
+
+def test_hapi_text_results_keep_existing_conversion_and_surrogates():
+    request = example()
+    result = request['contents'][1]['parts'][0]['functionResponse']
+    result['parts'] = [{'text': 'fixture\ud800'}]
+    expected = copy.deepcopy(request)
+    expected['contents'][1]['role'] = 'user'
+    converted = expected['contents'][1]['parts'][0]['functionResponse']
+    converted['response']['parts'] = converted.pop('parts')
+    repaired = tool_result_roles(json.dumps(request).encode())
+    assert json.loads(repaired) == expected
+    assert tool_result_roles(repaired) == repaired
+
+
 def test_only_hapi_selects_role_correction(monkeypatch):
     import gemini_stream
     selected = []
