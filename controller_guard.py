@@ -3,6 +3,8 @@
 Only a running/explicitly launched run is enrolled. Explicit STOP exits
 are terminal. Paused workers, saved conversations and live experiments survive.
 """
+from contextlib import contextmanager
+import ctypes
 import hashlib
 import json
 import os
@@ -13,6 +15,7 @@ import sys
 import time
 
 from common import ROOT, alive, lock, pid_token, read, save
+import controller_upgrade
 from live_watchdog import descendants, group_has_work, process
 
 
@@ -21,6 +24,7 @@ def code_revision():
     for name in ('main.py', 'recovery.py', 'gemini_failover.py', 'gemini_compaction.py', 'gemini_stream.py', 'claude_compaction.py', 'worker_control.py', 'fresh_approval.py', 'provider_control.py', 'live_cli.py', 'messages.py', 'controller_guard.py', 'capabilities.py', 'coder.py', 'coder_service.py', 'coder_workspace.py', 'council.py', 'council_service.py', 'antigravity.py'):
         digest.update((ROOT/name).read_bytes())
     digest.update((ROOT/'gemini_saved_approval.py').read_bytes())
+    digest.update((ROOT/'controller_upgrade.py').read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -146,22 +150,60 @@ def reclaim_idle_clis(run, config, *, expected_process=None):
                 pass
 
 
+@contextmanager
+def controller_signals(pid, token):
+    """Pin the process before checking its start token and sending signals."""
+    if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+        fd = os.pidfd_open(pid)
+        send = signal.pidfd_send_signal
+    else:
+        # Some Linux Conda builds omit Python's pidfd bindings. These syscall
+        # numbers are shared by the supported x86-64 and AArch64 Linux ABIs.
+        if sys.platform != 'linux' or os.uname().machine not in {'x86_64', 'aarch64'}:
+            raise OSError('PID file descriptors unavailable')
+        syscall = ctypes.CDLL(None, use_errno=True).syscall
+
+        def checked(number, *args):
+            result = syscall(number, *args)
+            if result == -1:
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error))
+            return result
+
+        fd = checked(434, pid, 0)  # pidfd_open
+
+        def send(fd, sig):
+            checked(424, fd, int(sig), ctypes.c_void_p(), 0)  # pidfd_send_signal
+    try:
+        if not alive(pid, token):
+            raise ProcessLookupError
+        yield lambda sig: send(fd, sig)
+    finally:
+        os.close(fd)
+
+
 def reload_when_idle(run, ctl):
     """Replace old Python code without running its destructive shutdown path."""
     pid, token = ctl.get('pid'), ctl.get('token')
     if not alive(pid, token):
         return False
-    os.kill(pid, signal.SIGSTOP)
     try:
-        if not stopped(pid, token) or (run/'STOP').exists():
-            return False
-        if not reclaim_idle_clis(run, read(run/'run.json', {})):
-            return False
-        os.kill(pid, signal.SIGKILL)
-        return True
-    finally:
-        if alive(pid, token):
-            os.kill(pid, signal.SIGCONT)
+        with controller_signals(pid, token) as send:
+            send(signal.SIGSTOP)
+            killed = False
+            try:
+                if not stopped(pid, token) or (run/'STOP').exists():
+                    return False
+                if not reclaim_idle_clis(run, read(run/'run.json', {})) or (run/'STOP').exists():
+                    return False
+                send(signal.SIGKILL)
+                killed = True
+                return True
+            finally:
+                if not killed:
+                    send(signal.SIGCONT)
+    except OSError:
+        return False
 
 
 class ControllerGuard:
@@ -174,7 +216,29 @@ class ControllerGuard:
         self.failures = 0
         self.healthy_since = None
         self.next_reload_check = 0
+        self.handoff = None
         self.revision = code_revision()
+
+    def check_upgrade(self, record, ctl, now):
+        source = record['source']
+        proof = record['observed']
+        if proof:
+            if controller_upgrade.at_target(proof, record):
+                designated = (ctl.get('pid'), ctl.get('token')) == (proof['pid'], proof['token'])
+                return 'verified_live' if designated and controller_upgrade.live(proof) else 'completed_historical'
+            return 'deployment_review'
+        if not controller_upgrade.launcher_live(record):
+            return 'deployment_review'
+        if self.handoff == record['id'] or not controller_upgrade.live(source):
+            return 'awaiting_verified_startup'
+        if (ctl.get('pid'), ctl.get('token')) != (source['pid'], source['token']):
+            return 'deployment_review'
+        if now >= self.next_reload_check:
+            self.next_reload_check = now+30
+            if reload_when_idle(self.run, source):
+                self.handoff = record['id']
+                return 'replacing'
+        return 'waiting_for_idle'
 
     def tick(self):
         now = time.time()
@@ -184,21 +248,24 @@ class ControllerGuard:
         if self.child is not None and self.child.poll() is not None:
             self.child = None  # Reap an exited child, never a different process.
         running = alive(ctl.get('pid'), ctl.get('token'))
-        upgrade = read(self.run/'controller-upgrade.json', {})
-        if upgrade and running:
-            # Recovery launches the installed code, which may supersede an older
-            # queued upgrade. Never keep killing that newer controller to chase
-            # a revision that is no longer present on disk.
-            target_revision = code_revision()
-            if ctl.get('code_revision') == target_revision:
-                (self.run/'controller-upgrade.json').unlink(missing_ok=True)
-            elif now >= self.next_reload_check:
-                self.next_reload_check = now+30
-                if reload_when_idle(self.run, ctl):
-                    running = False
         state = dict(pid=os.getpid(), token=pid_token(os.getpid()), heartbeat=now,
                      status='watching' if running else 'waiting', controller_pid=ctl.get('pid'),
                      attempts=self.failures, code_revision=self.revision)
+        with controller_upgrade.request(self.run) as upgrade:
+            if upgrade:
+                upgrade_status = self.check_upgrade(upgrade, ctl, now)
+                if upgrade_status == 'replacing':
+                    running = False
+                    state['status'] = 'waiting'
+                state.update(upgrade=dict(id=upgrade['id'], status=upgrade_status,
+                                          revision=upgrade['revision'],
+                                          attempts=int(upgrade['started'] is not None)))
+        if not running and upgrade is None:
+            # A writer can have the lock while the authorized launcher claims
+            # the handoff. Read only the lease, never authorize a signal here.
+            with controller_upgrade.request(self.run, snapshot=True) as lease:
+                upgrade = lease
+        launching = upgrade and controller_upgrade.launcher_live(upgrade)
         if running:
             if self.healthy_since is None:
                 self.healthy_since = now
@@ -213,7 +280,7 @@ class ControllerGuard:
                 if states and all(min(s.get('last_response') or 0, s.get('last_tool_completed') or 0) > receipt['at'] for s in states):
                     receipt.update(status='recovered', verified_at=now)
                     save(self.run/'controller-recovery.json', receipt)
-        elif self.child is None and now >= self.next_start:
+        elif not launching and self.child is None and now >= self.next_start:
             self.healthy_since = None
             # One controller.lock also arbitrates explicit resume/adoption races.
             try:

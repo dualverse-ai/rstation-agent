@@ -202,14 +202,18 @@ def start_controller(run,config,env,keep_experiments=False):
     ensure_guardian(run,env)
     print(f"Run: {config['name']}\nAttach: tmux attach -t {config['tmux']}\nData: {run}")
 
-def controller(run,keep_experiments=False):
+def controller(run,keep_experiments=False, *, upgrade_witness_fd=None, upgrade_revision=None):
     from gpu import reap_orphan_gpu_jobs
     run=Path(run)
+    if upgrade_witness_fd is not None:
+        os.set_inheritable(upgrade_witness_fd, False)
     with lock(run/"controller.lock",True):
         config=read(run/"run.json")
         # Never sacrifice a still-running research tool to reclaim its CLI.
         from controller_guard import reclaim_idle_clis, code_revision
         revision=code_revision()
+        if upgrade_witness_fd is not None and revision != upgrade_revision:
+            raise ValueError("Controller startup revision differs from the authorized release.")
         while not reclaim_idle_clis(run,config):
             if (run/"STOP").exists():return
             time.sleep(2)
@@ -225,6 +229,9 @@ def controller(run,keep_experiments=False):
             stop_reason="signal:"+str(sig)
             stopping=True
         for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,halt)
+        if upgrade_witness_fd is not None:
+            import fcntl
+            fcntl.flock(upgrade_witness_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         save(run/"controller.json",{"pid":os.getpid(),"token":pid_token(os.getpid()),"status":"running","code_revision":revision})
         try:
             while not stopping and not (run/"STOP").exists():
@@ -385,6 +392,8 @@ def parser():
     choice=pool.add_mutually_exclusive_group(required=True)
     choice.add_argument("--profiles",type=Path);choice.add_argument("--disable",action="store_true")
     c=sub.add_parser("_controller");c.add_argument("run");c.add_argument("--keep-experiments",action="store_true")
+    c.add_argument("--upgrade-witness-fd", type=int, help=argparse.SUPPRESS)
+    c.add_argument("--upgrade-revision", help=argparse.SUPPRESS)
     g=sub.add_parser("_gpu")
     g.add_argument("run");g.add_argument("worker");g.add_argument("--count",type=int,default=1)
     g.add_argument("--timeout",type=positive)
@@ -474,7 +483,9 @@ def main(argv=None):
         if args.command=='stop-supervision':
             from supervision import end_group
             end_group(args.name);return
-        if args.command=="_controller":controller(args.run,args.keep_experiments);return
+        if args.command=="_controller":
+            controller(args.run,args.keep_experiments,upgrade_witness_fd=args.upgrade_witness_fd,
+                       upgrade_revision=args.upgrade_revision);return
         if args.command=="_gpu":
             from gpu import run_gpu
             command=experiment

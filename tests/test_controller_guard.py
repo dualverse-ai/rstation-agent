@@ -1,14 +1,19 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+from threading import Event
 import time
+from types import SimpleNamespace
 
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common import alive, pid_token, read, save
+from common import ROOT, alive, lock, pid_token, read, save
+import controller_guard
+import controller_upgrade
 from controller_guard import ControllerGuard, ensure_guardian, reclaim_idle_clis, reload_when_idle
 
 
@@ -182,35 +187,449 @@ def test_reload_replaces_controller_only_at_safe_checkpoint(tmp_path):
     finally:cleanup(native);cleanup(ctl)
 
 
-def test_obsolete_upgrade_does_not_kill_current_controller(tmp_path, monkeypatch):
-    import controller_guard as module
-    run, _, _ = fixture_run(tmp_path)
-    save(run/'controller.json', dict(pid=os.getpid(), token=pid_token(os.getpid()),
-                                    code_revision='installed-new'))
-    save(run/'controller-upgrade.json', dict(revision='obsolete-old'))
-    monkeypatch.setattr(module, 'code_revision', lambda: 'installed-new')
-    def forbidden_reload(*args):
-        raise AssertionError('Current controller must not be killed for an obsolete upgrade')
-    monkeypatch.setattr(module, 'reload_when_idle', forbidden_reload)
-    guard = ControllerGuard(run, os.environ)
-    for _ in range(3):
-        assert guard.tick()
-    assert not (run/'controller-upgrade.json').exists()
-    assert guard.child is None
-    assert read(run/'guardian.json')['status'] == 'watching'
+OLD = '1' * 16
+TARGET = '2' * 16
+LATER = '3' * 16
 
 
-def test_obsolete_upgrade_still_updates_old_controller(tmp_path, monkeypatch):
-    import controller_guard as module
+def release(revision):
+    return revision * 4
+
+
+def identity(pid=None, revision=OLD):
+    pid = pid or os.getpid()
+    return dict(pid=pid, token=pid_token(pid), code_revision=revision)
+
+
+def issue(run, action='publish', *, expect=None, source=None, target=TARGET):
+    source = source or identity()
+    return controller_upgrade.issue(SimpleNamespace(
+        run=run, action=action, expect=expect, pid=source['pid'], token=source['token'],
+        boot=controller_upgrade.boot_id(), release=release(target), revision=target, wait=60))
+
+
+def observed(run, record, pid=None):
+    process = controller_upgrade.process_identity(pid or os.getpid())
+    args = SimpleNamespace(run=run)
+    controller_upgrade.launched(args, record, process)
+    return controller_upgrade.launched(args, record, process, ready=True)
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    """Use genuine record modes and flock on a temporary, test-only directory."""
+    from contextlib import contextmanager
+    path = tmp_path/'operator'
+    path.mkdir()
+
+    @contextmanager
+    def directory():
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(controller_upgrade, 'OWNER', os.geteuid())
+    monkeypatch.setattr(controller_upgrade, 'STORE', path)
+    monkeypatch.setattr(controller_upgrade, 'protected_directory', directory)
+    return path
+
+
+@pytest.mark.parametrize('archive_fails', [False, True])
+def test_verified_completion_ignores_stale_hash(tmp_path, store, monkeypatch, archive_fails):
     run, _, _ = fixture_run(tmp_path)
-    save(run/'controller.json', dict(pid=os.getpid(), token=pid_token(os.getpid()),
-                                    code_revision='running-old'))
-    save(run/'controller-upgrade.json', dict(revision='obsolete-middle'))
-    monkeypatch.setattr(module, 'code_revision', lambda: 'installed-new')
+    source = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    try:
+        record = issue(run, source=identity(source.pid))
+        # This test process is the independently observed replacement.
+        save(run/'controller.json', identity(revision=OLD))
+        observed(run, record)
+        monkeypatch.setattr(controller_guard, 'code_revision', lambda: LATER)
+        monkeypatch.setattr(controller_guard, 'reload_when_idle', forbidden_reload)
+        guard = ControllerGuard(run, {})
+        assert guard.tick() and read(run/'guardian.json')['upgrade']['status'] == 'verified_live'
+        if archive_fails:
+            def fail(*_):
+                raise PermissionError('test archive failure')
+            monkeypatch.setattr(controller_upgrade, 'archive', fail)
+            with pytest.raises(PermissionError):
+                issue(run, 'archive', expect=record['id'])
+        else:
+            issue(run, 'archive', expect=record['id'])
+
+        for step in (0, 31, 62):
+            monkeypatch.setattr(controller_guard.time, 'time', lambda: 1000 + step)
+            assert guard.tick()
+            state = read(run/'guardian.json')
+            assert guard.child is None and state['status'] == 'watching'
+            if archive_fails:
+                assert state['upgrade']['status'] == 'verified_live'
+        assert len(list(store.glob('*.completed.json'))) == int(not archive_fails)
+    finally:
+        cleanup(source)
+
+
+def forbidden_reload(*_):
+    raise AssertionError('This process is not eligible for a handoff')
+
+
+@pytest.mark.parametrize('entry', ['malformed', 'wrong_schema', 'wrong_mode', 'symlink',
+                                  'fifo', 'oversized', 'foreign_run'])
+def test_untrusted_upgrade_never_signals(tmp_path, store, monkeypatch, entry):
+    run, _, _ = fixture_run(tmp_path)
+    save(run/'controller.json', identity())
+    record = issue(run)
+    marker = store/controller_upgrade.record_name(controller_upgrade.run_identity(run))
+    marker.unlink()
+    if entry == 'symlink':
+        target = tmp_path/'target.json'
+        save(target, record)
+        target.chmod(0o444)
+        marker.symlink_to(target)
+    elif entry == 'fifo':
+        os.mkfifo(marker)
+    else:
+        if entry == 'foreign_run':
+            record['run'][2] += 1
+        marker.write_text({'malformed': '{', 'wrong_schema': '[]', 'oversized': ' ' * 9000}
+                          .get(entry, json.dumps(record)))
+        marker.chmod(0o644 if entry == 'wrong_mode' else 0o444)
+    legacy = run/'controller-upgrade.json'
+    legacy.symlink_to(marker)
+    monkeypatch.setattr(controller_guard, 'reload_when_idle', forbidden_reload)
+    assert ControllerGuard(run, {}).tick()
+    assert 'upgrade' not in read(run/'guardian.json')
+    assert legacy.is_symlink()
+
+
+def test_unprivileged_issuer_and_writable_store_are_rejected(tmp_path, monkeypatch):
+    if os.geteuid() != 0:
+        denied = subprocess.run([sys.executable, '-I', str(ROOT/'controller_upgrade.py'),
+                                 'archive', str(tmp_path), '--expect', 'f'*32],
+                                capture_output=True, text=True)
+        assert denied.returncode and 'requires root' in denied.stderr
+    monkeypatch.setattr(controller_upgrade, 'STORE', tmp_path)
+    with controller_upgrade.request(tmp_path) as record:
+        assert record is None  # The path under /tmp is never a protected store.
+
+
+def test_forged_heartbeat_and_receipts_do_not_prove_startup(tmp_path, store, monkeypatch):
+    run, _, _ = fixture_run(tmp_path)
+    record = issue(run)
+    forged = identity(revision=TARGET)
+    save(run/'controller.json', forged)
+    for filename in ('controller-upgrade.json', 'controller-startup.json', 'controller-recovery.json'):
+        save(run/filename, {**record, **forged, 'status': 'recovered'})
+    with pytest.raises(ValueError, match='Exact loaded'):
+        issue(run, 'archive', expect=record['id'])
     calls = []
-    monkeypatch.setattr(module, 'reload_when_idle', lambda *args: calls.append(args) or False)
-    guard = ControllerGuard(run, os.environ)
-    assert guard.tick()
-    assert len(calls) == 1
-    assert (run/'controller-upgrade.json').exists()
-    assert guard.child is None
+    monkeypatch.setattr(controller_guard, 'reload_when_idle', lambda _, source: calls.append(source) and False)
+    assert ControllerGuard(run, {}).tick()
+    assert calls == [record['source']]
+    assert read(run/'guardian.json')['upgrade']['attempts'] == 0
+
+
+def test_reused_pid_cannot_authorize_signal_or_startup(tmp_path, store, monkeypatch):
+    run, _, _ = fixture_run(tmp_path)
+    record = issue(run)
+    with pytest.raises(ValueError, match='no longer live'):
+        controller_upgrade.process_identity(os.getpid(), '1')
+    save(run/'controller.json', identity())
+    # Simulate a source PID from an earlier boot and a heartbeat for today's PID.
+    marker = store/controller_upgrade.record_name(controller_upgrade.run_identity(run))
+    record['source']['boot'] = '00000000-0000-0000-0000-000000000000'
+    marker.unlink()
+    save(marker, record)
+    marker.chmod(0o444)
+    monkeypatch.setattr(controller_guard, 'reload_when_idle', forbidden_reload)
+    assert ControllerGuard(run, {}).tick()
+    assert read(run/'guardian.json')['upgrade']['status'] == 'awaiting_verified_startup'
+    with pytest.raises(ProcessLookupError):
+        with controller_guard.controller_signals(os.getpid(), '1'):
+            forbidden_reload()
+
+
+def test_new_publication_cannot_be_consumed_by_old_completion(tmp_path, store, monkeypatch):
+    run, _, _ = fixture_run(tmp_path)
+    original = issue(run)
+    observed(run, original)
+    entered, release_lock = Event(), Event()
+    original_proof = controller_upgrade.process_identity
+
+    def blocked_proof(*args):
+        entered.set()
+        assert release_lock.wait(5)
+        return original_proof(*args)
+
+    monkeypatch.setattr(controller_upgrade, 'process_identity', blocked_proof)
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        publish = threads.submit(issue, run, expect=original['id'], target=LATER)
+        try:
+            assert entered.wait(5)
+            complete = threads.submit(issue, run, 'archive', expect=original['id'])
+            assert not complete.done()
+        finally:
+            release_lock.set()
+        newer = publish.result(timeout=5)
+        with pytest.raises(ValueError, match='Current request changed'):
+            complete.result(timeout=5)
+    with controller_upgrade.request(run) as active:
+        assert active == newer
+    assert (store/(original['id']+'.completed.json')).exists()
+
+
+def test_superseded_request_when_newer_release_is_already_running(tmp_path, store, monkeypatch):
+    run, _, _ = fixture_run(tmp_path)
+    original = issue(run)
+    newer = issue(run, expect=original['id'], target=LATER)
+    observed(run, newer)
+    assert (store/(original['id']+'.superseded.json')).exists()
+    save(run/'controller.json', identity(revision=LATER))
+    monkeypatch.setattr(controller_guard, 'reload_when_idle', forbidden_reload)
+    assert ControllerGuard(run, {}).tick()
+    upgrade = read(run/'guardian.json')['upgrade']
+    assert (upgrade['id'], upgrade['status'], upgrade['attempts']) == (newer['id'], 'verified_live', 1)
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        result = condition()
+        if result:
+            return result
+        time.sleep(.02)
+    pytest.fail('Timed out waiting for isolated process')
+
+
+def test_real_upgrade_defers_and_starts_once(tmp_path, store, monkeypatch):
+    import shutil
+    from station.eval_research.gpu_coordinator import GPUCoordinator
+    from test_workers import cfg, fake_cli
+    run, runtime, config = fixture_run(tmp_path)
+    config = cfg(tmp_path, 'claude')
+    config.update(coder=False, council=False, replacement_managed=True)
+    save(run/'run.json', config)
+    target = controller_guard.code_revision()
+    script = tmp_path/'isolated-controller.py'
+    script.write_text(f"""
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(ROOT)!r})
+from common import lock, save, pid_token
+from gpu import reap_orphan_gpu_jobs
+run = Path(sys.argv[1])
+with lock(run/'controller.lock', True):
+    if '--keep-experiments' in sys.argv:
+        reap_orphan_gpu_jobs(run, 'claude_1')
+    save(run/'controller.json', dict(pid=os.getpid(), token=pid_token(os.getpid()), code_revision=sys.argv[2]))
+    while not (run/'STOP').exists():
+        time.sleep(.02)
+""")
+    env = {'PATH': os.defpath, 'CLAUDE_BIN_PATH': fake_cli(tmp_path, 'claude'),
+           'RSTATION_WORKER_CLAUDE_API_KEY': 'mock-key',
+           'RSTATION_WORKER_CLAUDE_BASE_URL': 'http://127.0.0.1:1'}
+    command = [sys.executable, str(script), str(run)]
+    old = subprocess.Popen(command + [OLD], env=env, start_new_session=True)
+    native = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    helper = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    experiment = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    controller = None
+    guard = ControllerGuard(run, env)
+    private_env = tmp_path/'env.json'
+    save(private_env, env)
+    private_env.chmod(0o600)
+    monkeypatch.setattr(controller_upgrade, 'checked_path', lambda path: path)
+    monkeypatch.setattr(controller_upgrade, 'probe', lambda bundle: (bundle, Path(sys.executable)))
+    # The test uses the supplied interpreter rather than provisioning a second
+    # venv. Production resolves only the pinned bundle's site-packages.
+    import yaml
+    monkeypatch.setattr(controller_upgrade, 'BOOTSTRAP', controller_upgrade.BOOTSTRAP +
+                        f'\nsys.path.append({str(Path(yaml.__file__).resolve().parents[1])!r})\n')
+    monkeypatch.setattr(controller_upgrade, 'verified_manifest',
+                        lambda bundle, _: release(target if bundle == ROOT else LATER))
+    monkeypatch.setattr(controller_upgrade, 'controller_credentials', lambda _: {})
+    popen = subprocess.Popen
+    def diagnostic_popen(command, *args, **kwargs):
+        if '--upgrade-witness-fd' in command:
+            kwargs['stderr'] = None
+        return popen(command, *args, **kwargs)
+    monkeypatch.setattr(subprocess, 'Popen', diagnostic_popen)
+    pool = ThreadPoolExecutor(1)
+    try:
+        before = wait_until(lambda: read(run/'controller.json'))
+        args = SimpleNamespace(run=run, environment=private_env, bundle=ROOT, manifest=ROOT,
+            action='handoff', expect=None, wait=10, pid=before['pid'], token=before['token'],
+            boot=controller_upgrade.boot_id())
+        def active_request():
+            with controller_upgrade.request(run) as active:
+                return active
+        (runtime/'PAUSE').touch()
+        state = dict(pid=native.pid, pid_token=pid_token(native.pid), launches=1, token='saved-session',
+                     spawn=1, resumes=0, route_count=0, next=0)
+        save(runtime/'state.json', state)
+        launch = runtime/'launch_000001'
+        launch.mkdir()
+        journal = launch/'transcript.jsonl'
+        journal.write_text('{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Bash"}]}}\n')
+        coordinator = GPUCoordinator(config['gpu_coord_file'], [0], 'isolated-owner', 300)
+        assert coordinator.allocate('test-job', 1) == [0]
+        save(runtime/'gpu-jobs/test.json', dict(owner='isolated-owner', helper_pid=helper.pid,
+             helper_token=pid_token(helper.pid), pid=experiment.pid, token=pid_token(experiment.pid)))
+        reservation = Path(config['gpu_coord_file']).read_bytes()
+        handoff = pool.submit(controller_upgrade.handoff, args)
+        initial = wait_until(active_request)
+        assert guard.tick()
+        assert old.poll() is None and native.poll() is None
+        assert read(run/'guardian.json')['upgrade']['attempts'] == 0
+
+        journal.write_text('{}\n')
+        import worker_control
+        with monkeypatch.context() as patch:
+            patch.setattr(worker_control, 'read_request', lambda folder: {'spec': {'action': 'fresh'}})
+            guard.next_reload_check = 0
+            assert guard.tick() and old.poll() is None and native.poll() is None
+
+        guard.next_reload_check = 0
+        assert guard.tick()
+        old.wait(timeout=5)
+        native.wait(timeout=5)
+        proof = handoff.result(timeout=10)['observed']
+        controller = proof['pid']
+        after = wait_until(lambda: (info if (info := read(run/'controller.json'))['pid'] == controller else None))
+        assert after['code_revision'] == target
+        assert guard.tick() and read(run/'guardian.json')['upgrade']['status'] == 'verified_live'
+        assert read(run/'guardian.json')['upgrade']['attempts'] == 1 and guard.child is None
+        assert read(runtime/'state.json')['token'] == 'saved-session'
+        assert (runtime/'PAUSE').exists()
+        assert helper.poll() is None and experiment.poll() is None
+        assert Path(config['gpu_coord_file']).read_bytes() == reservation
+        assert issue(run, 'archive', expect=initial['id'])['live_at_archive']
+        new_guard = ControllerGuard(run, env)
+        with monkeypatch.context() as patch:
+            patch.setattr(controller_guard, 'reload_when_idle', forbidden_reload)
+            for _ in range(3):
+                assert new_guard.tick() and alive(controller, proof['token'])
+                assert new_guard.child is None
+
+        assert controller_upgrade.source_uid(proof) == os.getuid()
+        with pytest.raises(PermissionError):
+            Path(f'/proc/{controller}/environ').read_bytes()
+        controller_lock = (run/'controller.lock').stat()
+        assert controller_upgrade.has_startup_lock(controller, controller_lock)
+        newer = tmp_path/'next-release'
+        newer.mkdir()
+        for source_file in ROOT.glob('*.py'):
+            shutil.copyfile(source_file, newer/source_file.name)
+        shutil.copytree(ROOT/'vendor', newer/'vendor', ignore=shutil.ignore_patterns('__pycache__'))
+        with (newer/'main.py').open('a') as stream:
+            stream.write('\n# Second isolated release.\n')
+        args.bundle = newer
+        args.pid = controller
+        args.token = proof['token']
+        next_handoff = pool.submit(controller_upgrade.handoff, args)
+        next_request = wait_until(active_request)
+        assert next_request['revision'] != target
+        assert next_request['source']['pid'] == controller
+        assert new_guard.tick() and new_guard.child is None
+        assert new_guard.tick() and new_guard.child is None
+        proof = next_handoff.result(timeout=10)['observed']
+        controller = proof['pid']
+        assert controller_upgrade.has_startup_lock(controller, controller_lock)
+        assert read(runtime/'state.json')['token'] == 'saved-session' and (runtime/'PAUSE').exists()
+        assert helper.poll() is None and experiment.poll() is None
+        assert Path(config['gpu_coord_file']).read_bytes() == reservation
+        assert issue(run, 'archive', expect=next_request['id'])['live_at_archive']
+        (run/'STOP').touch()
+        assert not guard.tick()
+        wait_until(lambda: not alive(controller, proof['token']))
+    finally:
+        (run/'STOP').touch()
+        pool.shutdown()
+        if controller and pid_token(controller):
+            os.kill(controller, signal.SIGKILL)
+        for proc in (guard.child, old, native, helper, experiment):
+            if proc:
+                cleanup(proc)
+
+
+@pytest.mark.parametrize('line', [
+    'Uid:\t0\t0\t0\t0',
+    'Uid:\t1000\t0\t1000\t1000',
+    'Uid:\t1000\t1000\t1000',
+    'Uid:\t1000\t1000\t1000\t4294967296',
+])
+def test_source_uid_rejects_invalid_or_mixed_credentials(monkeypatch, line):
+    source = controller_upgrade.process_identity(os.getpid())
+    read_text = Path.read_text
+
+    def status(path, *args, **kwargs):
+        if path == Path(f"/proc/{source['pid']}/status"):
+            return line
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'read_text', status)
+    with pytest.raises(ValueError, match='Source.*UID'):
+        controller_upgrade.source_uid(source)
+
+
+def test_source_uid_rejects_identity_change_during_read(monkeypatch):
+    source = controller_upgrade.process_identity(os.getpid())
+    checks = iter((True, False))
+    monkeypatch.setattr(controller_upgrade, 'live', lambda _: next(checks))
+    with pytest.raises(ValueError, match='changed while reading'):
+        controller_upgrade.source_uid(source)
+
+
+def test_wrong_revision_startup_stays_held_and_historical_proof_is_labeled(tmp_path, store, monkeypatch):
+    run, _, _ = fixture_run(tmp_path)
+    source = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    try:
+        record = issue(run, source=identity(source.pid))
+        cleanup(source)
+        save(run/'controller.json', identity(revision=LATER))
+        started = controller_upgrade.process_identity(os.getpid())
+        controller_upgrade.launched(SimpleNamespace(run=run), record, started)
+        monkeypatch.setattr(controller_upgrade, 'launcher_live', lambda _: False)
+        monkeypatch.setattr(controller_guard, 'reload_when_idle', forbidden_reload)
+        guard = ControllerGuard(run, {})
+        for _ in range(2):
+            assert guard.tick() and guard.child is None
+            assert read(run/'guardian.json')['upgrade']['status'] == 'deployment_review'
+        assert read(run/'guardian.json')['upgrade']['attempts'] == 1
+        with pytest.raises(ValueError, match='Exact loaded'):
+            issue(run, 'archive', expect=record['id'])
+        proof_child = subprocess.Popen(['sleep', '60'], start_new_session=True)
+        try:
+            observed(run, record, proof_child.pid)
+        finally:
+            cleanup(proof_child)
+        assert guard.tick()
+        assert read(run/'guardian.json')['upgrade']['status'] == 'completed_historical'
+        assert not issue(run, 'archive', expect=record['id'])['live_at_archive']
+    finally:
+        cleanup(source)
+
+
+def test_guardian_only_replacement_leaves_controller_and_native(tmp_path):
+    run, runtime, _ = fixture_run(tmp_path)
+    controller = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    native = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    ctl, cli = identity(controller.pid), identity(native.pid)
+    save(run/'controller.json', ctl)
+    save(runtime/'state.json', cli)
+    first = second = None
+    try:
+        with lock(run/'controller.lock'):
+            first = ensure_guardian(run, {'PATH': os.defpath})
+            first.terminate()
+            first.wait(timeout=5)
+            second = ensure_guardian(run, {'PATH': os.defpath})
+            assert second is not None and second.pid != first.pid
+            assert ensure_guardian(run, {'PATH': os.defpath}) is None
+            assert alive(ctl['pid'], ctl['token']) and alive(cli['pid'], cli['token'])
+            assert read(run/'controller.json') == ctl and read(runtime/'state.json') == cli
+    finally:
+        for proc in (first, second, controller, native):
+            if proc:
+                cleanup(proc)
