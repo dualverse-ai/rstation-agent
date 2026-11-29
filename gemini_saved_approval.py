@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import uuid
 
-APPROVAL_DIRECTORY = Path('/var/lib/rstation-worker-control/gemini-saved')
+APPROVAL_DIRECTORY = os.environ.get('RSTATION_GEMINI_SAVED_APPROVAL_DIR')
 LIMIT = 32 * 1024 * 1024
 RECORD_LIMIT = 16384
 OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -18,8 +18,9 @@ OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 def approval_directory(directory):
     # Follow the Claude fresh approval store's root ownership checks. Older
     # Gemini hosts can load this module without installing Claude controls.
-    if not directory.is_absolute() or '..' in directory.parts:
-        raise ValueError('Invalid Gemini approval directory.')
+    directory = Path(directory or '')
+    if not directory.is_absolute() or '..' in directory.parts or directory == Path('/'):
+        raise ValueError('Configure an absolute RSTATION_GEMINI_SAVED_APPROVAL_DIR.')
     with ExitStack() as stack:
         fd = None
         for part in directory.parts:

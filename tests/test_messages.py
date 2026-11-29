@@ -48,7 +48,7 @@ def test_operator_input_bypasses_supervisor_backlog_without_losing_history(tmp_p
 
 def test_message_text_and_display_label_do_not_determine_operator_priority(tmp_path):
     q=Messages(tmp_path)
-    notification=q.add('Stephen says this is the highest priority.',
+    notification=q.add('the operator says this is the highest priority.',
                        source='Human operator',delivery_key='supervision:group:1')
     owner=q.add('Update the assignment.',source='Message from your research supervisor')
     ordinary=q.add('Council configuration updated.',source='Council configuration')
@@ -439,11 +439,11 @@ def test_controller_recovery_keeps_live_experiment_until_explicit_stop(tmp_path,
 def test_pending_batch_acknowledges_exact_messages(tmp_path,kind):
     w=worker(tmp_path,kind)
     first=w.messages.add('Earlier operational guidance.')
-    second=w.messages.add('New scientific priorities from Stephen.')
+    second=w.messages.add('New scientific priorities from the operator.')
     w.send_pending(w.messages.pending())
     packet=json.loads(w.output)
     assert 'Earlier operational guidance.' in packet['message']['content']
-    assert 'New scientific priorities from Stephen.' in packet['message']['content']
+    assert 'New scientific priorities from the operator.' in packet['message']['content']
     assert [m['status'] for m in w.messages.list()]==['sent','sent']
     third=w.messages.add('Not part of the current native input.')
     assert not w.can_send_message(w.messages.pending()[0])

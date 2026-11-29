@@ -15,7 +15,7 @@ def test_all_failed_keys_visible_across_moves_and_recovery(tmp_path):
                   exhausted_since=19992,observations=outcomes,model_observations={})
     held=row(id='retired',provider_key_id=keys[3],intentional_stop=True,state='stopped')
     def sample(at):
-        store.record({'host':'h4','sampled_at':at,'provider_keys':inventory,
+        store.record({'host':'test-host-4','sampled_at':at,'provider_keys':inventory,
             'workers':[held,row(sampled_at=at,**rotation_observation(rotation))]})
         return store.view(at)
     snap=sample(20000)
@@ -62,7 +62,7 @@ def test_long_command_requires_continuously_measured_freeze(tmp_path):
     def verify(t, step=None, tool='a', ident='job'):
         sample=row(sampled_at=t,gemini_tool_observation={'pending_command':tool},foreground_job=step is not None,
                    job_progress_samples=[dict(id=ident,step=step)] if step is not None else [])
-        store.record(dict(host='h4',sampled_at=t,workers=[sample]))
+        store.record(dict(host='test-host-4',sampled_at=t,workers=[sample]))
         return store.view(t)['workers'][0]
     for t in range(20000,23601,120):
         worker=verify(t)
@@ -87,13 +87,13 @@ def test_command_gap_and_writer_loss_clear_advancement(tmp_path):
     def record(at, steps, status='running'):
         worker=row(sampled_at=at,gemini_tool_observation={'pending_command':'tool'},state=status,
                    foreground_job=bool(steps),job_progress_samples=[dict(id=k,step=v) for k,v in steps.items()])
-        store.record(dict(host='h4',sampled_at=at,workers=[worker]))
+        store.record(dict(host='test-host-4',sampled_at=at,workers=[worker]))
         return store.view(at)['workers'][0]
     record(20000,{'one':1,'two':1})
     assert record(20120,{'one':2,'two':2})['last_job_progress']==20120
     assert record(20240,{'one':2})['last_job_progress'] is None
     assert record(20360,{'one':3})['last_job_progress']==20360
-    store.failed('h4')
+    store.failed('test-host-4')
     assert store.view(20360)['workers'][0]['foreground_command_progress']=={'state':'unknown'}
     assert record(20480,{'one':3})['last_job_progress'] is None
     assert record(20600,{'one':4})['last_job_progress']==20600
@@ -123,15 +123,15 @@ def test_retired_inventory_uses_current_host_policy(tmp_path,monkeypatch):
     (run/'STOP').touch()
     (run/'run.json').write_text(json.dumps(dict(workers=[dict(kind='gemini',name='gemini_1')])))
     monkeypatch.setattr(fc,'worker_key_inventory',lambda *a:([dict(id='b'*64,name='Gemini backup 1',family='gemini')],None))
-    data=fc.collect([active,retired],'h4')
+    data=fc.collect([active,retired],'test-host-4')
     assert data['provider_keys'][0]['enabled'] is False
 
 
 def test_enabled_host_report_includes_backup_inventory_from_other_installation(tmp_path):
     store=Store(tmp_path/'db')
     key='a'*64
-    store.record(dict(host='h4',sampled_at=20000,workers=[],provider_keys=[
+    store.record(dict(host='test-host-4',sampled_at=20000,workers=[],provider_keys=[
         dict(id=key,name='Gemini backup 1',family='gemini',endpoint='https://example',enabled=False)]))
-    store.record(dict(host='h6',sampled_at=20000,workers=[row(host='h6',gemini_enabled=[key])],provider_keys=[]))
+    store.record(dict(host='test-host-6',sampled_at=20000,workers=[row(host='test-host-6',gemini_enabled=[key])],provider_keys=[]))
     item=store.view(20000)['provider_keys'][0]
-    assert item['status']=='untried' and item['hosts']==['h4','h6']
+    assert item['status']=='untried' and item['hosts']==['test-host-4','test-host-6']

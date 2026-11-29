@@ -9,7 +9,7 @@ import uuid
 from contextlib import ExitStack, contextmanager
 
 
-APPROVALS = Path('/var/lib/rstation-worker-control/approvals')
+APPROVALS = os.environ.get('RSTATION_FRESH_APPROVAL_DIR')
 LIMIT = 16384
 OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
@@ -79,10 +79,13 @@ def read_record(path, *, directory=None, trusted=False):
 
 @contextmanager
 def approval_directory():
+    path = Path(APPROVALS or '')
+    if not path.is_absolute() or '..' in path.parts or path == Path('/'):
+        raise ValueError('Configure an absolute RSTATION_FRESH_APPROVAL_DIR.')
     flags = OPEN | os.O_DIRECTORY
     with ExitStack() as stack:
         fd = None
-        for part in APPROVALS.parts:
+        for part in path.parts:
             fd = os.open(part, flags, dir_fd=fd)
             stack.callback(os.close, fd)
             info = os.fstat(fd)

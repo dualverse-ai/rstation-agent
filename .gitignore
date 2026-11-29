@@ -4,6 +4,7 @@
 !.env.example
 agent_data/
 .internal/
+gemini-routing.json
 .codex/
 .claude/
 .home/

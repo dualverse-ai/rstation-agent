@@ -233,7 +233,7 @@ def test_interruption_and_pause_preserve_workspace(tmp_path):
 
 
 def test_dedicated_routes_rotate_without_station_fallback(tmp_path):
-    with pytest.raises(ValueError):routes('gemini',{'GEMINI_API_KEY':'station','GOOGLE_GEMINI_BASE_URL':'http://station'})
+    with pytest.raises(ValueError):routes('gemini',{'GEMINI_API_KEY':'station','GOOGLE_GEMINI_BASE_URL':'http://station.example'})
     c=config(tmp_path);e=environment(tmp_path)
     e.update(RSTATION_WORKER_GEMINI_BACKUP_API_KEY='backup',RSTATION_WORKER_GEMINI_BACKUP_BASE_URL='http://127.0.0.1:2')
     m=ResearchManager(tmp_path,c,e)
@@ -403,25 +403,25 @@ def test_current_native_error_rejects_success_and_old_result_does_not_complete_n
 
 def test_platform_proxy_is_explicit_and_separate(tmp_path):
     from proxy import Router
-    r=Router({'model.example'},'http://research:1','http://model:2', ['rstation.example'],
-             host_proxies={'rstation.example':'http://platform:3'})
-    assert r.upstream('rstation.example')=='http://platform:3'
-    assert r.upstream('model.example')=='http://model:2'
-    assert r.upstream('other.example')=='http://research:1'
+    r=Router({'model.example'},'http://research.example:1','http://model.example:2', ['rstation.example'],
+             host_proxies={'rstation.example':'http://platform.example:3'})
+    assert r.upstream('rstation.example')=='http://platform.example:3'
+    assert r.upstream('model.example')=='http://model.example:2'
+    assert r.upstream('other.example')=='http://research.example:1'
     assert r.upstream('127.0.0.1') is None
-    c=config(tmp_path);c['url']='https://rstation.example';c['platform_proxy']='http://platform:3'
+    c=config(tmp_path);c['url']='https://rstation.example';c['platform_proxy']='http://platform.example:3'
     m=ResearchManager(tmp_path,c,environment(tmp_path))
     try:
         d=CliJobLaunchDecision('fresh',1,0,None,0)
         spec=m._build_cli_job_launch_spec('gemini_1','launch_test',d,m.states['gemini_1'])
         assert 'rstation.example' not in spec.env['NO_PROXY']
-        assert m.routers['gemini_1'].upstream('rstation.example')=='http://platform:3'
+        assert m.routers['gemini_1'].upstream('rstation.example')=='http://platform.example:3'
     finally:m.close()
 
-@pytest.mark.parametrize('model_proxy', [None, 'direct', 'http://model-proxy:8118'])
+@pytest.mark.parametrize('model_proxy', [None, 'direct', 'http://model-proxy.example:8118'])
 def test_direct_model_bypasses_router_with_platform_proxy(tmp_path,model_proxy):
-    c=config(tmp_path);c.update(url='https://rstation.example',platform_proxy='http://platform:3',
-                              research_proxy='http://research:4',model_api_proxy=model_proxy)
+    c=config(tmp_path);c.update(url='https://rstation.example',platform_proxy='http://platform.example:3',
+                              research_proxy='http://research.example:4',model_api_proxy=model_proxy)
     e=environment(tmp_path);e['RSTATION_WORKER_GEMINI_BASE_URL']='https://model.example'
     m=ResearchManager(tmp_path,c,e)
     try:
@@ -431,7 +431,7 @@ def test_direct_model_bypasses_router_with_platform_proxy(tmp_path,model_proxy):
         assert spec.env['no_proxy']==spec.env['NO_PROXY']
         assert 'rstation.example' not in spec.env['NO_PROXY']
         assert spec.env['HTTPS_PROXY']==m.routers['gemini_1'].url
-        assert m.routers['gemini_1'].upstream('rstation.example')=='http://platform:3'
+        assert m.routers['gemini_1'].upstream('rstation.example')=='http://platform.example:3'
     finally:m.close()
 
 
@@ -646,7 +646,7 @@ print(json.dumps({'event':'result','result':{'status':STATUS,'response':'Result 
     finally:m.close()
 
 
-@pytest.mark.parametrize('platform_proxy',[None,'http://platform:8120'])
+@pytest.mark.parametrize('platform_proxy',[None,'http://platform.example:49153'])
 def test_model_host_proxy_reloads_without_proxying_other_routes(tmp_path,platform_proxy):
     c=config(tmp_path);c.update(model_api_proxy='direct',platform_proxy=platform_proxy)
     e=environment(tmp_path)
@@ -659,11 +659,11 @@ def test_model_host_proxy_reloads_without_proxying_other_routes(tmp_path,platfor
         d=CliJobLaunchDecision('resume',1,0,'retained',0)
         before=m._build_cli_job_launch_spec(name,'before',d,m.states[name])
         assert 'blocked.example' in before.env['NO_PROXY'].split(',')
-        save(tmp_path/'run.json',{**c,'model_api_host_proxies':{'blocked.example':'http://127.0.0.1:8119'}})
+        save(tmp_path/'run.json',{**c,'model_api_host_proxies':{'blocked.example':'http://127.0.0.1:49152'}})
         spec=m._build_cli_job_launch_spec(name,'mapped',d,m.states[name])
         router=m.routers[name]
         assert spec.env['HTTPS_PROXY']==router.url
-        assert router.upstream('blocked.example')=='http://127.0.0.1:8119'
+        assert router.upstream('blocked.example')=='http://127.0.0.1:49152'
         for host in ['backup.example','third.example']:
             assert router.upstream(host) is None
             assert host in spec.env['NO_PROXY'].split(',')
@@ -688,15 +688,15 @@ def test_model_host_proxy_reloads_without_proxying_other_routes(tmp_path,platfor
 
 def test_model_host_proxy_overrides_global_proxy_only_for_named_host(tmp_path):
     from proxy import Router
-    router=Router({'named.example','other.example'},model_proxy='http://global:1',
-                  host_proxies={'named.example':'http://specific:2'})
-    assert router.upstream('named.example')=='http://specific:2'
-    assert router.upstream('other.example')=='http://global:1'
+    router=Router({'named.example','other.example'},model_proxy='http://global.example:1',
+                  host_proxies={'named.example':'http://specific.example:2'})
+    assert router.upstream('named.example')=='http://specific.example:2'
+    assert router.upstream('other.example')=='http://global.example:1'
 
 
 @pytest.mark.parametrize('mapping',[
-    ['not-a-map'],{'127.0.0.1':123},{'127.0.0.1':'socks5://localhost:8119'},
-    {'127.0.0.1':'http://user:secret@localhost:8119'}])
+    ['not-a-map'],{'127.0.0.1':123},{'127.0.0.1':'socks5://localhost:49152'},
+    {'127.0.0.1':'http://user.example:secret@localhost:49152'}])
 def test_model_host_proxy_rejects_invalid_config(tmp_path,mapping):
     c=config(tmp_path);save(tmp_path/'run.json',{**c,'model_api_host_proxies':mapping})
     m=ResearchManager(tmp_path,c,environment(tmp_path))
@@ -717,7 +717,7 @@ print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'Hell
 ''')
     m=ResearchManager(tmp_path,c,e)
     try:
-        save(tmp_path/'run.json',{**c,'model_api_host_proxies':{'blocked.example':'http://127.0.0.1:8119'}})
+        save(tmp_path/'run.json',{**c,'model_api_host_proxies':{'blocked.example':'http://127.0.0.1:49152'}})
         assert m._probe_primary(m.worker('gemini_1'))
         assert not m.active_sessions
     finally:m.close()

@@ -383,7 +383,7 @@ def test_legacy_pending_deadlines_migrate_once_from_submission(tmp_path, monkeyp
 
 
 def test_supervisor_protocol_isolated_literature_in_both_templates():
-    config = {'url': 'http://isolated', 'disable_web': True}
+    config = {'url': 'http://isolated.example', 'disable_web': True}
     for name in ('supervisor.md', 'supervisee-announcement.md'):
         text = supervision.protocol_text(name, config)
         assert 'external literature' not in text and 'external human literature' not in text

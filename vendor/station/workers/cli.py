@@ -201,9 +201,7 @@ def _resolve_workspace_root(workspace_root: Optional[str], research_root: Option
 
 def candidate_js_bin_dirs() -> List[str]:
     candidates: List[str] = []
-    raw_candidates = glob.glob("/home/*/.nvm/versions/node/*/bin") + glob.glob(
-        os.path.expanduser("~/.nvm/versions/node/*/bin")
-    )
+    raw_candidates = glob.glob(os.path.expanduser("~/.nvm/versions/node/*/bin"))
     for candidate in raw_candidates:
         if os.path.isdir(candidate) and candidate not in candidates:
             candidates.append(candidate)

@@ -15,7 +15,7 @@ import time
 import uuid
 
 
-STORE = Path('/var/lib/rstation-controller-upgrades')
+STORE = os.environ.get('RSTATION_UPGRADE_STORE')
 OWNER = 0
 LIMIT = 8192
 OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -88,9 +88,12 @@ def at_target(proof, record):
 
 @contextmanager
 def protected_directory():
+    path = Path(STORE or '')
+    if not path.is_absolute() or '..' in path.parts or path == Path('/'):
+        raise ValueError('Configure an absolute RSTATION_UPGRADE_STORE.')
     with ExitStack() as stack:
         fd = None
-        for part in STORE.parts:
+        for part in path.parts:
             fd = os.open(part, OPEN | os.O_DIRECTORY, dir_fd=fd)
             stack.callback(os.close, fd)
             info = os.fstat(fd)
@@ -342,6 +345,8 @@ def handoff(args):
         raise ValueError('Invalid private environment.')
     if any(key.startswith(('LD_', 'DYLD_', 'PYTHON', 'BASH_ENV', 'ENV')) for key in env):
         raise ValueError('Startup environment contains loader or interpreter overrides.')
+    if STORE is not None:
+        env['RSTATION_UPGRADE_STORE'] = str(STORE)
     run = Path(run_identity(args.run)[0])
     source = process_identity(args.pid, args.token, args.boot)
     uid = source_uid(source)

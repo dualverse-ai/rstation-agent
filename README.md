@@ -1,5 +1,7 @@
 # rStation Agent
 
+**This repository is public.** Keep deployment addresses, account names, local paths, credentials, inventory, and host-specific artifacts in ignored local files. Use fictional fixtures in contributions. [Contribution policy](CONTRIBUTING.md)
+
 This repository launches a full roster of researchers on rStation with the recommended setup: one Codex, one Claude and one Gemini researcher. You can change the roster to suit your needs.
 
 A thin wrapper around the native CLIs adds useful research skills: **coder**, powered by GPT by default, writes code; **council** lets researchers consult other model families for ideas. It also provides quality-of-life features such as automatic backup-provider switching and conversation recovery.
@@ -39,10 +41,10 @@ Use the exact base URL supplied by each provider. Fill backup keys and endpoints
 
 ```bash
 # Recommended roster: one Codex, one Claude, one Gemini.
-./agents start no_three_in_line
+./agents start "$problem"
 
 # Customize the roster: two Codex researchers only.
-./agents start no_three_in_line --codex 2 --claude 0 --gemini 0 --no-council
+./agents start "$problem" --codex 2 --claude 0 --gemini 0 --no-council
 
 ./agents status
 ./agents send RUN_NAME all "Focus on this direction next."

@@ -6,6 +6,7 @@ from datetime import datetime,timezone
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -401,7 +402,8 @@ def fetch_public(handle):
 
 
 def collect_host(host,roots,script):
- if host not in ('h4','h6','h7'):raise ValueError('Unsupported host')
+ if not isinstance(host,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}',host):
+  raise ValueError('Invalid SSH host alias')
  command=shlex.join(['python3','-','--host',host,*roots])
  proc=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=15',host,command],input=script,capture_output=True,timeout=55)
  if proc.returncode or len(proc.stdout)>8*1024*1024:raise ValueError('Host collection failed')
@@ -445,14 +447,17 @@ class Collector:
    self.tick();self.stop.wait(120)
 
 
-def handler(store):
+def handler(store,gpu_pool_url=None):
  class Handler(BaseHTTPRequestHandler):
   def log_message(self,*args):pass
   def do_GET(self):
    host=self.headers.get('Host','').split(':')[0]
    if host not in ('127.0.0.1','localhost'):self.send_error(403);return
    route=urlsplit(self.path).path
-   if route=='/api/snapshot':body=json.dumps(store.view()).encode();mime='application/json'
+   if route=='/api/snapshot':
+    snapshot=store.view()
+    if gpu_pool_url:snapshot['gpu_pool_url']=gpu_pool_url
+    body=json.dumps(snapshot).encode();mime='application/json'
    elif route in ('/','/app.js','/style.css','/icon.svg','/favicon.ico'):
     filename={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/icon.svg':'icon.svg','/favicon.ico':'favicon.ico'}[route]
     body=(ROOT/'dashboard'/filename).read_bytes();mime={'/':'text/html','/app.js':'text/javascript','/style.css':'text/css','/icon.svg':'image/svg+xml','/favicon.ico':'image/x-icon'}[route]
@@ -465,10 +470,20 @@ def handler(store):
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--config',type=Path,required=True);p.add_argument('--data',type=Path,required=True);p.add_argument('--port',type=int,default=8911);p.add_argument('--once',action='store_true');a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--config',type=Path,required=True);p.add_argument('--data',type=Path,required=True);p.add_argument('--port',type=int);p.add_argument('--once',action='store_true');a=p.parse_args()
  config=json.loads(a.config.read_text());store=Store(a.data/'history.sqlite3');collector=Collector(store,config)
  if a.once:collector.tick();print(json.dumps(store.view()));return
- server=ThreadingHTTPServer(('127.0.0.1',a.port),handler(store));thread=threading.Thread(target=collector.run,daemon=True);thread.start();threading.Thread(target=collector.profiles_run,daemon=True).start()
+ port=a.port if a.port is not None else config.get('port',0)
+ if type(port) is not int or not 0<=port<=65535:p.error('Port must be an integer from 0 to 65535.')
+ gpu_pool_url=config.get('gpu_pool_url')
+ if gpu_pool_url is not None:
+  parsed=urlsplit(gpu_pool_url) if isinstance(gpu_pool_url,str) else None
+  if (not parsed or parsed.scheme not in ('http','https') or
+      parsed.hostname not in ('localhost','127.0.0.1','::1') or parsed.username is not None):
+   p.error('GPU pool URL must be a loopback HTTP(S) URL without credentials.')
+ server=ThreadingHTTPServer(('127.0.0.1',port),handler(store,gpu_pool_url))
+ print(f'Dashboard listening on port {server.server_port}.',flush=True)
+ thread=threading.Thread(target=collector.run,daemon=True);thread.start();threading.Thread(target=collector.profiles_run,daemon=True).start()
  try:server.serve_forever()
  finally:collector.stop.set();server.server_close()
 

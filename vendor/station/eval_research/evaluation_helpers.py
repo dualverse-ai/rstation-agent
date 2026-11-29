@@ -79,7 +79,6 @@ def _find_conda_executable(env: Dict[str, str]) -> Optional[str]:
         return conda_executable
 
     conda_exec_candidates = [
-        os.path.join(os.path.expanduser("~root"), "miniconda3", "bin", "conda"),
         os.path.join(os.path.expanduser("~"), "miniconda3", "bin", "conda"),
         os.path.join(os.path.expanduser("~"), "miniforge", "bin", "conda"),
         "/opt/conda/bin/conda",
@@ -145,7 +144,6 @@ def _candidate_conda_prefixes(conda_env_name: str, env: Dict[str, str], conda_ex
     prefixes.append(os.path.join(home, "miniconda3", "envs", conda_env_name))
     prefixes.append(os.path.join(home, "miniforge", "envs", conda_env_name))
     prefixes.append(os.path.join("/opt/conda", "envs", conda_env_name))
-    prefixes.append(os.path.join("/usr/local/miniconda3", "envs", conda_env_name))
     return prefixes
 
 

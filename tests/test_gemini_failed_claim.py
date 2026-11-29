@@ -33,17 +33,18 @@ def incident(tmp_path, monkeypatch):
     folder = work / '.runtime'
     monkeypatch.setattr(failover, 'ROOT', installation)
     env = environment(tmp_path)
+    env['RSTATION_GEMINI_TOOL_RESULT_HOSTS'] = 'provider.example'
     configuration = config(run)
     configuration['workers'][0]['model'] = MODEL
     save(run / 'run.json', configuration)
     prepare_workspaces(run, configuration)
-    hapi = dict(base_url='https://hapiopen.cc', api_key='synthetic-key', http_proxy='', https_proxy='')
-    old_route = {**hapi, 'base_url': 'https://previous.invalid', 'api_key': 'older-synthetic-key'}
-    policy = {'enabled': [failover.key_id(hapi)], 'include_installation_profile': True}
+    compatible_route = dict(base_url='https://provider.example', api_key='synthetic-key', http_proxy='', https_proxy='')
+    old_route = {**compatible_route, 'base_url': 'https://previous.invalid', 'api_key': 'older-synthetic-key'}
+    policy = {'enabled': [failover.key_id(compatible_route)], 'include_installation_profile': True}
     save(installation / 'gemini-routing.json', policy)
-    pool_hash = worker_control.fingerprint([hapi, old_route])
+    pool_hash = worker_control.fingerprint([compatible_route, old_route])
     save(run / '.provider-control/providers.json', dict(
-        revision=1, workers={NAME: dict(revision=1, after=[dict(hapi, id='first'),
+        revision=1, workers={NAME: dict(revision=1, after=[dict(compatible_route, id='first'),
                                                          dict(old_route, id='second')])}))
     timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
     state = dict(
@@ -53,7 +54,7 @@ def incident(tmp_path, monkeypatch):
         next=(timestamp + timedelta(seconds=30 * (GAP+1))).timestamp() + .25,
         gemini_rotation=dict(launch=3466, session=SID, model=MODEL,
                              key=failover.key_id(old_route), next_key=failover.key_id(old_route),
-                             enabled=[failover.key_id(hapi), failover.key_id(old_route)],
+                             enabled=[failover.key_id(compatible_route), failover.key_id(old_route)],
                              successful_tool=False, substantive_reply=False),
         providers=dict(revision=1, session_id=SID, pool_sha256=pool_hash),
         worker_control=dict(revision=18, session_id=SID, provider_route=None, settings={'model': MODEL},
@@ -293,7 +294,7 @@ def test_apply_fails_closed_for_changed_or_protected_evidence(incident, monkeypa
     assert not audit(incident).exists()
 
 
-def test_first_resume_requires_original_hapi_policy(incident):
+def test_first_resume_requires_original_compatibility_policy(incident):
     queue(incident)
     assert repair.apply_pending(incident.manager, NAME)
     policy = read(incident.policy)
@@ -304,6 +305,7 @@ def test_first_resume_requires_original_hapi_policy(incident):
 
 def test_cli_proposal_is_read_only_and_valid(incident, monkeypatch, capsys):
     monkeypatch.setenv('RSTATION_AGENT_DATA', str(incident.run.parent))
+    monkeypatch.setenv('RSTATION_GEMINI_TOOL_RESULT_HOSTS', 'provider.example')
     before = sorted(incident.folder.iterdir())
     repair.cli(['propose', incident.run.name, NAME, '--request-id', REQUEST_ID])
     assert json.loads(capsys.readouterr().out) == incident.record

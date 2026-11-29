@@ -104,7 +104,7 @@ def key_metadata(key,endpoint,family,index,source):
 
 
 def configured_pool(env,family):
- """Mirror deployed H4/H6/H7 routes(): dedicated fields only, no generic fallback."""
+ """Mirror launcher routes: dedicated fields only, no generic fallback."""
  prefix='RSTATION_WORKER_'+family.upper()+'_'
  def value(field):return env.get(prefix+field,'') or ''
  fields=('api_key','base_url','http_proxy','https_proxy')
@@ -126,7 +126,7 @@ def profile_environment(root):
  """Read literal rStation-purpose assignments; never execute or source shell code."""
  import shlex
  result={}
- for path in (Path(root)/'.env',Path.home()/'bin/rstation-api.env'):
+ for path in (Path(root)/'.env',Path(root)/'.internal/provider.env'):
   try:
    if path.stat().st_size>1024*1024:continue
    lines=path.read_text().splitlines()

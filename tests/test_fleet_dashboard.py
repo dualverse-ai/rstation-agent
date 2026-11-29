@@ -11,7 +11,7 @@ from fleet_dashboard import health,Store,handler,ThreadingHTTPServer
 
 
 def row(**kw):
- return {'id':'one','run':'run','worker':'gemini_1','host':'h4','state':'running','sampled_at':20000,'last_response':19900,'last_tool':None,'foreground_job':False,'intentional_stop':False,'family':'gemini','model':'carbon','route':1,'started_at':19800,'gpu':[],**kw}
+ return {'id':'one','run':'run','worker':'gemini_1','host':'test-host-4','state':'running','sampled_at':20000,'last_response':19900,'last_tool':None,'foreground_job':False,'intentional_stop':False,'family':'gemini','model':'carbon','route':1,'started_at':19800,'gpu':[],**kw}
 
 
 @pytest.mark.parametrize('change,expected',[
@@ -29,7 +29,7 @@ def test_collector_exports_no_credentials_or_conversation(tmp_path):
  (rt/'state.json').write_text(json.dumps({'status':'retrying','last_response':1,'last_error':'HTTP 429 NEVER_EXPORT secret research','last_response_excerpt':'NEVER_EXPORT','token':'NATIVE-SECRET'}))
  (rt/'operator_messages.json').write_text(json.dumps({'messages':[{'text':'NEVER_EXPORT','status':'queued','source':'secret'}]}))
  (rt/'PAUSE').touch()
- result=collect([str(root)],'h4');text=json.dumps(result)
+ result=collect([str(root)],'test-host-4');text=json.dumps(result)
  assert 'NEVER_EXPORT' not in text and 'NATIVE-SECRET' not in text and 'secret research' not in text
  w=result['workers'][0];assert w['pending_messages']==1 and not w['intentional_stop']
  assert w['error']['http_status']==429
@@ -37,7 +37,7 @@ def test_collector_exports_no_credentials_or_conversation(tmp_path):
 
 def test_stale_rows_history_gaps_and_coverage(tmp_path):
  store=Store(tmp_path/'db')
- for at in (19000,19120,19900):store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,last_response=1)]})
+ for at in (19000,19120,19900):store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=1)]})
  v=store.view(20000);w=v['workers'][0]
  assert 0<w['observed_hours']<.04 and w['stalled_hours']==w['observed_hours']
  assert any(x is None for x in w['history'])
@@ -46,7 +46,7 @@ def test_stale_rows_history_gaps_and_coverage(tmp_path):
 
 
 def test_route_panel_does_not_credit_previous_route_work(tmp_path):
- store=Store(tmp_path/'db');store.record({'host':'h4','sampled_at':20000,'workers':[row(last_response=19000,started_at=19900)]})
+ store=Store(tmp_path/'db');store.record({'host':'test-host-4','sampled_at':20000,'workers':[row(last_response=19000,started_at=19900)]})
  assert store.view(20000)['providers'][0]['last_success'] is None
 
 
@@ -54,7 +54,7 @@ def test_concurrent_writer_reader(tmp_path):
  store=Store(tmp_path/'db');errors=[]
  def writer():
   try:
-   for n in range(30):store.record({'host':'h4','sampled_at':20000+n,'workers':[row(sampled_at=20000+n)]})
+   for n in range(30):store.record({'host':'test-host-4','sampled_at':20000+n,'workers':[row(sampled_at=20000+n)]})
   except Exception as e:errors.append(e)
  t=threading.Thread(target=writer);t.start()
  for _ in range(30):store.view(20050)
@@ -82,21 +82,21 @@ def test_account_name_and_unknown_route(tmp_path):
  root=tmp_path/'kit';run=root/'agent_data/run';work=run/'gemini_1';(work/'.rstation').mkdir(parents=True)
  (run/'run.json').write_text(json.dumps({'workers':[{'name':'gemini_1','kind':'gemini'}]}))
  (work/'.rstation/credentials.json').write_text(json.dumps({'api_key':'DO_NOT_EXPORT','agent_name':'noether_schema'}))
- data=collect([str(root)],'h6');w=data['workers'][0]
+ data=collect([str(root)],'test-host-6');w=data['workers'][0]
  assert w['handle']=='noether_schema' and w['route'] is None
  assert 'DO_NOT_EXPORT' not in json.dumps(data)
 
 
 def test_unknown_history_does_not_become_outage(tmp_path):
- store=Store(tmp_path/'db');store.record({'host':'h4','sampled_at':20000,'workers':[row(last_response=None)]})
+ store=Store(tmp_path/'db');store.record({'host':'test-host-4','sampled_at':20000,'workers':[row(last_response=None)]})
  w=store.view(20000)['workers'][0]
  assert w['history'][-1]=='degraded' and w['stalled_hours']==0
 
 
 def test_profile_fetch_does_not_block_host_tick(tmp_path,monkeypatch):
  import fleet_dashboard as f
- store=Store(tmp_path/'db');collector=f.Collector(store,{'hosts':{'h4':['unused']}})
- monkeypatch.setattr(f,'collect_host',lambda *args:{'host':'h4','sampled_at':20000,'workers':[row(handle='aster')]})
+ store=Store(tmp_path/'db');collector=f.Collector(store,{'hosts':{'test-host-4':['unused']}})
+ monkeypatch.setattr(f,'collect_host',lambda *args:{'host':'test-host-4','sampled_at':20000,'workers':[row(handle='aster')]})
  def forbidden(*args):raise AssertionError('Profile network call in host collector')
  monkeypatch.setattr(f,'fetch_public',forbidden)
  collector.tick()
@@ -110,7 +110,7 @@ def test_owned_gpu_job_is_not_assumed_foreground(tmp_path,monkeypatch):
  (rt/'state.json').write_text(json.dumps({'status':'running','last_response':1}))
  (rt/'gpu-jobs/job.json').write_text(json.dumps({'helper_pid':123,'helper_token':'tick','gpus':[0]}))
  monkeypatch.setattr(f,'alive',lambda pid,token:pid==123 and token=='tick')
- w=f.collect([str(root)],'h6')['workers'][0]
+ w=f.collect([str(root)],'test-host-6')['workers'][0]
  assert w['owned_job'] and w['gpu']==[0] and not w['foreground_job']
  assert health(w,w['sampled_at'])[0]!='working'
 
@@ -147,7 +147,7 @@ def test_key_identity_never_exports_values_or_url_secrets(tmp_path,monkeypatch):
  secret='DO_NOT_EXPORT_PRIMARY';backup='DO_NOT_EXPORT_BACKUP'
  env={'RSTATION_WORKER_GEMINI_API_KEY':secret,'RSTATION_WORKER_GEMINI_BASE_URL':'https://relay.example/v1','RSTATION_WORKER_GEMINI_BACKUP_API_KEY':backup,'RSTATION_WORKER_GEMINI_BACKUP_BASE_URL':'https://user:PASS@backup.example/v1?key=QUERY_SECRET'}
  monkeypatch.setattr(f,'process_provider_environment',lambda pid,token:env if pid==100 else {'GEMINI_API_KEY':backup,'GOOGLE_GEMINI_BASE_URL':env['RSTATION_WORKER_GEMINI_BACKUP_BASE_URL']})
- result=f.collect([str(root)],'h6');encoded=json.dumps(result)
+ result=f.collect([str(root)],'test-host-6');encoded=json.dumps(result)
  assert all(s not in encoded for s in [secret,backup,'PASS','QUERY_SECRET'])
  keys=result['provider_keys'];assert len(keys)==2
  assert result['workers'][0]['provider_key_id']==next(k['id'] for k in keys if k['route']==2)
@@ -184,8 +184,8 @@ def test_provider_errors_and_mixed_results_are_not_hidden():
 
 def test_key_history_preserves_success_after_switch_and_has_gaps(tmp_path):
  store=Store(tmp_path/'db');key={'id':'key','name':'Gemini primary','endpoint':'https://relay.example','family':'gemini','route':1,'source':'controller configuration'}
- store.record({'host':'h4','sampled_at':20000,'provider_keys':[key],'workers':[row(provider_key_id='key',last_response=19999)]})
- store.record({'host':'h4','sampled_at':20120,'provider_keys':[key],'workers':[row(provider_key_id='backup',sampled_at=20120,started_at=20100,last_response=20119)]})
+ store.record({'host':'test-host-4','sampled_at':20000,'provider_keys':[key],'workers':[row(provider_key_id='key',last_response=19999)]})
+ store.record({'host':'test-host-4','sampled_at':20120,'provider_keys':[key],'workers':[row(provider_key_id='backup',sampled_at=20120,started_at=20100,last_response=20119)]})
  k=store.view(20120)['provider_keys'][0]
  assert k['last_response']==19999 and k['status']=='working' and k['workers']==0
  assert any(v is None for v in k['history'])
@@ -200,12 +200,12 @@ def test_concurrent_key_inventory_writes(tmp_path):
     key={'id':'same','name':'Claude primary','endpoint':'https://relay.example','family':'claude'}
     store.record({'host':host,'sampled_at':20000+n,'provider_keys':[key],'workers':[row(id=host,host=host,family='claude',provider_key_id='same',sampled_at=20000+n)]})
   except Exception as e:errors.append(e)
- threads=[threading.Thread(target=write,args=(host,)) for host in ['h4','h6']]
+ threads=[threading.Thread(target=write,args=(host,)) for host in ['test-host-4','test-host-6']]
  for t in threads:t.start()
  for _ in range(15):store.view(20020)
  for t in threads:t.join()
  assert not errors
- keys=store.view(20020)['provider_keys'];assert len(keys)==1 and keys[0]['hosts']==['h4','h6']
+ keys=store.view(20020)['provider_keys'];assert len(keys)==1 and keys[0]['hosts']==['test-host-4','test-host-6']
 
 
 @pytest.fixture(autouse=True)
@@ -229,8 +229,8 @@ def test_unreadable_process_profile_needs_matching_saved_fingerprint(tmp_path,mo
 
 def test_unknown_host_does_not_erase_observed_key_success(tmp_path):
  store=Store(tmp_path/'db');key={'id':'shared','name':'Codex primary','endpoint':'https://relay.example','family':'codex'}
- store.record({'host':'h4','sampled_at':20000,'provider_keys':[key],'workers':[row(provider_key_id='shared',last_response=19999)]})
- store.record({'host':'h6','sampled_at':20001,'provider_keys':[key],'workers':[]})
+ store.record({'host':'test-host-4','sampled_at':20000,'provider_keys':[key],'workers':[row(provider_key_id='shared',last_response=19999)]})
+ store.record({'host':'test-host-6','sampled_at':20001,'provider_keys':[key],'workers':[]})
  result=store.view(20001)['provider_keys'][0]
  assert result['status']=='working' and result['history'][-1]=='working'
 
@@ -244,38 +244,38 @@ def test_exact_internal_key_label_survives_collection_and_store(tmp_path,monkeyp
  monkeypatch.setattr(f,'process_provider_environment',lambda pid,token:env if pid==100 else {})
  ident=f.key_metadata('FIXTURE_SECRET','https://relay.example','claude',0,'test')['id']
  labels=root/'.provider-labels.json'
- labels.write_text(json.dumps({'labels':{ident:'ikun_claude_rstation','unrelated':'wrong'}}))
- first=f.collect([str(root)],'h4')
- assert first['provider_keys'][0]['label']=='ikun_claude_rstation'
+ labels.write_text(json.dumps({'labels':{ident:'example_claude_rstation','unrelated':'wrong'}}))
+ first=f.collect([str(root)],'test-host-4')
+ assert first['provider_keys'][0]['label']=='example_claude_rstation'
  assert 'FIXTURE_SECRET' not in json.dumps(first)
  store=Store(tmp_path/'db');store.record(first)
- assert store.view()['provider_keys'][0]['labels']==['ikun_claude_rstation']
- labels.write_text(json.dumps({'labels':{ident:'ikun_claude_rstation_2'}}))
- assert f.collect([str(root)],'h4')['provider_keys'][0]['label']=='ikun_claude_rstation_2'
- labels.write_text(json.dumps({'labels':{ident:'sk-secret-looking-value'}}))
- assert 'label' not in f.collect([str(root)],'h4')['provider_keys'][0]
+ assert store.view()['provider_keys'][0]['labels']==['example_claude_rstation']
+ labels.write_text(json.dumps({'labels':{ident:'example_claude_rstation_2'}}))
+ assert f.collect([str(root)],'test-host-4')['provider_keys'][0]['label']=='example_claude_rstation_2'
+ labels.write_text(json.dumps({'labels':{ident:'example-hidden-label'}}))
+ assert 'label' not in f.collect([str(root)],'test-host-4')['provider_keys'][0]
 
 
-@pytest.mark.parametrize('name',[None,'RSTATION_WORKER_GEMINI_API_KEY','Gemini primary','stephen-rstation-worker-gemini','aabbcc','sk-secret','ikun_gemini','https://provider.example'])
+@pytest.mark.parametrize('name',[None,'RSTATION_WORKER_GEMINI_API_KEY','Gemini primary','example-account-worker-gemini','aabbcc','sk-secret','example_gemini','https://provider.example'])
 def test_noncanonical_key_names_never_become_display_names(tmp_path,name):
  store=Store(tmp_path/'db')
  key={'id':'private-identity','name':'Gemini primary','label':name,'endpoint':'https://relay.example','family':'gemini'}
- store.record({'host':'h4','sampled_at':20000,'provider_keys':[key],'workers':[]})
+ store.record({'host':'test-host-4','sampled_at':20000,'provider_keys':[key],'workers':[]})
  k=store.view(20001)['provider_keys'][0]
  assert k['display_name'] is None and k['name_status']=='missing'
 
 
 def test_conflicting_canonical_names_do_not_pick_arbitrary_alias(tmp_path):
  store=Store(tmp_path/'db')
- for host,name in [('h4','ikun_gemini_rstation'),('h6','ikun_gemini_personal')]:
+ for host,name in [('test-host-4','example_gemini_rstation'),('test-host-6','example_gemini_personal')]:
   key={'id':'same','name':'Gemini primary','label':name,'endpoint':'https://relay.example','family':'gemini'}
   store.record({'host':host,'sampled_at':20000,'provider_keys':[key],'workers':[]})
  k=store.view(20001)['provider_keys'][0]
  assert k['display_name'] is None and k['name_status']=='conflict'
- key['label']='ikun_gemini_rstation'
- store.record({'host':'h6','sampled_at':20002,'provider_keys':[key],'workers':[]})
+ key['label']='example_gemini_rstation'
+ store.record({'host':'test-host-6','sampled_at':20002,'provider_keys':[key],'workers':[]})
  k=store.view(20003)['provider_keys'][0]
- assert k['display_name']=='ikun_gemini_rstation' and k['name_status']=='named'
+ assert k['display_name']=='example_gemini_rstation' and k['name_status']=='named'
 
 
 def test_numeric_provider_prefix_is_a_valid_canonical_name():
@@ -337,17 +337,17 @@ def test_known_empty_controller_environment_does_not_use_current_profile(tmp_pat
 def test_corrected_inventory_removes_old_generic_identity_without_erasing_history(tmp_path):
  store=Store(tmp_path/'db')
  def key(ident):return {'id':ident,'name':'Codex primary','endpoint':'https://relay.example','family':'codex'}
- store.record({'host':'h4','sampled_at':20000,'provider_keys':[key('generic')],'workers':[]})
- store.record({'host':'h6','sampled_at':20000,'provider_keys':[key('other-host')],'workers':[]})
- store.record({'host':'h4','sampled_at':20001,'provider_keys':[key('dedicated')],'workers':[]})
+ store.record({'host':'test-host-4','sampled_at':20000,'provider_keys':[key('generic')],'workers':[]})
+ store.record({'host':'test-host-6','sampled_at':20000,'provider_keys':[key('other-host')],'workers':[]})
+ store.record({'host':'test-host-4','sampled_at':20001,'provider_keys':[key('dedicated')],'workers':[]})
  assert {k['id'] for k in store.view(20001)['provider_keys']}=={'dedicated','other-host'}
  with store.connect() as con:assert con.execute("SELECT COUNT(*) FROM key_samples WHERE key_id='generic'").fetchone()[0]==1
 
 
 @pytest.mark.parametrize('raw,expected',[
- ('IKUN_cc逆向_rStation','ikun_cc逆向_rstation'),
- ('Ikun_Claude Code-稳定_rStation_2','ikun_claude_code_稳定_rstation_2'),
- ('rightcode_gemini_expensive_personal','rightcode_gemini_expensive_personal'),
+ ('example_cc逆向_rStation','example_cc逆向_rstation'),
+ ('example_Claude Code-稳定_rStation_2','example_claude_code_稳定_rstation_2'),
+ ('sample_gemini_expensive_personal','sample_gemini_expensive_personal'),
  ('4router_gemini_council','4router_gemini_council'),
 ])
 def test_actual_token_group_names_normalize_and_survive_store(tmp_path,raw,expected):
@@ -355,15 +355,15 @@ def test_actual_token_group_names_normalize_and_survive_store(tmp_path,raw,expec
  assert canonical_key_name(raw)==expected
  store=Store(tmp_path/'db')
  key={'id':'identity','name':'Claude primary','label':raw,'endpoint':'https://relay.example','family':'claude'}
- store.record({'host':'h4','sampled_at':20000,'provider_keys':[key],'workers':[]})
+ store.record({'host':'test-host-4','sampled_at':20000,'provider_keys':[key],'workers':[]})
  assert store.view(20001)['provider_keys'][0]['display_name']==expected
 
 
 @pytest.mark.parametrize('value',[
- 'ikun_cc逆向_rstation\n','ikun_cc逆向_rstation\t','ikun_cc逆向_rstation\u200b',
- 'ikun_cc逆向_<script>','ikun_cc逆向_rstation/2','ikun__rstation','_ikun_cc逆向_rstation',
- 'ikun_cc逆向_rstation_','ikun_cc逆向_rstation\u202e','ikun_🙂_rstation',
- 'ikun_cc逆向_'+'a'*100,'stephen-rstation-worker-claude',
+ 'example_cc逆向_rstation\n','example_cc逆向_rstation\t','example_cc逆向_rstation\u200b',
+ 'example_cc逆向_<script>','example_cc逆向_rstation/2','example__rstation','_example_cc逆向_rstation',
+ 'example_cc逆向_rstation_','example_cc逆向_rstation\u202e','example_🙂_rstation',
+ 'example_cc逆向_'+'a'*100,'example-account-worker-claude',
 ])
 def test_whole_token_group_name_rejects_hidden_or_unsafe_content(value):
  from fleet_collect import canonical_key_name

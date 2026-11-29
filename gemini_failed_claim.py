@@ -11,7 +11,6 @@ import re
 import stat
 import tempfile
 import uuid
-from urllib.parse import urlsplit
 
 from common import pid_token
 import gemini_failed_claim_permit as permits
@@ -195,8 +194,9 @@ def store_identity(work, sid):
     return {'device': info.st_dev, 'inode': info.st_ino, 'size': info.st_size}
 
 
-def policy_identity(pool):
+def policy_identity(pool, environment):
     from gemini_failover import ROOT, filter_routes, key_id
+    from gemini_stream import needs_tool_result_repair
 
     path = ROOT / 'gemini-routing.json'
     raw = evidence(path)
@@ -205,8 +205,8 @@ def policy_identity(pool):
     require(raw == evidence(path) and len(routes) == 1
             and policy.get('include_installation_profile') is True
             and policy.get('enabled') == [key_id(routes[0])]
-            and urlsplit(routes[0]['base_url']).hostname == 'hapiopen.cc',
-            'The current policy must resolve to HAPI alone.')
+            and needs_tool_result_repair(routes[0]['base_url'], environment),
+            'The current policy must select one configured compatibility endpoint.')
     return sha(raw), key_id(routes[0])
 
 
@@ -246,7 +246,8 @@ def capture(run, name, request_id, *, environment=None, manager=None):
         require(fingerprint(base_settings(manager.config, name)) == control['base_sha256']
                 and fingerprint(manager.provider_pool(name)) == providers['pool_sha256'],
                 'Controller configuration differs from the saved identity.')
-    policy, route = policy_identity(pool)
+    policy, route = policy_identity(pool, manager.env if manager is not None else
+                                    os.environ if environment is None else environment)
     store = store_identity(work, sid)
     journal = evidence(folder / f'launch_{real:06d}' / 'transcript.jsonl')
     check_journal(journal, sid)

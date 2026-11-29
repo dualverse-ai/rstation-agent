@@ -123,8 +123,8 @@ for operation in (lambda: (store / 'new.json').write_text('synthetic'),
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--uid', type=int, default=2001)
-    parser.add_argument('--gid', type=int, default=2001)
+    parser.add_argument('--uid', type=int, required=True)
+    parser.add_argument('--gid', type=int, required=True)
     args = parser.parse_args()
     require(os.geteuid() == 0 and sys.flags.isolated, 'Run as root with /usr/bin/python3 -I.')
     require(args.uid > 0 and args.gid > 0, 'Use non-root researcher IDs.')

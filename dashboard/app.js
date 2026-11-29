@@ -37,6 +37,8 @@ function renderSummary(rows){
 const keyLabels={working:'Responding',errors:'Provider failed',untried:'Untried',attempting:'Attempt in progress',interrupted:'Interrupted',last_success:'Last attempt succeeded',disabled:'Disabled',mixed:'Mixed results',unknown:'Unknown'};
 const keyTones={working:'working',errors:'down',untried:'intentional',attempting:'degraded',interrupted:'degraded',last_success:'intentional',disabled:'intentional',mixed:'degraded',unknown:'unknown'};
 function render(){if(!snapshot)return;
+ const poolLink=$('gpu-pool-link');
+ if(poolLink){poolLink.hidden=!snapshot.gpu_pool_url;if(snapshot.gpu_pool_url)poolLink.href=snapshot.gpu_pool_url;}
  $('updated').textContent='Updated '+new Date(snapshot.now*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
  const stale=snapshot.hosts.filter(h=>h.stale||h.error);$('banner').textContent=!snapshot.hosts.length?'Waiting for the first host collection.':stale.length?'Collection needs attention: '+stale.map(h=>h.host+(h.stale?' · stale':' · incomplete')).join(', '):'';
  const matched=matchingRows(),counts=countsFor(matched),active=matched.filter(w=>w.health!=='intentional'),retired=matched.filter(w=>w.health==='intentional');

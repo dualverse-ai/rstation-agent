@@ -366,7 +366,7 @@ def parser():
     send.add_argument("text",nargs="?")
     send.add_argument("--file",type=Path,help="Read the message from a text file.")
     send.add_argument('--owner',action='store_true',help='Explicitly identify an original or verified relayed owner instruction.')
-    send.add_argument('--owner-reference',help='Owner instruction reference, such as desk:6:13328; requires --owner.')
+    send.add_argument('--owner-reference',help='Reference to the original owner instruction. Requires --owner.')
     messages=sub.add_parser("messages",help="Show operator message delivery status.")
     messages.add_argument("name");messages.add_argument("worker",nargs="?",default="all")
     council=sub.add_parser('council',help='Configure optional research council consultations.')

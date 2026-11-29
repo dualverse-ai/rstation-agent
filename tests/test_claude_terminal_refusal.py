@@ -38,7 +38,7 @@ def test_collector_uses_current_terminal_refusal_without_exporting_text(tmp_path
     state={'status':'blocked','started':started,'launches':105,'last_error':'HTTP 503','last_failure_category':'provider_unavailable','last_response':started}
     (rt/'state.json').write_text(json.dumps(state))
     p=launch/'transcript.jsonl';p.write_text(''.join(json.dumps(e)+'\n' for e in [RETRY,REFUSAL]))
-    result=collect([str(root)],'h6');row=result['workers'][0]
+    result=collect([str(root)],'test-host-6');row=result['workers'][0]
     assert row['error']=={'category':'model_refusal','http_status':None}
     assert row['native_provider_retry'] is None
     assert 'PRIVATE' not in json.dumps(result)

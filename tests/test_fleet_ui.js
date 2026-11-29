@@ -3,8 +3,8 @@ class El{constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.val
 const elements={};let now=100000;
 const context={document:{getElementById:id=>elements[id]??=new El(id),createElement:tag=>new El(tag),documentElement:new El('html')},localStorage:{getItem:()=>null,setItem(){}},setInterval(){},fetch:()=>new Promise(()=>{}),Date:class extends Date{static now(){return now*1000;}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[2]||'dashboard/app.js','utf8'),context);
-const workers=[];for(const family of ['gemini','claude','codex'])for(const [i,health]of ['working','transient_error','needs_attention','intentional'].entries())workers.push({id:family+i,health,state:i===1?'blocked':i===3?'paused':'running',health_reason:'Reason '+i,needs_attention:i===2,attention_known:true,attention_due_at:i===2?100000:100001,host:'h6',family,model:family,worker:family+i,run:'run',problem:'test',last_response:i===2?78400:78401,error:{category:'infra_transient'}});
-context.data={now,hosts:[{host:'h6'}],workers,provider_keys:[],families:['gemini','claude','codex'].map(family=>({family,status:'responding',last_response:99999}))};
+const workers=[];for(const family of ['gemini','claude','codex'])for(const [i,health]of ['working','transient_error','needs_attention','intentional'].entries())workers.push({id:family+i,health,state:i===1?'blocked':i===3?'paused':'running',health_reason:'Reason '+i,needs_attention:i===2,attention_known:true,attention_due_at:i===2?100000:100001,host:'test-host-6',family,model:family,worker:family+i,run:'run',problem:'test',last_response:i===2?78400:78401,error:{category:'infra_transient'}});
+context.data={now,hosts:[{host:'test-host-6'}],workers,provider_keys:[],families:['gemini','claude','codex'].map(family=>({family,status:'responding',last_response:99999}))};
 function render(){vm.runInContext('snapshot=data;render()',context);}
 function verify(expectedActive,expectedRetired){
  const rows=elements.workers.children;assert.equal(rows.length,expectedActive);
@@ -25,7 +25,7 @@ assert.equal(workers.filter(w=>w.health==='intentional').length,3);
 assert.equal(workers.find(w=>w.id==='gemini1').state,'blocked');
 console.log('Row colors, all-family counts, filtering, retired separation and failed-refresh boundary reconcile.');
 const target=workers[0];
-Object.assign(target,{gemini_exhausted:true,gemini_enabled:['hapi','ikun','router'],gemini_model_observations:{gemini:Object.fromEntries(['hapi','ikun','router'].map((id,i)=>[id,{status:'errors',at:99990+i,http_status:503}]))},gpu:[],history:[],observed_hours:1,stalled_hours:0,gpu_hours:0,disk_bytes:null});
+Object.assign(target,{gemini_exhausted:true,gemini_enabled:['fixture-primary','fixture-backup','fixture-router'],gemini_model_observations:{gemini:Object.fromEntries(['fixture-primary','fixture-backup','fixture-router'].map((id,i)=>[id,{status:'errors',at:99990+i,http_status:503}]))},gpu:[],history:[],observed_hours:1,stalled_hours:0,gpu_hours:0,disk_bytes:null});
 vm.runInContext('selected="gemini0";detail()',context);
 const dialog=elements.detail;
 assert.match(dialog.text,/All enabled Gemini routes attempted/);

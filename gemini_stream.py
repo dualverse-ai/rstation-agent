@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from antigravity import NEON_XHIGH
 
 
-def neon_xhigh_request(path, body, *, hapi=False):
+def neon_xhigh_request(path, body, *, repair_tool_results=False):
     """Restore native XHIGH on Neon generation requests with a capacity override."""
     if not re.fullmatch(r'/v1(?:beta)?/models/gemini-4-neon:(?:streamGenerateContent|generateContent)',
                         urlsplit(path).path):
@@ -35,8 +35,8 @@ def neon_xhigh_request(path, body, *, hapi=False):
         return body
     thinking.pop('thinkingBudget', None)
     thinking['thinkingLevel'] = 'XHIGH'
-    # Keep escaped lone surrogates intact when rewriting HAPI tool output.
-    return json.dumps(request, ensure_ascii=False).encode(errors='backslashreplace' if hapi else 'strict')
+    # Keep escaped lone surrogates intact when rewriting tool output.
+    return json.dumps(request, ensure_ascii=False).encode(errors='backslashreplace' if repair_tool_results else 'strict')
 
 
 class SSEComments:
@@ -222,7 +222,7 @@ class GeminiStream:
                         return
                 if bridge.neon_xhigh:
                     body = neon_xhigh_request(self.path[len(bridge.prefix):], body,
-                                              hapi=bridge.transform_body is tool_result_roles)
+                                              repair_tool_results=bridge.transform_body is tool_result_roles)
                 excluded = {'host', 'connection', 'content-length', 'accept-encoding',
                             'transfer-encoding', 'proxy-authorization'}
                 headers = {k: v for k, v in self.headers.items() if k.lower() not in excluded}
@@ -282,19 +282,25 @@ class GeminiStream:
         self.thread.join()
 
 
+def needs_tool_result_repair(upstream, environment):
+    host = urlsplit(upstream).hostname
+    configured = environment.get('RSTATION_GEMINI_TOOL_RESULT_HOSTS', '')
+    return bool(host and host in {value.strip().lower() for value in configured.split(',')})
+
+
 @contextmanager
 def native_environment(kind, config, environment, model_name=None):
     if kind != 'gemini':
         yield None
         return
     upstream = environment.get('GOOGLE_GEMINI_BASE_URL', '')
-    hapi = urlsplit(upstream).hostname == 'hapiopen.cc'
-    compat = hapi or config.get('gemini_sse_compat', False)
+    repair = needs_tool_result_repair(upstream, environment)
+    compat = repair or config.get('gemini_sse_compat', False)
     neon = model_name == NEON_XHIGH
     if not compat and not neon:
         yield None  # Inherit exactly the original environment when disabled.
         return
-    with GeminiStream(upstream, transform_body=tool_result_roles if hapi else None,
+    with GeminiStream(upstream, transform_body=tool_result_roles if repair else None,
                       neon_xhigh=neon, normalize_sse=compat) as bridge:
         yield dict(environment, GOOGLE_GEMINI_BASE_URL=bridge.url)
 

@@ -1,0 +1,8 @@
+{
+  "hosts": {
+    "researcher.example": ["/example/launcher"]
+  },
+  "accounts": {},
+  "port": 0,
+  "gpu_pool_url": null
+}

@@ -43,7 +43,7 @@ def test_retired_always_separate_even_stale():
 def test_clock_survives_restarts_and_only_real_responses_reset(tmp_path):
  db=tmp_path/'history';store=Store(db)
  def record(at,**kw):
-  store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,**{'last_response':None,**kw})]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,**{'last_response':None,**kw})]})
  record(100000,state='blocked')
  assert store.view(100000)['workers'][0]['attention_since']==100000
  store=Store(db);record(121599,state='starting',started_at=121599)
@@ -60,7 +60,7 @@ def test_clock_survives_restarts_and_only_real_responses_reset(tmp_path):
 def test_gpu_progress_never_resets_response_clock(tmp_path):
  store=Store(tmp_path/'history')
  for at,step in [(100000,10),(100120,20)]:
-  store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,last_response=78400,last_tool=at,foreground_job=True,job_progress_samples=[{'id':'job','step':step}])]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=78400,last_tool=at,foreground_job=True,job_progress_samples=[{'id':'job','step':step}])]})
  w=store.view(100120)['workers'][0]
  assert w['last_job_progress']==100120 and w['last_tool']==100120
  assert w['needs_attention'] and w['attention_since']==78400 and w['last_response']==78400
@@ -72,7 +72,7 @@ def test_existing_history_migrates_without_crediting_old_tool_clock(tmp_path):
  with store.connect() as con:
   con.execute('INSERT INTO current VALUES(?,?)',('one',json.dumps(row(sampled_at=100000,last_response=None,attention_progress_at=111599))))
   con.execute('INSERT INTO samples VALUES(?,?,?,?,?,?)',('one',90000,'unknown',None,None,0))
- store.record({'host':'h4','sampled_at':111600,'workers':[row(sampled_at=111600,last_response=None)]})
+ store.record({'host':'test-host-4','sampled_at':111600,'workers':[row(sampled_at=111600,last_response=None)]})
  w=store.view(111600)['workers'][0]
  assert w['attention_since']==90000 and w['needs_attention']
 
@@ -83,7 +83,7 @@ def test_global_family_counts_and_hook_exactly_partition_every_row(tmp_path):
   for i,kw in enumerate([{}, {'state':'blocked'}, {'last_response':78400,'last_tool':100000}, {'intentional_stop':True,'sampled_at':1}]):
    workers.append(row(id=family+str(i),family=family,sampled_at=100000,last_response=99999))
    workers[-1].update(kw)
- store.record({'host':'h4','sampled_at':100000,'workers':workers})
+ store.record({'host':'test-host-4','sampled_at':100000,'workers':workers})
  view=store.view(100000)
  assert view['counts']=={'working':3,'transient_error':3,'needs_attention':3,'intentional':3}
  assert view['active_total']==9 and view['need_attention']==3

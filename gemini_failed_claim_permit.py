@@ -14,7 +14,7 @@ import stat
 import sys
 import uuid
 
-DIRECTORY = Path('/var/lib/rstation-worker-control/gemini-failed-claims')
+DIRECTORY = os.environ.get('RSTATION_GEMINI_FAILED_CLAIM_DIR')
 OPERATION = 'refund_gemini_prestart_claims'
 LIMIT = 16384
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -85,8 +85,9 @@ def valid_record(record):
 
 @contextmanager
 def trusted_directory(path):
-    if not path.is_absolute() or '..' in path.parts:
-        raise ValueError('Invalid permit directory.')
+    path = Path(path or '')
+    if not path.is_absolute() or '..' in path.parts or path == Path('/'):
+        raise ValueError('Configure an absolute RSTATION_GEMINI_FAILED_CLAIM_DIR.')
     with ExitStack() as stack:
         fd = None
         for part in path.parts:

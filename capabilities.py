@@ -6,8 +6,7 @@ import time
 
 from common import ROOT, alive, read, save
 
-DOWNLOAD_GUIDANCE = """- For permitted Python package downloads on Chinese hosts, use `python -m pip download --index-url https://pypi.tuna.tsinghua.edu.cn/simple PACKAGE`. For CUDA wheels, select the matching build at https://mirrors.nju.edu.cn/pytorch/whl/ and check its SHA-256 against PyTorch.
-- For a permitted upstream download through local fproxy, set `URL` to the file URL and run `curl --proxy http://127.0.0.1:8119 --noproxy '' -fL -C - -O "$URL"`."""
+DOWNLOAD_GUIDANCE = """- For permitted downloads, use the package index and proxy configured for your account. Verify checksums against the publisher before using downloaded artifacts."""
 
 NAMES=('coder','council')
 START='<!-- rstation skills -->'

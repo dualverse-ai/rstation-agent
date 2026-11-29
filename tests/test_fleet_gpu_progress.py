@@ -121,7 +121,7 @@ def test_live_descriptor_progress_keeps_response_age_and_provider_unknown(live_j
  store=Store(tmp_path/'history')
  def record(at,samples):
   tools=collect.gemini_tool_observation(work/'.runtime',state)
-  store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,last_tool=200,foreground_job=bool(samples),job_progress_samples=samples,provider_key_id='key',gemini_tool_observation=tools)]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,last_tool=200,foreground_job=bool(samples),job_progress_samples=samples,provider_key_id='key',gemini_tool_observation=tools)]})
  record(20000,first)
  assert store.view(20000)['workers'][0]['health']=='transient_error'
  child.stdin.write(b'20\n');child.stdin.flush();wait_step(20)
@@ -184,7 +184,7 @@ def test_unverified_or_finished_job_cannot_claim_progress(live_job,tmp_path,chan
 def test_progress_does_not_hide_stalls_or_control_states(tmp_path,change):
  store=Store(tmp_path/'history')
  def record(at,step=10,ident='job',**kw):
-  store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,foreground_job=True,job_progress_samples=[{'id':ident,'step':step}],**kw)]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,foreground_job=True,job_progress_samples=[{'id':ident,'step':step}],**kw)]})
  record(20000);record(20120,20)
  assert store.view(20120)['workers'][0]['health']=='working'
  at=20240
@@ -193,7 +193,7 @@ def test_progress_does_not_hide_stalls_or_control_states(tmp_path,change):
  elif change=='reset_counter':kwargs['step']=1
  elif change=='host_gap':at=21000;kwargs['step']=30
  elif change=='no_job':
-  store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,foreground_job=False,job_progress_samples=[])]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,foreground_job=False,job_progress_samples=[])]})
  else:kwargs['state']=change
  if change!='no_job':record(at,**kwargs)
  assert store.view(at)['workers'][0]['health']!='working'
@@ -202,7 +202,7 @@ def test_progress_does_not_hide_stalls_or_control_states(tmp_path,change):
 def test_disappeared_advancing_job_cannot_credit_stationary_sibling(tmp_path):
  store=Store(tmp_path/'history')
  for at,values in [(20000,[('a',10),('b',10)]),(20120,[('a',20),('b',10)]),(20240,[('b',10)])]:
-  store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,foreground_job=True,job_progress_samples=[{'id':k,'step':v} for k,v in values])]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=100,foreground_job=True,job_progress_samples=[{'id':k,'step':v} for k,v in values])]})
  assert store.view(20240)['workers'][0]['health']=='transient_error'
 
 
@@ -229,7 +229,7 @@ def test_h6_text_replay_detects_reset_even_if_new_arm_has_passed_old_step(tmp_pa
   sample=dict(collect.training_progress(data),id='redirected-log',window_start=0)
   worker=row(sampled_at=at,foreground_job=True,gemini_tool_observation={'pending_command':'tool'},
              job_progress_samples=[sample])
-  store.record({'host':'h4','sampled_at':at,'workers':[worker]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[worker]})
   return store.view(at)['workers'][0]
  assert record(20000,0)['last_job_progress'] is None
  advanced=record(20120,1)
@@ -288,7 +288,7 @@ def test_h6_jsonl_progress_from_explicit_out_with_file_closed(phase2_trainer,tmp
   assert all(value not in json.dumps(samples) for value in (path.name,path.parent.name,str(work)))
   worker=row(sampled_at=at,foreground_job=True,job_progress_samples=samples,
              gemini_tool_observation=collect.gemini_tool_observation(work/'.runtime',state))
-  store.record(dict(host='h4',sampled_at=at,workers=[worker]))
+  store.record(dict(host='test-host-4',sampled_at=at,workers=[worker]))
   return samples[0],store.view(at)['workers'][0]
  first,worker=record(20000,10)
  assert worker['last_job_progress'] is None
@@ -460,7 +460,7 @@ def test_truncated_native_command_reports_only_independent_owned_step(phase2_tra
  store=Store(tmp_path/'history')
  for sampled_at,step in [(20000,10),(20120,11),(21800,12)]:
   if change!='no_trainer':write(step)
-  snapshot=collect.collect([work.parents[2]],'h4')
+  snapshot=collect.collect([work.parents[2]],'test-host-4')
   worker,=snapshot['workers']
   assert not worker['foreground_job'] and worker['job_progress_samples']==[]
   assert all(value not in json.dumps(snapshot,ensure_ascii=False) for value in ('owned-run','other-run','train_phase2.py','…'))

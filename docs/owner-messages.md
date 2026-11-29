@@ -3,7 +3,7 @@
 Send an original owner instruction or a verified relay through the operator CLI:
 
 ```bash
-./agents send RUN_NAME WORKER --file /private/owner-message.txt --owner --owner-reference desk:6:13328
+./agents send RUN_NAME WORKER --file "$private_message" --owner --owner-reference "$original_reference"
 ```
 
 Use the reference for the actual owner instruction. The explicit mark records operator attestation; it does not independently authenticate a Desk message. Ordinary `send` messages, coder/council output, supervisor messages and automatic timer notices do not enter the history. Source display labels and queue priority do not establish owner provenance.

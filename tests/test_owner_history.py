@@ -21,7 +21,7 @@ def text(work):
     return (work / 'user_instruction.txt').read_text()
 
 
-def owner(q, value='Original owner instruction\n第二行\n', reference='desk:6:13328'):
+def owner(q, value='Original owner instruction\n第二行\n', reference='fixture:message-1'):
     return q.add(value, owner_reference=reference)
 
 
@@ -42,7 +42,7 @@ def test_receipt_only_full_text_and_exclusion(tmp_path):
     assert 'Original owner instruction\n第二行\n' in text(tmp_path)
     assert 'DO_NOT_INCLUDE' not in text(tmp_path)
     assert ' UTC / ' in text(tmp_path) and ' HKT' in text(tmp_path)
-    assert 'desk:6:13328' in text(tmp_path)
+    assert 'fixture:message-1' in text(tmp_path)
     original = text(tmp_path)
     first = q.list()[0]['first_received_at']
     q.recover(); q.mark([number], 'received'); q.mark([number], 'delivered')
@@ -53,12 +53,12 @@ def test_receipt_only_full_text_and_exclusion(tmp_path):
 
 def test_owner_delivery_key_collision(tmp_path):
     q = Messages(tmp_path)
-    a = q.add(' exact\n', delivery_key='approved:1', owner_reference='desk:6:1')
-    assert q.add(' exact\n', delivery_key='approved:1', owner_reference='desk:6:1') == a
+    a = q.add(' exact\n', delivery_key='approved:1', owner_reference='fixture:message-1')
+    assert q.add(' exact\n', delivery_key='approved:1', owner_reference='fixture:message-1') == a
     with pytest.raises(ValueError):
-        q.add('different', delivery_key='approved:1', owner_reference='desk:6:1')
+        q.add('different', delivery_key='approved:1', owner_reference='fixture:message-1')
     with pytest.raises(ValueError):
-        q.add(' exact\n', delivery_key='approved:1', owner_reference='desk:6:2')
+        q.add(' exact\n', delivery_key='approved:1', owner_reference='fixture:message-2')
 
 
 def test_timestamp_conversion_and_historical_backfill_no_replay(tmp_path):
@@ -66,7 +66,7 @@ def test_timestamp_conversion_and_historical_backfill_no_replay(tmp_path):
     number = q.add('Past owner message')
     q.mark([number], 'received'); q.mark([number], 'delivered')
     data = read(q.path); data['messages'][0]['first_received_at'] = '2026-11-27T18:00:00+00:00'; save(q.path, data)
-    manifest = [{'message_id': number, 'reference': 'desk:6:2', 'text_sha256': history.sha(b'Past owner message')}]
+    manifest = [{'message_id': number, 'reference': 'fixture:message-2', 'text_sha256': history.sha(b'Past owner message')}]
     history.sync(tmp_path, backfill=manifest)
     before = q.list()
     assert '2026-11-28 02:00:00.000000 HKT' in text(tmp_path)
@@ -79,8 +79,8 @@ def test_timestamp_conversion_and_historical_backfill_no_replay(tmp_path):
 @pytest.mark.parametrize('problem', ['hash','missing','duplicate','pending','reference'])
 def test_invalid_backfill_is_atomic(tmp_path, problem):
     q=Messages(tmp_path); a=q.add('one'); b=q.add('two');q.mark([a,b],'received')
-    manifest=[{'message_id':a,'reference':'desk:6:1','text_sha256':history.sha(b'one')},
-              {'message_id':b,'reference':'desk:6:2','text_sha256':history.sha(b'two')}]
+    manifest=[{'message_id':a,'reference':'fixture:message-1','text_sha256':history.sha(b'one')},
+              {'message_id':b,'reference':'fixture:message-2','text_sha256':history.sha(b'two')}]
     if problem=='hash': manifest[1]['text_sha256']='wrong'
     if problem=='missing':manifest[1]['message_id']=999
     if problem=='duplicate':manifest[1]=manifest[0].copy()
@@ -183,11 +183,11 @@ def test_native_receipt_batch_hook_and_no_history_reinjection(tmp_path,kind):
 def test_cli_explicit_mark_required_and_full_text(tmp_path,monkeypatch):
     monkeypatch.setenv('RSTATION_AGENT_DATA',str(tmp_path))
     save(tmp_path/'run/run.json',{'live_input':True,'workers':[{'name':'codex_1'}]})
-    for flags in (['--owner'],['--owner-reference','desk:6:1']):
+    for flags in (['--owner'],['--owner-reference','fixture:message-1']):
         with pytest.raises(SystemExit):main(['send','run','codex_1','message',*flags])
-    main(['send','run','codex_1',' Owner\n','--owner','--owner-reference','desk:6:1'])
+    main(['send','run','codex_1',' Owner\n','--owner','--owner-reference','fixture:message-1'])
     row=Messages(tmp_path/'run/codex_1').list()[0]
-    assert row['owner_message']=={'kind':'owner','reference':'desk:6:1'} and row['text']==' Owner\n'
+    assert row['owner_message']=={'kind':'owner','reference':'fixture:message-1'} and row['text']==' Owner\n'
 
 
 def test_legacy_wrapper_and_watch_no_worker_restart(tmp_path):

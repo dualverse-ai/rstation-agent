@@ -69,7 +69,7 @@ def image_example(role='model'):
 
 
 @pytest.mark.parametrize('role', ['model', 'user'])
-def test_hapi_inline_images_follow_their_tool_result(role):
+def test_compatibility_inline_images_follow_their_tool_result(role):
     request = image_example(role)
     request['contents'].append({'role': 'user', 'parts': [{'text': 'Continue.'}]})
     expected = copy.deepcopy(request)
@@ -86,7 +86,7 @@ def test_hapi_inline_images_follow_their_tool_result(role):
                                      'response_metadata', 'nested_parts', 'nested_reference', 'non_image', 'bad_data',
                                      'empty_data', 'mixed', 'multiple_calls', 'multiple_results',
                                      'mismatched_id', 'wrong_role', 'reference_part'])
-def test_hapi_ambiguous_image_results_are_preserved(variant):
+def test_compatibility_ambiguous_image_results_are_preserved(variant):
     request = image_example('user')
     calls, replies = request['contents']
     result = replies['parts'][0]['functionResponse']
@@ -128,7 +128,7 @@ def test_hapi_ambiguous_image_results_are_preserved(variant):
     assert tool_result_roles(encoded) == encoded
 
 
-def test_hapi_parallel_plain_text_and_image_results():
+def test_compatibility_parallel_plain_text_and_image_results():
     request = example()
     calls, replies = request['contents']
     image_result = image_example()['contents'][1]['parts'][0]
@@ -149,7 +149,7 @@ def test_hapi_parallel_plain_text_and_image_results():
 
 @pytest.mark.parametrize('variant', ['matched', 'duplicate', 'reordered', 'mismatched_name',
                                      'mismatched_id', 'image_metadata', 'response_ref'])
-def test_hapi_parallel_images_follow_their_own_results(variant):
+def test_compatibility_parallel_images_follow_their_own_results(variant):
     request = example()
     calls, replies = [turn['parts'] for turn in request['contents']]
     first, second = [reply['functionResponse'] for reply in replies]
@@ -187,7 +187,7 @@ def test_hapi_parallel_images_follow_their_own_results(variant):
     assert tool_result_roles(repaired) == repaired
 
 
-def test_hapi_text_results_keep_existing_conversion_and_surrogates():
+def test_compatibility_text_results_keep_existing_conversion_and_surrogates():
     request = example()
     result = request['contents'][1]['parts'][0]['functionResponse']
     result['parts'] = [{'text': 'fixture\ud800'}]
@@ -200,7 +200,7 @@ def test_hapi_text_results_keep_existing_conversion_and_surrogates():
     assert tool_result_roles(repaired) == repaired
 
 
-def test_only_hapi_selects_role_correction(monkeypatch):
+def test_only_compatibility_selects_role_correction(monkeypatch):
     import gemini_stream
     selected = []
     class Bridge:
@@ -212,11 +212,12 @@ def test_only_hapi_selects_role_correction(monkeypatch):
         def __exit__(self, *args):
             pass
     monkeypatch.setattr(gemini_stream, 'GeminiStream', Bridge)
-    for host, compat, expected in [('hapiopen.cc', False, True), ('other.test', False, False),
-                                   ('other.test', True, True), ('hapiopen.cc.example.test', False, False)]:
+    for host, compat, expected in [('provider.example', False, True), ('other.test', False, False),
+                                   ('other.test', True, True), ('provider.example.example.test', False, False)]:
         route = 'https://' + host
         with native_environment('gemini', {'gemini_sse_compat': compat},
-                                {'GOOGLE_GEMINI_BASE_URL': route}) as env:
+                                {'GOOGLE_GEMINI_BASE_URL': route,
+                                 'RSTATION_GEMINI_TOOL_RESULT_HOSTS': 'provider.example'}) as env:
             assert bool(env) == expected
             if env:
-                assert selected[-1] == (route, tool_result_roles if host == 'hapiopen.cc' else None, False, True)
+                assert selected[-1] == (route, tool_result_roles if host == 'provider.example' else None, False, True)

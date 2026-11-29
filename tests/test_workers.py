@@ -151,18 +151,18 @@ def test_resume_budget_and_provider_rotation(tmp_path,monkeypatch):
     finally:m.close()
 
 def test_claude_dedicated_backup_routes():
-    r=routes('claude', {'RSTATION_WORKER_CLAUDE_API_KEY':'a', 'RSTATION_WORKER_CLAUDE_BASE_URL':'http://a',
+    r=routes('claude', {'RSTATION_WORKER_CLAUDE_API_KEY':'a', 'RSTATION_WORKER_CLAUDE_BASE_URL':'http://a.example',
         'RSTATION_WORKER_CLAUDE_BACKUP_API_KEY':'b;c', 'RSTATION_WORKER_CLAUDE_BACKUP_BASE_URL':'http://b;'})
     assert [x['api_key'] for x in r] == ['a','b','c']
-    assert [x['base_url'] for x in r] == ['http://a','http://b','http://a']
+    assert [x['base_url'] for x in r] == ['http://a.example','http://b.example','http://a.example']
     with pytest.raises(ValueError):
-        routes('claude', {'RSTATION_WORKER_CLAUDE_API_KEY':'a', 'RSTATION_WORKER_CLAUDE_BASE_URL':'http://a',
-            'RSTATION_WORKER_CLAUDE_BACKUP_API_KEY':'b;c', 'RSTATION_WORKER_CLAUDE_BACKUP_BASE_URL':'http://b'})
+        routes('claude', {'RSTATION_WORKER_CLAUDE_API_KEY':'a', 'RSTATION_WORKER_CLAUDE_BASE_URL':'http://a.example',
+            'RSTATION_WORKER_CLAUDE_BACKUP_API_KEY':'b;c', 'RSTATION_WORKER_CLAUDE_BACKUP_BASE_URL':'http://b.example'})
 
 
 def test_unselected_provider_credentials_are_not_used_for_claude():
     with pytest.raises(ValueError, match='CLAUDE_API_KEY'):
-        routes('claude', {'CODEX_API_KEY':'test-key', 'CODEX_BASE_URL':'http://codex',
+        routes('claude', {'CODEX_API_KEY':'test-key', 'CODEX_BASE_URL':'http://codex.example',
                          'ANTHROPIC_AUTH_TOKEN':'other-profile'})
 
 
@@ -211,10 +211,10 @@ def test_gpu_failure_timeout_and_limit(tmp_path):
     with pytest.raises(ValueError):run_gpu(tmp_path,"codex_1",2,["true"])
 
 def test_proxy_routing():
-    r=Router({"model.example"},"http://research:8118","http://model:8119",["station.example"])
+    r=Router({"model.example"},"http://research.example:8118","http://model.example:49152",["station.example"])
     assert r.upstream("station.example") is None
-    assert r.upstream("model.example")=="http://model:8119"
-    assert r.upstream("arxiv.org")=="http://research:8118"
+    assert r.upstream("model.example")=="http://model.example:49152"
+    assert r.upstream("arxiv.org")=="http://research.example:8118"
 
 def test_proxy_real_http_post_and_connect():
     import http.server
@@ -668,10 +668,10 @@ def test_launch_proxy_only_when_routing_is_needed(tmp_path,kind,proxy_mode):
         if "PROXY" in key.upper():e.pop(key)
     if proxy_mode=="direct":
         c["model_api_proxy"]="direct"
-        e.update(HTTPS_PROXY="http://unused:8119",ALL_PROXY="http://unused:8120")
-    elif proxy_mode=="research":c["research_proxy"]="http://research:8118"
-    elif proxy_mode=="model":c["model_api_proxy"]="http://model:8119"
-    elif proxy_mode=="route-change":c["model_api_proxy"]="http://model:8119"
+        e.update(HTTPS_PROXY="http://unused.example:49152",ALL_PROXY="http://unused.example:49153")
+    elif proxy_mode=="research":c["research_proxy"]="http://research.example:8118"
+    elif proxy_mode=="model":c["model_api_proxy"]="http://model.example:49152"
+    elif proxy_mode=="route-change":c["model_api_proxy"]="http://model.example:49152"
     m=ResearchManager(tmp_path,c,e);name=kind+"_1"
     try:
         d=CliJobLaunchDecision("resume",1,0,"existing",0)
@@ -720,12 +720,12 @@ def test_default_direct_model_keeps_research_proxy_on_resume(tmp_path, kind, leg
     elif legacy=="null":c["model_api_proxy"]=None
     c["research_proxy"]="http://research.example:8118"
     role="RSTATION_WORKER_"+kind.upper()
-    e.update(HTTPS_PROXY="http://inherited.example:8119",ALL_PROXY="http://inherited.example:8120")
+    e.update(HTTPS_PROXY="http://inherited.example:49152",ALL_PROXY="http://inherited.example:49153")
     e.update({role+"_BASE_URL":"https://model.example/v1",
-              role+"_HTTPS_PROXY":"http://profile.example:8119",
+              role+"_HTTPS_PROXY":"http://profile.example:49152",
               role+"_BACKUP_API_KEY":"test-backup",
               role+"_BACKUP_BASE_URL":"https://backup.example/v1",
-              role+"_BACKUP_HTTPS_PROXY":"http://backup-proxy.example:8119"})
+              role+"_BACKUP_HTTPS_PROXY":"http://backup-proxy.example:49152"})
     m=ResearchManager(tmp_path,c,e,probe=True);name=kind+"_1"
     try:
         d=CliJobLaunchDecision("resume",1,0,"existing",route_index*2)

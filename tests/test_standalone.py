@@ -9,7 +9,7 @@ from recovery import routes
 
 
 def test_recommended_roster_and_helpers():
-    args = parser().parse_args(['start', 'no_three_in_line'])
+    args = parser().parse_args(['start', 'example_problem'])
     config = build_config(args, {'category': 'open_ended'})
     assert [(w['kind'], w['name']) for w in config['workers']] == [('codex', 'codex_1'), ('claude', 'claude_1'), ('gemini', 'gemini_1')]
     assert config['url'] == 'https://rstation.ai'

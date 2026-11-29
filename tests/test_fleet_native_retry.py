@@ -62,7 +62,7 @@ def test_stale_or_unbound_retry_ignored(native,change):
 def test_repeat_or_unrelated_writes_do_not_renew_observed_retry(tmp_path):
  store=Store(tmp_path/'db')
  def record(at,ident):
-  store.record({'host':'h4','sampled_at':at,'workers':[row(sampled_at=at,last_response=99999,family='claude',native_provider_retry={'id':ident,'at':at,'http_status':503})]})
+  store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=99999,family='claude',native_provider_retry={'id':ident,'at':at,'http_status':503})]})
  record(NOW,'retry1');record(NOW+300,'retry1')
  assert store.view(NOW+300)['workers'][0]['health']=='transient_error'
  record(NOW+301,'retry1');w=store.view(NOW+301)['workers'][0]
@@ -79,7 +79,7 @@ def test_full_collector_exposes_retry_without_text(tmp_path,monkeypatch):
  monkeypatch.setattr(collect.time,'time',lambda:NOW)
  monkeypatch.setattr(collect,'alive',lambda pid,token:pid==123 and token=='token')
  monkeypatch.setattr(collect,'process_provider_environment',lambda *a:{})
- snapshot=collect.collect([root],'h4');w=snapshot['workers'][0]
+ snapshot=collect.collect([root],'test-host-4');w=snapshot['workers'][0]
  assert w['native_provider_retry']['http_status']==503
  assert w['state']=='running' and health(w,NOW)[0]=='transient_error'
  assert 'PRIVATE_PROVIDER_TEXT' not in json.dumps(snapshot)
