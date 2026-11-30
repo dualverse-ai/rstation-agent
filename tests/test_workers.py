@@ -152,7 +152,7 @@ def test_resume_budget_and_provider_rotation(tmp_path,monkeypatch):
 
 def test_claude_dedicated_backup_routes():
     r=routes('claude', {'RSTATION_WORKER_CLAUDE_API_KEY':'a', 'RSTATION_WORKER_CLAUDE_BASE_URL':'http://a.example',
-        'RSTATION_WORKER_CLAUDE_BACKUP_API_KEY':'b;c', 'RSTATION_WORKER_CLAUDE_BACKUP_BASE_URL':'http://b;'})
+        'RSTATION_WORKER_CLAUDE_BACKUP_API_KEY':'b;c', 'RSTATION_WORKER_CLAUDE_BACKUP_BASE_URL':'http://b.example;'})
     assert [x['api_key'] for x in r] == ['a','b','c']
     assert [x['base_url'] for x in r] == ['http://a.example','http://b.example','http://a.example']
     with pytest.raises(ValueError):

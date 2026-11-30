@@ -555,7 +555,7 @@ def test_gemini_idle_check_distinguishes_pending_tool_from_detached_job(tmp_path
 @pytest.mark.parametrize('protection',[None,'gpu','pending_tool','child','paused'])
 def test_gemini_retry_chatter_recovers_only_without_live_work(tmp_path,protection,monkeypatch,detached_job):
     import controller_guard
-    c=config(tmp_path);c['idle_seconds']=.3
+    c=config(tmp_path);c['idle_seconds']=30
     save(tmp_path/'run.json',c);prepare_workspaces(tmp_path,c)
     e=environment(tmp_path)
     native_child = controller_guard.native_child
@@ -583,16 +583,23 @@ while True:
             original=registration.read_bytes()
         if protection=='paused':(work/'.runtime/PAUSE').touch()
         assert m.launch_cli_job(name)
-        deadline=time.monotonic()+1.5
-        while m.active_sessions and time.monotonic()<deadline:
+        state=m.states[name]
+        deadline=time.monotonic()+10
+        while not state.get('api_retries') and time.monotonic()<deadline:
             m.poll_cli_jobs();time.sleep(.02)
-        assert m.states[name]['api_retries']>0
-        assert m.states[name].get('last_response') is None
+        assert state['api_retries']>0
+        assert state.get('last_response') is None
+        session=m.active_sessions[name]
+        # Cross the idle threshold only after the native fixture is running.
+        state['started']=time.time()-c['idle_seconds']-1
+        m._check_provider_retry_stalls()
         if protection in ('pending_tool','child','paused'):
-            assert m.active_sessions
-            assert not m.states[name].get('gemini_recovery_route')
+            assert not session.transcript_idle_timeout_triggered
+            assert session.process.poll() is None
+            assert not state.get('gemini_recovery_route')
         else:
-            assert not m.active_sessions
+            assert session.transcript_idle_timeout_triggered
+            drain(m)
             assert m.states[name]['status']=='retrying'
             assert m.states[name]['token']=='retry-gemini'
             assert m.states[name]['gemini_recovery_route']==1
