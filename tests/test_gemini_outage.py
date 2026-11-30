@@ -17,6 +17,7 @@ EMPTY = (
 )
 UNAVAILABLE = ('agent executor error: generating and executing: Error 503, '
                'Message: Service unavailable, Status: UNAVAILABLE')
+NO_CHANNEL = UNAVAILABLE.replace('Service unavailable', 'no available channel for model gemini-4-neon')
 
 
 @pytest.fixture
@@ -43,7 +44,7 @@ def journal(session, *events):
     session.transcript_path.write_text(''.join(json.dumps(event) + '\n' for event in events))
 
 
-@pytest.mark.parametrize('diagnostic', [EMPTY, UNAVAILABLE], ids=['empty400', 'unavailable503'])
+@pytest.mark.parametrize('diagnostic', [EMPTY, NO_CHANNEL], ids=['empty400', 'no_channel503'])
 def test_idle_hold_rearms_exact_outage(worker, diagnostic):
     manager, state, session = worker
     state.update(status='blocked', blocked_reason='gemini_unclassified_failure')
@@ -108,7 +109,58 @@ def test_idle_outage_preserves_holds(worker, condition, monkeypatch):
         state['worker_control_hold'] = {'session_id': 'saved'}
     journal(session, *events)
     assert not failover.guard(manager, 'w')
-    assert 'gemini_outage' not in state and 'retry_total' not in state
+    deferred = {'active_tool', 'active_job', 'live_native', 'pause', 'stop', 'control', 'adoption'}
+    assert ('gemini_outage' in state) == (condition in deferred)
+    assert 'retry_total' not in state
+
+
+@pytest.mark.parametrize('gate', ['detached_job', 'control_request'])
+def test_gated_outage_alerts_across_restart_and_rearms_after_clear(worker, monkeypatch, gate):
+    import gemini_outage
+    import worker_control
+
+    manager, state, session = worker
+    folder = session.transcript_path.parent.parent
+    hold = folder / 'worker-control-request.json'
+    if gate == 'control_request':
+        hold.touch()
+    job = gate == 'detached_job'
+    monkeypatch.setattr(worker_control, 'has_jobs', lambda _: job)
+    monkeypatch.setattr(failover.time, 'time', lambda: 1000)
+    clock = [100]
+    monkeypatch.setattr(failover.time, 'monotonic', lambda: clock[0])
+    journal(session, result(NO_CHANNEL))
+    state_path = folder / 'state.json'
+    writes = []
+
+    def persist(current):
+        writes.append(current['status'])
+        save(state_path, current)
+
+    manager.persist = lambda name: persist(manager.states[name])
+    assert failover.schedule(manager, 'w', session, SimpleNamespace(category='provider_unavailable'))
+    incident = state['gemini_outage']
+    restarted = Manager()
+    restarted.run = manager.run
+    restarted.states['w'] = read(state_path)
+    restarted.persist = lambda name: persist(restarted.states[name])
+    assert not failover.guard(restarted, 'w')
+    assert writes == ['blocked']
+    state = restarted.states['w']
+    assert state['gemini_outage'] == incident and 'retry_total' not in state
+    gemini_outage.publish(restarted, 'w', now=4600)
+    outbox = folder / 'admin-outbox'
+    assert not outbox.exists()
+    gemini_outage.publish(restarted, 'w', now=4601)
+    gemini_outage.publish(restarted, 'w', now=4800)
+    queued, = outbox.iterdir()
+    assert read(queued)['id'] == incident['id']
+    hold.unlink(missing_ok=True)
+    job = False
+    clock[0] += 5
+    assert failover.guard(restarted, 'w')
+    assert state['token'] == 'saved' and state['retry_total'] == 1
+    assert state['gemini_outage'] == incident
 
 
 def test_incident_backoff_progress_and_durable_outbox(worker, monkeypatch):
@@ -197,7 +249,8 @@ def test_long_launch_does_not_age_new_outage(worker, monkeypatch):
     assert not (session.transcript_path.parent.parent / 'admin-outbox').exists()
 
 
-@pytest.mark.parametrize('diagnostic', [EMPTY, UNAVAILABLE], ids=['empty400', 'unavailable503'])
+@pytest.mark.parametrize('diagnostic', [EMPTY, UNAVAILABLE, NO_CHANNEL],
+                         ids=['empty400', 'unavailable503', 'no_channel503'])
 def test_terminal_classifier_reports_provider_outage(worker, diagnostic):
     from recovery import ResearchManager
 
@@ -206,6 +259,42 @@ def test_terminal_classifier_reports_provider_outage(worker, diagnostic):
     journal(session, result(diagnostic))
     failure = ResearchManager._classify_cli_job_failure(manager, 'w', session)
     assert failure.category == 'provider_unavailable' and failure.is_retryable_infra
+
+
+@pytest.mark.parametrize('condition', ['denial', 'account', 'auth', 'context', 'wrong_sid',
+                                      'foreign_envelope', 'wrong_status', 'conflicting_status', 'stale', 'tool_text'])
+def test_terminal_classifier_rejects_untrusted_503(worker, condition):
+    from recovery import ResearchManager
+
+    fixture, _, session = worker
+    manager = ResearchManager.__new__(ResearchManager)
+    manager.states = fixture.states
+    session.backend = 'gemini'
+    session.stderr_path = session.transcript_path.with_name('stderr.txt')
+    session.transcript_idle_timeout_reason = None
+    event = result(NO_CHANNEL)
+    events = [event]
+    if condition == 'denial':
+        event['result']['denied_actions'] = ['fixture']
+    elif condition == 'account':
+        event['result']['response'] = 'Request is blocked due to the account restrictions for prohibited use policy'
+    elif condition in ('auth', 'context'):
+        message = 'API key expired' if condition == 'auth' else 'prompt is too long'
+        event['result']['error'] = NO_CHANNEL.replace('no available channel for model gemini-4-neon', message)
+    elif condition == 'wrong_sid':
+        event['result']['conversation_id'] = 'other'
+    elif condition == 'foreign_envelope':
+        event['conversation_id'] = 'other'
+    elif condition == 'wrong_status':
+        event['result']['error'] = NO_CHANNEL.replace('Status: UNAVAILABLE', 'Status: UNKNOWN')
+    elif condition == 'conflicting_status':
+        event['result']['error'] = NO_CHANNEL.replace('Status: UNAVAILABLE', 'Status: UNKNOWN, Status: UNAVAILABLE')
+    elif condition == 'stale':
+        events.append({'event': 'step_update', 'step_update': {'step_type': 'agent_response'}})
+    else:
+        events = [{'event': 'step_update', 'step_update': {'step_type': 'tool', 'output': NO_CHANNEL}}]
+    journal(session, *events)
+    assert manager._classify_cli_job_failure('w', session).category != 'provider_unavailable'
 
 
 def test_idle_controller_poll_retries_outbox_write(worker, monkeypatch):

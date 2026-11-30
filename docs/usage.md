@@ -101,7 +101,7 @@ The worker keeps its effective model, provider and account configuration, contex
 
 ## Gemini outage notifications
 
-The launcher retries a verified native provider outage in the saved conversation using the configured routes and existing cooldown. It checks held launches against the terminal result and the normal safety gates before rearming them. Incident age starts at the first confirmed observation when no reliable terminal timestamp is available.
+The launcher retries a verified native provider outage in the saved conversation using the configured routes and existing cooldown. It records confirmed incidents even when work or a pending operation defers the retry. Held launches still have to pass the normal safety checks before rearming. Incident age starts at the first confirmed observation when no reliable terminal timestamp is available.
 
 After an incident remains open for more than one hour, the controller writes one local event under the worker's `.runtime/admin-outbox/`. Configure the admin receiver to poll the outbox as the runtime account. This interface queues events locally. Delivery depends on the receiver.
 

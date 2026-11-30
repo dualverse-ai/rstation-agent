@@ -19,10 +19,13 @@ _EMPTY = re.compile(
     r'upstream_http=200, grpc=0, frames=[0-9]{1,12}, received=[0-9]{1,12}B, empty=no_text\)\., '
     r'Status: INVALID_ARGUMENT, Details: \[map\[@type:type\.googleapis\.com/google\.rpc\.ErrorInfo '
     r'domain:gemini-app2api reason:GENERATION_FAILED\]\]')
-_UNAVAILABLE = re.compile(_PREFIX + r'Error 503, Message: (?:Service unavailable|The service is currently unavailable\.), '
+_HTTP_503 = re.compile(_PREFIX + r'Error 503, ')
+_UNAVAILABLE = re.compile(_HTTP_503.pattern + r'Message: (?:(?!, (?:Status|Details):)[^\r\n]){1,2048}, '
                           r'Status: UNAVAILABLE(?:, Details: \[\])?')
 _DENIAL = re.compile(r'\b(?:refus(?:al|ed)|safety|safeguard|prohibited|permission.denied|policy.violation|'
-                     r'blocklist|unauthenticated|access.denied|context.limit)\b', re.I)
+                     r'blocklist|unauthenticated|access.denied|context.limit|account.restriction(?:s)?|'
+                     r'invalid.api.key|api.key (?:not valid|invalid|expired)|unauthorized|'
+                     r'permission denied|failed.precondition|resource.exhausted)\b', re.I)
 ALERT_AGE = 3600
 IDENTITY = re.compile(r'[a-f0-9]{32}')
 
@@ -42,7 +45,7 @@ def safe_result(result, sid):
 
 def candidate(result):
     error = result.get('error')
-    return isinstance(error, str) and (bool(_UNAVAILABLE.fullmatch(error)) or 'EMPTY_NATIVE_RESPONSE:' in error)
+    return isinstance(error, str) and (bool(_HTTP_503.match(error)) or 'EMPTY_NATIVE_RESPONSE:' in error)
 
 
 def matches(result, sid):

@@ -588,14 +588,19 @@ class ResearchManager(CliJobManager):
                  next=failure.next_resume_timestamp or time.time()+10,status="retrying",pid=None)
         self.persist(name);self.log(name,f"Interrupted; resuming the same session in {max(0,int(s['next']-time.time()))}s.")
     def _classify_cli_job_failure(self,name,session):
+        rejected_native_outage = False
         if getattr(session, 'backend', None) == 'gemini':
-            from gemini_failover import exact_native_outage, native_result
+            from gemini_failover import exact_native_outage, native_result, outage_candidate, outage_identity_allowed
+            state = self.states[name]
             terminal = native_result(session, terminal=True)
             if (not getattr(session, 'same_session_resume_disabled', False)
                     and not getattr(session, 'same_session_resume_disabled_reason', None)
-                    and not self.states[name].get('session_unavailable')
-                    and exact_native_outage(terminal, self.states[name].get('token'))):
+                    and not state.get('session_unavailable')
+                    and state.get('blocked_reason') in (None, 'gemini_unclassified_failure')
+                    and outage_identity_allowed(state)
+                    and exact_native_outage(terminal, state.get('token'))):
                 return CliJobFailure('provider_unavailable', True, 'Gemini provider unavailable.')
+            rejected_native_outage = outage_candidate(native_result(session))
         # Only a concrete CLI error can invalidate a saved conversation.
         texts=[]
         model_refusal="the selected model cannot continue this conversation"
@@ -646,7 +651,7 @@ class ResearchManager(CliJobManager):
             return CliJobFailure("session_unavailable",False,"The CLI reports that the saved conversation is unavailable.")
         if self._confirmed_claude_watchdog(name,session,native_sid,last_event):
             return CliJobFailure("claude_watchdog_resume",True,"Claude watchdog confirmed an idle CLI.")
-        if provider_unavailable(detail):
+        if not rejected_native_outage and provider_unavailable(detail):
             return CliJobFailure("provider_unavailable",True,
                                  "Provider unavailable; retain the saved conversation.")
         return super()._classify_cli_job_failure(name,session)

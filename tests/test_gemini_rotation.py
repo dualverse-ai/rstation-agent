@@ -332,12 +332,14 @@ def test_wrapper_reclassification_reads_complete_multi_turn_journal(tmp_path, co
         condition == 'recovered')
 
 
-def test_backup_native_file_read_after_primary_503_and_restart(tmp_path, monkeypatch):
+@pytest.mark.parametrize('primary_status', [503, 400], ids=['http503', 'empty400'])
+def test_backup_native_file_read_after_primary_failure_and_restart(tmp_path, monkeypatch, primary_status):
     """Use the real controller lifecycle and a disposable CLI with local HTTP endpoints."""
     import http.server
     import threading
     import sys
     from test_antigravity import config, environment, drain
+    from test_gemini_outage import EMPTY
     from common import read, save
     from main import prepare_workspaces
     from recovery import ResearchManager
@@ -354,7 +356,7 @@ def test_backup_native_file_read_after_primary_503_and_restart(tmp_path, monkeyp
             self.wfile.write(b'view_file')
         def log_message(self,*args): pass
     servers=[]
-    for status in (503,200,503):
+    for status in (primary_status,200,503):
         server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
         server.status=status
         threading.Thread(target=server.serve_forever,daemon=True).start()
@@ -366,18 +368,23 @@ def test_backup_native_file_read_after_primary_503_and_restart(tmp_path, monkeyp
         env.update(RSTATION_WORKER_GEMINI_BASE_URL=urls[0],
                    RSTATION_WORKER_GEMINI_BACKUP_API_KEY='b;c',
                    RSTATION_WORKER_GEMINI_BACKUP_BASE_URL=';'.join(urls[1:]))
-        Path(env['ANTIGRAVITY_BIN_PATH']).write_text('#!'+sys.executable+'\n'+"""
+        Path(env['ANTIGRAVITY_BIN_PATH']).write_text('#!'+sys.executable+'\n'
+            + f'EMPTY = {EMPTY!r}\n' + """
 import json, os, pathlib, sys, urllib.request, urllib.error
 def emit(event): print(json.dumps(event), flush=True)
 sid='test-saved'
-if '--conversation' in sys.argv: assert sys.argv[sys.argv.index('--conversation')+1]==sid
+if pathlib.Path('sample-launched').exists():
+    assert sys.argv[sys.argv.index('--conversation')+1]==sid
+pathlib.Path('sample-launched').touch()
 emit({'event':'init','conversation_id':sid})
 try:
     url = os.environ['GOOGLE_GEMINI_BASE_URL']+'/v1beta/models/gemini-4-neon:streamGenerateContent'
     body = b'{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}'
     assert urllib.request.urlopen(urllib.request.Request(url, body)).read()==b'view_file'
 except urllib.error.HTTPError as exc:
-    emit({'event':'result','result':{'conversation_id':sid,'status':'ERROR','error':'HTTP '+str(exc.code)}})
+    error = EMPTY if exc.code == 400 else 'HTTP '+str(exc.code)
+    emit({'event':'result','result':{'conversation_id':sid,'status':'ERROR',
+                                   'finished_reason':'error','response':'','error':error}})
     sys.exit(1)
 answer=pathlib.Path('sample').read_text()
 emit({'step_update':{'conversation_id':sid,'step_type':'tool','state':'DONE','tool_name':'view_file','tool_info':{'output':answer}}})
@@ -392,12 +399,18 @@ emit({'event':'result','result':{'conversation_id':sid,'status':'SUCCESS','respo
                 assert m.launch_cli_job(worker)
                 drain(m)
                 assert m.states[worker]['token']=='test-saved'
+                if i < 2 and primary_status == 400:
+                    state = m.states[worker]
+                    assert state['status'] == 'retrying' and state['next'] > g.time.time()
+                    assert state['gemini_outage']['launch'] == 1
+                    assert state['retry_total'] == i + 1
             finally:m.close()
         state=read(tmp_path/worker/'.runtime/state.json')
-        assert accounts==[503,503,200]
+        assert accounts==[primary_status,primary_status,200]
         assert state['last_response_excerpt']=='blue skua'
+        assert 'gemini_outage' not in state and state['spawn'] == 1
         rot=state['gemini_rotation']
-        assert rot['model_observations'][rot['model']][rot['enabled'][0]]['http_status']==503
+        assert rot['model_observations'][rot['model']][rot['enabled'][0]]['http_status']==primary_status
         assert rot['observations'][rot['enabled'][1]]['status']=='working'
         assert not rot['exhausted']
     finally:

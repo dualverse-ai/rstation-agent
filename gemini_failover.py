@@ -31,8 +31,14 @@ def exhausted_stream_reset(result, sid):
 
 
 def exact_native_outage(result, sid):
-    return (gemini_outage.matches(result, sid)
-            or (gemini_outage.safe_result(result, sid) and exhausted_stream_reset(result, sid)))
+    return (not CONTEXT.search(str(result.get('error', '')))
+            and (gemini_outage.matches(result, sid)
+                 or (gemini_outage.safe_result(result, sid) and exhausted_stream_reset(result, sid))))
+
+
+def outage_candidate(result):
+    return (gemini_outage.candidate(result)
+            or result.get('error') in (EXHAUSTED_STREAM_RESET, SUMMARIZATION_STREAM_RESET))
 
 
 def invalid_tool_result(result):
@@ -363,7 +369,7 @@ def guard(manager, name):
             return False
         session = latest_launch(manager, name)
         result = native_result(session)
-        if gemini_outage.candidate(result) or exhausted_stream_reset(result, sid):
+        if outage_candidate(result):
             if not hasattr(manager, '_gemini_outage_checks'):
                 manager._gemini_outage_checks = {}
             manager._gemini_outage_checks[name] = time.monotonic() + 5
@@ -435,22 +441,28 @@ def guard(manager, name):
     return True
 
 
+def outage_identity_allowed(state):
+    rotation = state.get('gemini_rotation', {})
+    sid = state.get('token')
+    protected = {'model_refusal', 'session_unavailable', 'gemini_context_limit'}
+    return (not rotation.get('compact_pending') and not rotation.get('compact_launch')
+            and state.get('last_failure_category') not in protected
+            and all(record.get('failure_category') not in protected and record.get('session_id') == sid
+                    for key in ('worker_control', 'worker_control_hold', 'session_adoption')
+                    if (record := state.get(key)))
+            and (not (providers := state.get('providers', {})).get('revision')
+                 or providers.get('session_id') == sid))
+
+
 def outage_idle(manager, name, state):
     from controller_guard import pending_tools
     from worker_control import fresh_process_absent, has_jobs
 
     work = manager.run / name
     folder = work / '.runtime'
-    rotation = state['gemini_rotation']
-    adoption = state.get('session_adoption', {})
-    control = state.get('worker_control', {})
-    protected = {'model_refusal', 'session_unavailable', 'gemini_context_limit'}
-    if (state.get('worker_control_hold') or state.get('fresh_session')
-            or rotation.get('compact_pending') or rotation.get('compact_launch')
-            or state.get('last_failure_category') in protected
-            or any(record.get('failure_category') in protected for record in (control, adoption))
-            or any(record.get('session_id') != state.get('token') for record in (control, adoption) if record)
-            or adoption.get('status') in ('pending', 'running', 'failed', 'interrupted')
+    if (not outage_identity_allowed(state)
+            or state.get('worker_control_hold') or state.get('fresh_session')
+            or state.get('session_adoption', {}).get('status') in ('pending', 'running', 'failed', 'interrupted')
             or (manager.run / 'STOP').exists()
             or any((folder / marker).exists() or (folder / marker).is_symlink() for marker in
                    ('PAUSE', 'worker-control-request.json', 'session-adoption.json',
@@ -462,6 +474,14 @@ def outage_idle(manager, name, state):
                 and not pending_tools(manager.run, dict(name=name, kind='gemini'), state))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
+
+
+def defer_outage(manager, name, state, *, rearm, new_incident):
+    if not rearm:
+        state.update(status='blocked', blocked_reason='gemini_unclassified_failure', pid=None)
+    if new_incident or not rearm:
+        manager.persist(name)
+    return True
 
 
 def latest_launch(manager, name):
@@ -582,18 +602,20 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
         return False
     if rotation.get('scheduled_launch') is not None and rotation['scheduled_launch'] == state.get('launches'):
         return True
-    exact_outage = gemini_outage.candidate(result) or exhausted_stream_reset(result, sid)
+    exact_outage = outage_candidate(result)
     now = time.time()
     if exact_outage or rearm_outage:
         terminal = native_result(session, terminal=True)
         confirmed = (terminal == result and exact_native_outage(terminal, sid)
                      and rotation.get('session') == sid and rotation.get('launch') == state.get('launches')
+                     and outage_identity_allowed(state)
                      and not getattr(session, 'same_session_resume_disabled', False)
                      and not getattr(session, 'same_session_resume_disabled_reason', None))
         if not confirmed:
             return True if rearm_outage else block(manager, name, 'gemini_unclassified_failure')
+        new_incident = gemini_outage.start(state, sid, now)
         if not outage_idle(manager, name, state):
-            return True if rearm_outage else block(manager, name, 'gemini_unclassified_failure')
+            return defer_outage(manager, name, state, rearm=rearm_outage, new_incident=new_incident)
     adoption = state.get('session_adoption', {})
     if adoption.get('status') == 'running':
         if adoption.get('session_id') != sid:
@@ -626,9 +648,7 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             if not exact_outage:
                 raise
-            if gemini_outage.start(state, sid, now) and rearm_outage:
-                manager.persist(name)
-            return True if rearm_outage else block(manager, name, 'gemini_unclassified_failure')
+            return defer_outage(manager, name, state, rearm=rearm_outage, new_incident=new_incident)
         key = rotation['key']
         observe(rotation, 'errors' if outage else 'interrupted', now, http)
         failures = rotation.get('failures', 0) + 1
@@ -647,8 +667,6 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
                 rotation['exhausted_since'] = rotation.get('exhausted_since') or now
         rotation.update(next_key=following, failures=failures, tried=tried)
     rotation.update(scheduled_launch=state.get('launches'), await_idle=True)
-    if exact_outage:
-        gemini_outage.start(state, sid, now)
     if rearm_outage:
         state.pop('blocked_reason', None)
     state.update(token=sid, pid=None, resumes=0, status='retrying', next=now+delay)
