@@ -18,7 +18,8 @@ class Manager:
         self.config={'live_input': True}
         self.active_sessions={}
         self.routes=[{'base_url':'https://'+h,'api_key':h} for h in ('a','b','c')]
-        self.states={'w':{'token':'saved','worker_control':{'provider_route':2}}}
+        self.states={'w':{'token':'saved','launches':1,
+                          'worker_control':{'session_id':'saved','provider_route':2}}}
     def worker(self,name):return {'kind':'gemini','model':'carbon'}
     def provider_pool(self,name):return self.routes
     def persist(self,name):pass
@@ -31,7 +32,8 @@ def test_same_session_all_routes_cooldown_and_recovery(tmp_path,monkeypatch):
     p.write_text(json.dumps({'event':'result','result':{'status':'ERROR','error':'Error 503, temporarily unavailable'}}))
     session=SimpleNamespace(transcript_path=p)
     sequence=[]
-    for _ in range(4):
+    for launch in range(1, 5):
+        s['launches'] = launch
         idx=g.choose(s,m.routes);sequence.append(idx);g.begin(s,m.routes,idx,'carbon')
         assert g.schedule(m,'w',session,SimpleNamespace(category='infra_transient'))
         assert s['token']=='saved'
@@ -76,9 +78,8 @@ def test_migrate_legacy_watchdog_only_when_identity_matches(tmp_path):
 
 
 @pytest.mark.parametrize(('diagnostic','reason'),[
-    ('Error 400: malformed field','gemini_unclassified_failure'),
     ('prohibited by safety policy','model_refusal'),
-    ('native compaction failed','gemini_compaction_failed')])
+    ('native compaction failed',None)])
 def test_gemini_blocks_without_worker_control(tmp_path,diagnostic,reason):
     m=Manager();m.run=tmp_path
     s=m.states['w'];s.pop('worker_control')
@@ -86,7 +87,12 @@ def test_gemini_blocks_without_worker_control(tmp_path,diagnostic,reason):
     path=tmp_path/'transcript'
     path.write_text(json.dumps({'event':'result','result':{'status':'ERROR','error':diagnostic}}))
     assert g.schedule(m,'w',SimpleNamespace(transcript_path=path), SimpleNamespace(category='infra_transient'))
-    assert s['blocked_reason']==reason and not g.guard(m,'w')
+    assert s.get('blocked_reason') == reason
+    if reason is None:
+        assert s['status'] == 'retrying' and s['token'] == 'saved'
+        assert s['next'] > g.time.time() + 290
+    else:
+        assert not g.guard(m, 'w')
 
 
 def test_exhausted_stream_reset_uses_transport_rotation(tmp_path, monkeypatch):
@@ -118,13 +124,13 @@ def test_exhausted_stream_reset_uses_transport_rotation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(('result', 'reason'), [
-    ({'status': 'SUCCESS'}, 'gemini_unclassified_failure'),
-    ({'conversation_id': None}, 'gemini_unclassified_failure'),
+    ({'status': 'SUCCESS'}, None),
+    ({'conversation_id': None}, None),
     ({'conversation_id': ''}, 'session_identity_conflict'),
     ({'conversation_id': 'other'}, 'session_identity_conflict'),
-    ({'error': 'Error 400: malformed field'}, 'gemini_unclassified_failure'),
-    ({'error': STREAM_RESET_ERROR.replace('frames=0', 'frames=1')}, 'gemini_unclassified_failure'),
-    ({'error': 'Error 400', 'response': STREAM_RESET_ERROR}, 'gemini_unclassified_failure'),
+    ({'error': 'Error 400: malformed field'}, None),
+    ({'error': STREAM_RESET_ERROR.replace('frames=0', 'frames=1')}, None),
+    ({'error': 'Error 400', 'response': STREAM_RESET_ERROR}, None),
 ])
 def test_exhausted_stream_reset_requires_exact_native_error(tmp_path, result, reason):
     m = Manager()
@@ -136,8 +142,8 @@ def test_exhausted_stream_reset_requires_exact_native_error(tmp_path, result, re
     path.write_text(json.dumps({'event': 'result', 'result': event}))
     assert g.schedule(m, 'w', SimpleNamespace(transcript_path=path),
                       SimpleNamespace(category='infra_transient', resume_token='saved'))
-    assert state['blocked_reason'] == reason
-    assert 'observations' not in state['gemini_rotation']
+    assert state.get('blocked_reason') == reason
+    assert ('observations' in state['gemini_rotation']) == (reason is None)
 
 
 @pytest.mark.parametrize('condition', ['idle', 'jobs', 'hold', 'active', 'protected', 'wrong_sid'])
@@ -164,10 +170,10 @@ def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, conditi
     elif condition == 'protected':
         state['blocked_reason'] = 'model_refusal'
 
-    assert g.guard(m, 'w') == (condition == 'idle')
-    if condition == 'idle':
+    assert g.guard(m, 'w') == (condition in ('idle', 'jobs'))
+    if condition in ('idle', 'jobs'):
         rotation = state['gemini_rotation']
-        assert not rotation.get('await_idle', False)
+        assert not rotation.get('await_idle')
         assert state['status'] == 'retrying' and state['token'] == 'saved'
         assert state['retry_total'] == 1 and rotation['scheduled_launch'] == 1
         assert g.choose(state, m.routes) == 0
@@ -251,12 +257,18 @@ def test_reclassify_only_proven_idle_wrapper_failure(tmp_path, monkeypatch, cond
         'Live CLI stopped: RuntimeError: Gemini turn failed\n')
 
     assert g.guard(manager, 'w') == (condition == 'recovered')
-    assert state['token'] == 'saved' and state['launches'] == 12 and state['resumes'] == 3
+    assert state['token'] == 'saved' and state['launches'] == 12
+    assert state['resumes'] == (0 if condition in ('missing', 'session_unavailable') else 3)
     assert (runtime / 'session-adoption.json').exists()
     if condition == 'recovered':
         assert state['status'] == 'continuing' and 'blocked_reason' not in state
         assert rotation == {**rotation_before, 'reclassified_launch': 12}
         assert g.guard(manager, 'w') and persisted == ['w']
+    elif condition in ('wrong_sid', 'refusal'):
+        assert state['blocked_reason'] == ('model_refusal' if condition == 'refusal' else 'session_identity_conflict')
+        assert persisted == ['w']
+    elif condition in ('missing', 'session_unavailable'):
+        assert state['status'] == 'retrying' and 'blocked_reason' not in state
     else:
         assert state['blocked_reason'] == 'gemini_unclassified_failure'
         assert not persisted
@@ -332,7 +344,7 @@ def test_wrapper_reclassification_reads_complete_multi_turn_journal(tmp_path, co
         condition == 'recovered')
 
 
-@pytest.mark.parametrize('primary_status', [503, 400], ids=['http503', 'empty400'])
+@pytest.mark.parametrize('primary_status', [503, 400, 499], ids=['http503', 'empty400', 'unknown'])
 def test_backup_native_file_read_after_primary_failure_and_restart(tmp_path, monkeypatch, primary_status):
     """Use the real controller lifecycle and a disposable CLI with local HTTP endpoints."""
     import http.server
@@ -382,7 +394,7 @@ try:
     body = b'{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}'
     assert urllib.request.urlopen(urllib.request.Request(url, body)).read()==b'view_file'
 except urllib.error.HTTPError as exc:
-    error = EMPTY if exc.code == 400 else 'HTTP '+str(exc.code)
+    error = {400: EMPTY, 499: 'Error 400: Novel relay protocol failure'}.get(exc.code, 'HTTP '+str(exc.code))
     emit({'event':'result','result':{'conversation_id':sid,'status':'ERROR',
                                    'finished_reason':'error','response':'','error':error}})
     sys.exit(1)
@@ -399,7 +411,7 @@ emit({'event':'result','result':{'conversation_id':sid,'status':'SUCCESS','respo
                 assert m.launch_cli_job(worker)
                 drain(m)
                 assert m.states[worker]['token']=='test-saved'
-                if i < 2 and primary_status == 400:
+                if i < 2 and primary_status in (400, 499):
                     state = m.states[worker]
                     assert state['status'] == 'retrying' and state['next'] > g.time.time()
                     assert state['gemini_outage']['launch'] == 1
@@ -410,7 +422,7 @@ emit({'event':'result','result':{'conversation_id':sid,'status':'SUCCESS','respo
         assert state['last_response_excerpt']=='blue skua'
         assert 'gemini_outage' not in state and state['spawn'] == 1
         rot=state['gemini_rotation']
-        assert rot['model_observations'][rot['model']][rot['enabled'][0]]['http_status']==primary_status
+        assert rot['model_observations'][rot['model']][rot['enabled'][0]]['http_status']==(400 if primary_status == 499 else primary_status)
         assert rot['observations'][rot['enabled'][1]]['status']=='working'
         assert not rot['exhausted']
     finally:
@@ -532,11 +544,12 @@ def test_legacy_invalid_tool_result_rearms_exact_launch_once(tmp_path,mismatch):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({'event':'result','result':result}))
     if mismatch=='launch':rot['launch']=3078
-    assert g.guard(m,'w') == (mismatch=='none')
-    if mismatch!='none':
-        assert state['blocked_reason']=='gemini_unclassified_failure' and 'observations' not in rot
+    assert g.guard(m,'w') == (mismatch in ('none', 'unrelated'))
+    if mismatch in ('sid', 'launch'):
+        assert state['blocked_reason']==('session_identity_conflict' if mismatch == 'sid' else 'gemini_unclassified_failure')
+        assert 'observations' not in rot
         return
-    assert rot['next_key']==g.key_id(m.routes[1])
+    assert rot['next_key']==g.key_id(m.routes[1 if mismatch == 'none' else 0])
     assert rot['observations'][g.key_id(m.routes[0])]['http_status']==400
     assert state['status']=='retrying' and state['token']=='saved'
     assert g.guard(m,'w') and state['retry_total']==1
@@ -546,10 +559,10 @@ def test_legacy_invalid_tool_result_rearms_exact_launch_once(tmp_path,mismatch):
     (400,'{"error":"模型已停用，请选择其他模型"}','infra_transient','rotate'),
     (404,'models/carbon is not found for API version v1beta, or is not supported for generateContent. Call ListModels to see the list of available models and their supported methods.','infra_transient','rotate'),
     (404,'{"error":{"message":"Model carbon not found"}}','infra_transient','rotate'),
-    (404,'models/different-model not found','infra_transient','gemini_unclassified_failure'),
-    (404,'session not found','session_unavailable','session_unavailable'),
+    (404,'models/different-model not found','infra_transient','retry'),
+    (404,'session not found','session_unavailable','retry'),
     (404,'model safety refusal','model_refusal','model_refusal'),
-    (404,'tool result mentions model not found','infra_transient','gemini_unclassified_failure')])
+    (404,'tool result mentions model not found','infra_transient','retry')])
 def test_model_unavailable_is_a_route_failure_only(tmp_path,http,message,category,outcome):
     m=Manager(); m.run=tmp_path
     state=m.states['w']; state.update(launches=3424)
@@ -560,8 +573,8 @@ def test_model_unavailable_is_a_route_failure_only(tmp_path,http,message,categor
     path.write_text(json.dumps({'event':'result','result':result}))
     assert g.schedule(m,'w',SimpleNamespace(transcript_path=path),SimpleNamespace(category=category,resume_token='saved'))
     rot=state['gemini_rotation']
-    if outcome=='rotate':
-        assert rot['next_key']==g.key_id(m.routes[1])
+    if outcome in ('rotate', 'retry'):
+        assert rot['next_key']==g.key_id(m.routes[1 if outcome == 'rotate' else 0])
         assert rot['observations'][g.key_id(m.routes[0])]['http_status']==http
         assert state['token']=='saved' and rot['model']=='carbon'
     else:

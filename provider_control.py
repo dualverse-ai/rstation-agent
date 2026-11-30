@@ -281,7 +281,8 @@ def guard_session(manager,name):
     if state.get('fresh_session'):
         control=state.get('worker_control', {})
         saved=control.get('session_id')
-    if meta(state).get('revision') and saved and (state.get('token') != saved or state.get('session_unavailable')):
+    unavailable = state.get('session_unavailable') and manager.worker(name)['kind'] != 'gemini'
+    if meta(state).get('revision') and saved and (state.get('token') != saved or unavailable):
         state.update(token=saved,status='blocked',blocked_reason='provider_session_conflict')
         state['worker_control_hold']={'session_id':saved,'failure_category':'session_unavailable'}
         manager.persist(name)

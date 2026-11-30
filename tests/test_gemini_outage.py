@@ -45,6 +45,26 @@ def journal(session, *events):
     session.transcript_path.write_text(''.join(json.dumps(event) + '\n' for event in events))
 
 
+@pytest.mark.parametrize(('diagnostic', 'rotate'), [
+    ('Error 400: novel relay framing', False),
+    ('HTTP 599', False),
+    ('connection refused', False),
+    ('Error 401: API key expired', True),
+    ('', False),
+    (None, False),
+])
+def test_ordinary_failures_keep_saved_session(worker, diagnostic, rotate):
+    manager, state, session = worker
+    if diagnostic is not None:
+        journal(session, result(diagnostic))
+    assert failover.schedule(manager, 'w', session, SimpleNamespace(category='infra_transient'))
+    assert state['token'] == 'saved' and state['status'] == 'retrying'
+    assert state['retry_total'] == 1 and state['gemini_outage']['session'] == 'saved'
+    assert failover.choose(state, manager.routes) == int(rotate)
+    assert failover.schedule(manager, 'w', session, SimpleNamespace(category='infra_transient'))
+    assert state['retry_total'] == 1
+
+
 @pytest.mark.parametrize('diagnostic', [EMPTY, NO_CHANNEL], ids=['empty400', 'no_channel503'])
 def test_idle_hold_rearms_exact_outage(worker, diagnostic):
     manager, state, session = worker
@@ -109,10 +129,12 @@ def test_idle_outage_preserves_holds(worker, condition, monkeypatch):
     elif condition == 'provider_hold':
         state['worker_control_hold'] = {'session_id': 'saved'}
     journal(session, *events)
-    assert not failover.guard(manager, 'w')
+    ordinary = {'malformed', 'stale', 'active_job'}
+    assert failover.guard(manager, 'w') == (condition in ordinary)
     deferred = {'active_tool', 'active_job', 'live_native', 'pause', 'stop', 'control', 'adoption'}
-    assert ('gemini_outage' in state) == (condition in deferred)
-    assert 'retry_total' not in state
+    scheduled = ordinary | deferred | {'tool_text'}
+    assert ('gemini_outage' in state) == (condition in scheduled)
+    assert state.get('retry_total', 0) == int(condition in scheduled)
 
 
 @pytest.mark.parametrize('gate', ['detached_job', 'control_request'])
@@ -145,10 +167,10 @@ def test_gated_outage_alerts_across_restart_and_rearms_after_clear(worker, monke
     restarted.run = manager.run
     restarted.states['w'] = read(state_path)
     restarted.persist = lambda name: persist(restarted.states[name])
-    assert not failover.guard(restarted, 'w')
-    assert writes == ['blocked']
+    assert failover.guard(restarted, 'w') == (gate == 'detached_job')
+    assert writes == ['retrying'] * (2 if gate == 'detached_job' else 1)
     state = restarted.states['w']
-    assert state['gemini_outage'] == incident and 'retry_total' not in state
+    assert state['gemini_outage'] == incident and state['retry_total'] == 1
     boundary = incident['started_at'] + SIX_HOURS
     gemini_outage.publish(restarted, 'w', now=boundary)
     outbox = folder / 'admin-outbox'

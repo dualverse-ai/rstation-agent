@@ -227,6 +227,12 @@ def native_result(session, *, terminal=False):
                 if step.get('step_type') == 'user_input':
                     return {}
                 if event.get('event') == 'result' and isinstance(event.get('result'), dict):
+                    result = event['result']
+                    if not terminal:
+                        if event.get('conversation_id', result.get('conversation_id')) != result.get('conversation_id'):
+                            return {**result, 'identity_conflict': True}
+                        if gemini_outage.denied(event):
+                            return {**result, 'denied': True}
                     if terminal and (event.get('conversation_id', event['result'].get('conversation_id'))
                                      != event['result'].get('conversation_id') or 'step_update' in event
                                      or gemini_outage.denied(event)):
@@ -239,6 +245,8 @@ def native_result(session, *, terminal=False):
 
 def block(manager, name, reason):
     state = manager.states[name]
+    if state.get('status') == 'blocked' and state.get('blocked_reason') == reason and not state.get('pid'):
+        return True
     state.update(status='blocked', blocked_reason=reason, pid=None)
     adoption = state.get('session_adoption', {})
     if adoption.get('status') == 'running':
@@ -359,8 +367,8 @@ def guard(manager, name):
         block(manager, name, 'worker_control_conflict')
         return False
     rotation = state.get('gemini_rotation', {})
-    if (state.get('blocked_reason') == 'gemini_unclassified_failure' and not hold
-            and not state.get('session_unavailable') and not state.get('pid')
+    if (state.get('blocked_reason') in ('gemini_unclassified_failure', 'session_unavailable',
+                                        'gemini_context_limit', 'gemini_compaction_failed') and not hold
             and name not in manager.active_sessions and sid and rotation.get('session') == sid
             and type(state.get('launches')) is int and state['launches'] > 0
             and rotation.get('launch') == state['launches'] and rotation.get('key')
@@ -369,23 +377,17 @@ def guard(manager, name):
             return False
         session = latest_launch(manager, name)
         result = native_result(session)
-        if outage_candidate(result):
-            if not hasattr(manager, '_gemini_outage_checks'):
-                manager._gemini_outage_checks = {}
-            manager._gemini_outage_checks[name] = time.monotonic() + 5
+        if not hasattr(manager, '_gemini_outage_checks'):
+            manager._gemini_outage_checks = {}
+        manager._gemini_outage_checks[name] = time.monotonic() + 5
+        if (state.get('session_unavailable') or state.get('blocked_reason') != 'gemini_unclassified_failure'
+                or failure_hold(result, sid) or outage_candidate(result)):
             schedule(manager, name, session, SimpleNamespace(category='infra_transient', resume_token=sid),
                      rearm_outage=True)
         elif (result.get('error') == STREAM_CANCELLED
                 and not (manager.run / name / '.runtime/worker-control-request.json').exists()
                 and checkpoint_cancellation(manager, name)):
             return retry_checkpoint_cancellation(manager, name)
-        elif result.get('conversation_id') == sid and (
-                invalid_tool_result(result) or model_unavailable(result, rotation['model'])):
-            state.pop('blocked_reason')
-            if adoption.get('failure_category') == 'gemini_unclassified_failure':
-                adoption.update(status='pending')
-                adoption.pop('failure_category')
-            schedule(manager, name, session, SimpleNamespace(category='infra_transient', resume_token=sid))
         elif (rotation.get('reclassified_launch') != state['launches']
                 and can_reclassify_turn(manager, name, state, session)):
             state.pop('blocked_reason')
@@ -395,6 +397,9 @@ def guard(manager, name):
         else:
             from gemini_saved_approval import recover
             changed = recover(manager, name, session.transcript_path)
+            if not changed and result.get('status') != 'SUCCESS':
+                schedule(manager, name, session, SimpleNamespace(category='infra_transient', resume_token=sid),
+                         rearm_outage=True)
     if (state.get('blocked_reason') == 'worker_control_failed' and sid and not state.get('session_unavailable')
             and hold.get('failure_category') in ('provider_unavailable', 'infra_transient', 'resume_limit_exceeded')):
         # Migrate only diagnosed interruptions; inconclusive legacy failures need review.
@@ -415,26 +420,27 @@ def guard(manager, name):
             changed = True
     if changed:
         manager.persist(name)
-    if state.get('blocked_reason') or state.get('session_unavailable'):
-        return False
     rotation = state.get('gemini_rotation', {})
-    if (state.get('gemini_outage') and rotation.get('scheduled_launch') == state.get('launches')
-            and name not in manager.active_sessions and not outage_idle(manager, name, state)):
-        return False
     compact_launch = rotation.get('compact_launch')
     if compact_launch and name not in manager.active_sessions:
+        if not outage_idle(manager, name, state):
+            return False
         receipt = read(manager.run/name/'.runtime/gemini-compaction.json', {})
+        rotation.pop('compact_launch')
         if (receipt.get('status') != 'checkpoint' or receipt.get('session') != sid
                 or str(receipt.get('launch')) != str(compact_launch)):
-            block(manager, name, 'gemini_compaction_failed')
-            return False
-        rotation.pop('compact_launch')
-        manager.persist(name)
+            if state.get('blocked_reason') in (None, 'gemini_compaction_failed'):
+                state['blocked_reason'] = 'gemini_compaction_failed'
+                schedule(manager, name, latest_launch(manager, name),
+                         SimpleNamespace(category='infra_transient', resume_token=sid), rearm_outage=True)
+            if state.get('blocked_reason'):
+                manager.persist(name)
+        else:
+            manager.persist(name)
+    if state.get('blocked_reason') or state.get('session_unavailable'):
+        return False
     if rotation.get('await_idle') and name not in manager.active_sessions:
-        from live_watchdog import group_has_work
-        from worker_control import has_jobs
-        group = state.get('last_process_group')
-        if has_jobs(manager.run/name) or (group and group_has_work(group, set())):
+        if not outage_idle(manager, name, state):
             return False
         rotation.pop('await_idle')
         manager.persist(name)
@@ -442,12 +448,9 @@ def guard(manager, name):
 
 
 def outage_identity_allowed(state):
-    rotation = state.get('gemini_rotation', {})
     sid = state.get('token')
-    protected = {'model_refusal', 'session_unavailable', 'gemini_context_limit'}
-    return (not rotation.get('compact_pending') and not rotation.get('compact_launch')
-            and state.get('last_failure_category') not in protected
-            and all(record.get('failure_category') not in protected and record.get('session_id') == sid
+    return (state.get('last_failure_category') != 'model_refusal'
+            and all(record.get('failure_category') != 'model_refusal' and record.get('session_id') == sid
                     for key in ('worker_control', 'worker_control_hold', 'session_adoption')
                     if (record := state.get(key)))
             and (not (providers := state.get('providers', {})).get('revision')
@@ -456,13 +459,12 @@ def outage_identity_allowed(state):
 
 def outage_idle(manager, name, state):
     from controller_guard import pending_tools
-    from worker_control import fresh_process_absent, has_jobs
+    from worker_control import fresh_process_absent
 
     work = manager.run / name
     folder = work / '.runtime'
     if (not outage_identity_allowed(state)
             or state.get('worker_control_hold') or state.get('fresh_session')
-            or state.get('session_adoption', {}).get('status') in ('pending', 'running', 'failed', 'interrupted')
             or (manager.run / 'STOP').exists()
             or any((folder / marker).exists() or (folder / marker).is_symlink() for marker in
                    ('PAUSE', 'worker-control-request.json', 'session-adoption.json',
@@ -470,18 +472,19 @@ def outage_idle(manager, name, state):
             or getattr(manager, 'pending_tools', {}).get(name)):
         return False
     try:
-        return (fresh_process_absent(folder, state) and not has_jobs(work)
-                and not pending_tools(manager.run, dict(name=name, kind='gemini'), state))
+        journal = latest_launch(manager, name).transcript_path
+        return (fresh_process_absent(folder, state)
+                and (not journal.exists() or not pending_tools(manager.run, dict(name=name, kind='gemini'), state)))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
-def defer_outage(manager, name, state, *, rearm, new_incident):
-    if not rearm:
-        state.update(status='blocked', blocked_reason='gemini_unclassified_failure', pid=None)
-    if new_incident or not rearm:
-        manager.persist(name)
-    return True
+def failure_hold(result, sid):
+    if result.get('identity_conflict') or result.get('conversation_id') not in (None, sid):
+        return 'session_identity_conflict'
+    if gemini_outage.denied(result):
+        return 'model_refusal'
+    return None
 
 
 def latest_launch(manager, name):
@@ -571,19 +574,18 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
     error = str(result.get('error') or '')
     sid = state.get('token') or getattr(failure, 'resume_token', None)
     rotation = state.get('gemini_rotation', {})
-    if rearm_outage and (state.get('blocked_reason') != 'gemini_unclassified_failure'
-                         or name in manager.active_sessions or state.get('pid')):
+    blocked = state.get('blocked_reason')
+    if rearm_outage and name in manager.active_sessions:
         return True
     if state.get('blocked_reason') and not rearm_outage:
         return True
-    if (state.get('session_unavailable') or failure.category in ('session_unavailable', 'resume_unavailable')):
-        return block(manager, name, 'session_unavailable')
-    if (failure.category == 'model_refusal' or REFUSAL.search(error)
-            or provider_account_error(result.get('response'))):
-        return block(manager, name, 'model_refusal')
-    if error == 'native compaction failed':
-        return block(manager, name, 'gemini_compaction_failed')
-    if (rotation.get('session') and sid != rotation['session']
+    unavailable = (state.get('session_unavailable') or blocked == 'session_unavailable'
+                   or failure.category in ('session_unavailable', 'resume_unavailable'))
+    reason = failure_hold(result, sid)
+    if reason or failure.category == 'model_refusal':
+        return block(manager, name, reason or 'model_refusal')
+    if (failure.category == 'session_identity_conflict'
+            or rotation.get('session') and sid != rotation['session']
             or sid and getattr(failure, 'resume_token', None) not in (None, sid)
             or sid and result.get('conversation_id') not in (None, sid)):
         return block(manager, name, 'session_identity_conflict')
@@ -592,30 +594,28 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
         if (failure.category == 'infra_transient' and checkpoint_cancellation(manager, name, session)
                 and not request.exists()):
             return retry_checkpoint_cancellation(manager, name)
+        # This terminal can follow a committed turn. Keep checkpoint validation.
         return block(manager, name, 'gemini_unclassified_failure')
     if not rotation.get('key'):
-        # A legacy controller can reach its budget check before its first new launch.
-        if session is None and failure.category == 'resume_limit_exceeded' and sid:
-            state.update(resumes=0, next=time.time()+10, status='retrying')
+        # There is no previous route to rotate, but a saved session can still resume.
+        if sid:
+            now = time.time()
+            gemini_outage.start(state, sid, now)
+            state.pop('session_unavailable', None)
+            state.update(token=sid, pid=None, resumes=0, next=now+300, status='retrying')
             manager.persist(name)
             return True
-        return False
+        return block(manager, name, 'session_unavailable')
     if rotation.get('scheduled_launch') is not None and rotation['scheduled_launch'] == state.get('launches'):
         return True
-    exact_outage = outage_candidate(result)
     now = time.time()
-    if exact_outage or rearm_outage:
-        terminal = native_result(session, terminal=True)
-        confirmed = (terminal == result and exact_native_outage(terminal, sid)
-                     and rotation.get('session') == sid and rotation.get('launch') == state.get('launches')
-                     and outage_identity_allowed(state)
-                     and not getattr(session, 'same_session_resume_disabled', False)
-                     and not getattr(session, 'same_session_resume_disabled_reason', None))
-        if not confirmed:
-            return True if rearm_outage else block(manager, name, 'gemini_unclassified_failure')
-        new_incident = gemini_outage.start(state, sid, now)
-        if not outage_idle(manager, name, state):
-            return defer_outage(manager, name, state, rearm=rearm_outage, new_incident=new_incident)
+    if rearm_outage and (rotation.get('compact_launch') or rotation.get('compact_pending')
+                         or rotation.get('saved_recovery_launch') == state.get('launches')):
+        return True
+    if (not sid or not outage_identity_allowed(state)
+            or getattr(session, 'same_session_resume_disabled', False)
+            or getattr(session, 'same_session_resume_disabled_reason', None)):
+        return True if rearm_outage else block(manager, name, 'session_identity_conflict' if sid else 'session_unavailable')
     adoption = state.get('session_adoption', {})
     if adoption.get('status') == 'running':
         if adoption.get('session_id') != sid:
@@ -623,37 +623,29 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
         adoption['status'] = 'pending'
     match = HTTP_STATUS.search(error)
     http = int(match[1]) if match else None
-    if CONTEXT.search(error):
-        if not sid or rotation.get('compact_sid') == sid or not manager.config.get('live_input'):
-            return block(manager, name, 'gemini_context_limit')
+    context_failure = CONTEXT.search(error) or blocked in ('gemini_context_limit', 'gemini_compaction_failed')
+    if error == 'native compaction failed':
+        rotation.pop('compact_launch', None)
+    if (context_failure and not unavailable and not blocked
+            and rotation.get('compact_sid') != sid and manager.config.get('live_input')):
         rotation.update(compact_sid=sid, compact_pending=True)
         delay = 1
     else:
-        credential_failed = bool(http in (400, 401) and re.search(
-            r'api.key (?:not valid|invalid|expired)|invalid api.key|unauthenticated', error, re.I))
         incompatible = invalid_tool_result(result) or model_unavailable(result, rotation['model'])
-        outage = (incompatible or credential_failed or failure.category == 'provider_unavailable' or http in (408, 429)
-                  or http is not None and 500 <= http <= 599 or TRANSPORT.search(error)
-                  or exact_outage)
-        interrupted = (failure.category == 'infra_transient' and (
-            error.strip().lower() == 'interrupted' or result.get('watchdog_interruption') or
-            not error and not http and (getattr(session, 'transcript_idle_timeout_triggered', False)
-                            or (getattr(failure, 'returncode', None) or 0) < 0
-                            or getattr(failure, 'resume_token', None) and (not result or result.get('status') == 'ERROR'
-                                and result.get('response') and not result.get('error')))))
-        if not outage and not interrupted:
-            return block(manager, name, 'gemini_unclassified_failure')
+        credential_failed = http in (400, 401, 403) and bool(re.search(
+            r'api.key (?:not valid|invalid|expired)|invalid.api.key|unauthenticated|unauthorized', error, re.I))
+        outage = not (result.get('watchdog_interruption') or error in ('interrupted', STREAM_CANCELLED))
+        if outage:
+            gemini_outage.start(state, sid, now)
         try:
             ids = [key_id(route) for route in eligible(manager, name)]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            if not exact_outage:
-                raise
-            return defer_outage(manager, name, state, rearm=rearm_outage, new_incident=new_incident)
+            ids = []
         key = rotation['key']
         observe(rotation, 'errors' if outage else 'interrupted', now, http)
         failures = rotation.get('failures', 0) + 1
         tried = [k for k in rotation.get('tried', []) if k in ids]
-        if failures == 1 and key in ids and not incompatible:
+        if failures == 1 and key in ids and not (incompatible or credential_failed):
             following, delay = key, 10
         else:
             if key not in tried:
@@ -662,13 +654,16 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
             if remaining:
                 following, delay = remaining[0], 10
             else:
-                following, delay, tried, failures = ids[0], 300, [], 0
+                following, delay, tried, failures = ids[0] if ids else key, 300, [], 0
                 rotation['exhausted'] = True
                 rotation['exhausted_since'] = rotation.get('exhausted_since') or now
         rotation.update(next_key=following, failures=failures, tried=tried)
+        if unavailable or context_failure or error == 'native compaction failed':
+            delay = max(delay, 300)
     rotation.update(scheduled_launch=state.get('launches'), await_idle=True)
     if rearm_outage:
         state.pop('blocked_reason', None)
+    state.pop('session_unavailable', None)
     state.update(token=sid, pid=None, resumes=0, status='retrying', next=now+delay)
     state['retry_total'] = state.get('retry_total', 0)+1
     manager.persist(name)

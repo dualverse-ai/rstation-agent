@@ -153,7 +153,11 @@ class ResearchManager(CliJobManager):
             elif state.get("launches"):
                 transcript=self.run/name/".runtime"/f"launch_{state['launches']:06d}"/"transcript.jsonl"
                 recovered=self._get_cli_job_backend(worker["kind"]).extract_resume_token(str(transcript))
-                if recovered:state["token"]=recovered
+                if recovered and worker['kind'] == 'gemini' and state.get('token') and state['token'] != recovered:
+                    if not state.get('blocked_reason'):
+                        state.update(status='blocked', blocked_reason='session_identity_conflict')
+                        save(path, state)
+                elif recovered:state["token"]=recovered
             self.states[name]=state
             self._endpoint_resume_counts[name]=state.get("route_count",0)
             (self.run/name/".runtime").mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -529,7 +533,8 @@ class ResearchManager(CliJobManager):
         # Drain unread bytes before classifying failure or recording success.
         self._before_cli_job_poll()
     def _cli_job_completion_ready(self,name,session):
-        return (not getattr(session,"transcript_idle_timeout_triggered",False)
+        return (not getattr(session, 'gemini_identity_conflict', False)
+                and not getattr(session,"transcript_idle_timeout_triggered",False)
                 and session.process.returncode==0 and self.completed(session))
     @staticmethod
     def completed(session):
@@ -588,6 +593,8 @@ class ResearchManager(CliJobManager):
                  next=failure.next_resume_timestamp or time.time()+10,status="retrying",pid=None)
         self.persist(name);self.log(name,f"Interrupted; resuming the same session in {max(0,int(s['next']-time.time()))}s.")
     def _classify_cli_job_failure(self,name,session):
+        if getattr(session, 'gemini_identity_conflict', False):
+            return CliJobFailure('session_identity_conflict', False, 'Native conversation identity changed.')
         rejected_native_outage = False
         if getattr(session, 'backend', None) == 'gemini':
             from gemini_failover import exact_native_outage, native_result, outage_candidate, outage_identity_allowed
@@ -967,7 +974,15 @@ class ResearchManager(CliJobManager):
                     now=time.time();state["last_stream_event"]=now;changed=True
                     token=e.get("thread_id") if e.get("type")=="thread.started" else e.get("session_id")
                     if session.backend == "gemini":
-                        token = e.get("conversation_id") or e.get("step_update",{}).get("conversation_id") or e.get("result",{}).get("conversation_id")
+                        identities = {part.get('conversation_id') for part in
+                                      (e, e.get('step_update', {}), e.get('result', {}))
+                                      if isinstance(part, dict) and isinstance(part.get('conversation_id'), str)
+                                      and part['conversation_id']}
+                        saved = state.get('token')
+                        if len(identities) > 1 or (saved and identities - {saved}):
+                            session.gemini_identity_conflict = True
+                            continue
+                        token = next(iter(identities), None)
                         self._record_gemini_event(name,e,now)
                     if state.get('fresh_session'):
                         if bind_fresh_session(state,session.session_id,e):

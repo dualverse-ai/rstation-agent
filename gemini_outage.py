@@ -22,25 +22,28 @@ _EMPTY = re.compile(
 _HTTP_503 = re.compile(_PREFIX + r'Error 503, ')
 _UNAVAILABLE = re.compile(_HTTP_503.pattern + r'Message: (?:(?!, (?:Status|Details):)[^\r\n]){1,2048}, '
                           r'Status: UNAVAILABLE(?:, Details: \[\])?')
-_DENIAL = re.compile(r'\b(?:refus(?:al|ed)|safety|safeguard|prohibited|permission.denied|policy.violation|'
-                     r'blocklist|unauthenticated|access.denied|context.limit|account.restriction(?:s)?|'
-                     r'invalid.api.key|api.key (?:not valid|invalid|expired)|unauthorized|'
-                     r'permission denied|failed.precondition|resource.exhausted)\b', re.I)
+_REFUSAL = re.compile(r'\b(?:model refus(?:al|ed)|safety (?:policy|refus(?:al|ed))|safeguard|prohibited|'
+                      r'policy.violation|blocklist|account.restriction(?:s)?)\b', re.I)
+_NON_OUTAGE = re.compile(r'\b(?:unauthenticated|invalid.api.key|api.key (?:not valid|invalid|expired)|'
+                         r'unauthorized|permission.denied|access.denied|context.limit|'
+                         r'failed.precondition|resource.exhausted)\b', re.I)
 ALERT_AGE = 21600
 IDENTITY = re.compile(r'[a-f0-9]{32}')
 
 
 def denied(result):
     return (any(result.get(field) for field in ('denied_actions', 'permission_denied', 'denied', 'refusal'))
-            or any(_DENIAL.search(str(result.get(field, ''))) for field in
-                   ('status', 'stop_reason', 'finished_reason', 'message', 'error'))
+            or any(str(result.get(field, '')).lower() in ('refusal', 'refused', 'denied', 'safety')
+                   for field in ('status', 'stop_reason', 'finished_reason'))
+            or any(_REFUSAL.search(str(result.get(field, ''))) for field in ('message', 'error'))
             or provider_account_error(result.get('response')))
 
 
 def safe_result(result, sid):
     return (isinstance(sid, str) and bool(sid) and result.get('conversation_id') == sid
             and result.get('status') == 'ERROR' and result.get('finished_reason') == 'error'
-            and isinstance(result.get('response'), str) and not denied(result))
+            and isinstance(result.get('response'), str) and not denied(result)
+            and not _NON_OUTAGE.search(str(result.get('error', ''))))
 
 
 def candidate(result):

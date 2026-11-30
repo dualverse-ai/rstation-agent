@@ -101,7 +101,9 @@ The worker keeps its effective model, provider and account configuration, contex
 
 ## Gemini outage notifications
 
-The launcher retries a verified native provider outage in the saved conversation using the configured routes and existing cooldown. It records confirmed incidents even when work or a pending operation defers the retry. Held launches still have to pass the normal safety checks before rearming. Incident age starts at the first confirmed observation when no reliable terminal timestamp is available.
+Gemini retries ordinary failures in the saved conversation, including unfamiliar provider errors and wrapper exits without a result. Retries use the configured model, context budget and provider routes with bounded cooldowns. Model or account refusal and a conflicting session identity require operator review. An unavailable saved session is retried with the same ID. Recovery requires a verified ID and respects STOP, PAUSE, live native work and pending control operations. Independent detached jobs can continue during an ordinary retry.
+
+An ambiguous completion or cancellation can require a separate checkpoint check to avoid replaying a completed turn. Incident age starts when the controller observes the failure. A pending retry can still produce an alert while launch is deferred.
 
 After an incident remains open for more than six hours, the controller writes one local event under the worker's `.runtime/admin-outbox/`. Configure the admin receiver to poll the outbox as the runtime account. This interface queues events locally. Delivery depends on the receiver.
 
