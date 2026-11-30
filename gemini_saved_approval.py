@@ -229,7 +229,6 @@ def reviewed_journal(path, approval):
 def recover(manager, name, path):
     from common import pid_token, read
     from live_watchdog import group_has_work
-    from worker_control import has_jobs
 
     state = manager.states[name]
     sid, launch = state.get('token'), state.get('launches')
@@ -257,8 +256,7 @@ def recover(manager, name, path):
         native = read(folder / 'live_input.json', {})
         group = state.get('last_process_group')
         if ((native.get('pid') and pid_token(native['pid']))
-                or (group and group_has_work(group, set()))
-                or has_jobs(work)):
+                or (group and group_has_work(group, set()))):
             return False
         store = work / '.home/.gemini/antigravity-cli/conversations' / (sid + '.db')
         if (not store.is_file() or store.is_symlink() or not store.resolve().is_relative_to(work)

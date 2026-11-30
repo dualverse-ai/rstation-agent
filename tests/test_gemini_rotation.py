@@ -146,12 +146,9 @@ def test_exhausted_stream_reset_requires_exact_native_error(tmp_path, result, re
     assert ('observations' in state['gemini_rotation']) == (reason is None)
 
 
-@pytest.mark.parametrize('condition', ['idle', 'jobs', 'hold', 'active', 'protected', 'wrong_sid'])
+@pytest.mark.parametrize('condition', ['idle', 'hold', 'active', 'protected', 'wrong_sid'])
 def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, condition):
-    import worker_control
-
     monkeypatch.setattr(g, 'ROOT', tmp_path)
-    monkeypatch.setattr(worker_control, 'has_jobs', lambda work: condition == 'jobs')
     m = Manager()
     m.run = tmp_path
     state = m.states['w']
@@ -170,14 +167,13 @@ def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, conditi
     elif condition == 'protected':
         state['blocked_reason'] = 'model_refusal'
 
-    assert g.guard(m, 'w') == (condition in ('idle', 'jobs'))
-    if condition in ('idle', 'jobs'):
+    assert g.guard(m, 'w') == (condition == 'idle')
+    if condition == 'idle':
         rotation = state['gemini_rotation']
         assert not rotation.get('await_idle')
         assert state['status'] == 'retrying' and state['token'] == 'saved'
         assert state['retry_total'] == 1 and rotation['scheduled_launch'] == 1
         assert g.choose(state, m.routes) == 0
-        monkeypatch.setattr(worker_control, 'has_jobs', lambda work: False)
         assert g.guard(m, 'w') and state['retry_total'] == 1
     else:
         assert state['status'] == 'blocked' and 'retry_total' not in state
@@ -185,7 +181,7 @@ def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, conditi
 
 @pytest.mark.parametrize('condition', [
     'recovered', 'wrong_sid', 'wrong_launch', 'foreign_step', 'structured',
-    'refusal', 'result_error', 'malformed', 'missing', 'wrong_stderr', 'jobs',
+    'refusal', 'result_error', 'malformed', 'missing', 'wrong_stderr',
     'hold', 'active', 'orphan', 'native_pid', 'pending_tool', 'wrong_adoption',
     'paused', 'stopped', 'session_unavailable', 'ordinary_success',
 ])
@@ -246,8 +242,6 @@ def test_reclassify_only_proven_idle_wrapper_failure(tmp_path, monkeypatch, cond
         (tmp_path / 'STOP').touch()
     elif condition == 'session_unavailable':
         state['session_unavailable'] = True
-    elif condition == 'jobs':
-        save(runtime / 'gpu-jobs' / 'active.json', {'pid': os.getpid(), 'token': pid_token(os.getpid())})
     monkeypatch.setattr(live_watchdog, 'group_has_work', lambda *args: condition == 'orphan')
     if condition != 'missing':
         path.write_text(('malformed\n' if condition == 'malformed' else '') +

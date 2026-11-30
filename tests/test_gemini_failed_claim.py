@@ -103,7 +103,7 @@ def receipt(incident):
     return read(incident.folder / f'gemini-failed-claim-{REQUEST_ID}-receipt.json')
 
 
-def test_repair_and_next_scheduler_claim(incident, monkeypatch):
+def test_repair_and_next_scheduler_claim(incident, monkeypatch, detached_job):
     manager = incident.manager
     original_start = manager._start_cli_job_process
     committed = []
@@ -115,8 +115,12 @@ def test_repair_and_next_scheduler_claim(incident, monkeypatch):
         return original_start(session_id, spec, prepared)
 
     monkeypatch.setattr(manager, '_start_cli_job_process', open_process)
+    process, registration = detached_job(incident.folder)
+    original_registration = registration.read_bytes()
     queue(incident)
     assert manager.launch_cli_job(NAME)
+    assert process.poll() is None
+    assert registration.read_bytes() == original_registration
     assert audit(incident).read_bytes() == incident.raw
     assert receipt(incident) == {'id': REQUEST_ID, 'status': 'applied'}
     assert repair.queue(incident.run, NAME, REQUEST_ID, incident.env) == 'applied'
@@ -245,7 +249,7 @@ def test_first_resume_reauthenticates_the_applied_repair(incident, monkeypatch, 
 
 @pytest.mark.parametrize('conflict', [
     'state', 'permit', 'store', 'policy', 'future_launch', 'refusal', 'account_policy',
-    'hold', 'process', 'job', 'request', 'compaction', 'tools', 'console', 'journal',
+    'hold', 'process', 'request', 'compaction', 'tools', 'console', 'journal',
 ])
 def test_apply_fails_closed_for_changed_or_protected_evidence(incident, monkeypatch, conflict):
     queue(incident)
@@ -274,8 +278,6 @@ def test_apply_fails_closed_for_changed_or_protected_evidence(incident, monkeypa
         state['worker_control_hold'] = {'session_id': SID, 'failure_category': 'model_refusal'}
     elif conflict == 'process':
         save(folder / 'live_input.json', {'pid': os.getpid(), 'token': pid_token(os.getpid())})
-    elif conflict == 'job':
-        monkeypatch.setattr(repair, 'has_jobs', lambda work: True)
     elif conflict == 'request':
         save(folder / 'worker-control-request.json', {})
     elif conflict == 'compaction':

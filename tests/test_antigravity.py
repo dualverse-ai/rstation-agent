@@ -215,10 +215,9 @@ def test_invalid_gemini_route_defers_claim_and_uses_repaired_snapshot(tmp_path, 
         manager.close()
 
 
-@pytest.mark.parametrize('condition', ['active', 'blocked', 'hold', 'backoff', 'job'])
+@pytest.mark.parametrize('condition', ['active', 'blocked', 'hold', 'backoff', 'tool'])
 def test_gemini_route_preflight_respects_existing_launch_gates(tmp_path, monkeypatch, condition):
     import gemini_failover
-    import worker_control
 
     name = 'gemini_1'
     manager = ResearchManager(tmp_path, config(tmp_path), environment(tmp_path))
@@ -232,9 +231,9 @@ def test_gemini_route_preflight_respects_existing_launch_gates(tmp_path, monkeyp
         state['worker_control_hold'] = {'session_id': 'saved', 'failure_category': 'infra_transient'}
     elif condition == 'backoff':
         state['next'] = time.time() + 600
-    elif condition == 'job':
+    elif condition == 'tool':
         state['gemini_rotation'] = {'await_idle': True}
-        monkeypatch.setattr(worker_control, 'has_jobs', lambda work: True)
+        manager.pending_tools[name] = {1}
     manager.persist(name)
     snapshot = deepcopy(state)
 
@@ -486,8 +485,8 @@ print(json.dumps({'event':'init','conversation_id':'retained-gemini'}),flush=Tru
 if '--input-format' in sys.argv:
  sys.stdin.readline()
  print(json.dumps({'event':'step_update','step_update':{'step_type':'user_input','state':'DONE'}}),flush=True)
-print(json.dumps({'event':'step_update','step_update':{'step_index':1,'step_type':'tool','tool_name':'replace_file_content','state':'ACTIVE'}}),flush=True)
 if n==1:time.sleep(60)
+print(json.dumps({'event':'step_update','step_update':{'step_index':1,'step_type':'tool','tool_name':'replace_file_content','state':'ACTIVE'}}),flush=True)
 print(json.dumps({'event':'step_update','step_update':{'step_index':1,'step_type':'tool','state':'DONE'}}),flush=True)
 print(json.dumps({'event':'result','result':{'conversation_id':'retained-gemini','status':'SUCCESS','response':'Recovered'}}),flush=True)
 ''')
@@ -538,22 +537,23 @@ def test_gemini_live_tool_is_not_killed_by_inactivity(tmp_path):
         os.killpg(child.pid,signal.SIGTERM);child.wait();m.close()
 
 
-def test_gemini_reserved_experiment_protects_silence_but_stale_record_does_not(tmp_path):
-    from types import SimpleNamespace
-    from common import pid_token
+def test_gemini_idle_check_distinguishes_pending_tool_from_detached_job(tmp_path, detached_job):
+    import subprocess
     c=config(tmp_path);m=ResearchManager(tmp_path,c,environment(tmp_path))
+    name='gemini_1'
+    job,_=detached_job(tmp_path/name/'.runtime')
+    native=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],start_new_session=True)
     try:
-        # An unrelated native PID is not needed when a valid job owns the GPU.
-        job=tmp_path/'gemini_1/.runtime/gpu-jobs/test.json'
-        save(job,dict(pid=os.getpid(),token=pid_token(os.getpid())))
-        assert m._gemini_has_live_work('gemini_1',SimpleNamespace(process=SimpleNamespace(pid=999999999)))
-        save(job,dict(pid=os.getpid(),token='stale'))
-        assert not m._gemini_has_live_work('gemini_1',SimpleNamespace(process=SimpleNamespace(pid=999999999)))
-    finally:m.close()
+        session=SimpleNamespace(process=native)
+        assert not m._gemini_has_live_work(name,session)
+        m._record_pending_tools(name,{'step_update':{'step_type':'tool','step_index':7,'state':'ACTIVE'}},'gemini')
+        assert m._gemini_has_live_work(name,session)
+        assert job.poll() is None
+    finally:
+        native.terminate();native.wait();m.close()
 
 @pytest.mark.parametrize('protection',[None,'gpu','pending_tool','child','paused'])
-def test_gemini_retry_chatter_recovers_only_without_live_work(tmp_path,protection,monkeypatch):
-    from common import pid_token
+def test_gemini_retry_chatter_recovers_only_without_live_work(tmp_path,protection,monkeypatch,detached_job):
     import controller_guard
     c=config(tmp_path);c['idle_seconds']=.3
     save(tmp_path/'run.json',c);prepare_workspaces(tmp_path,c)
@@ -579,7 +579,8 @@ while True:
     m=ResearchManager(tmp_path,c,e);name='gemini_1';work=tmp_path/name
     try:
         if protection=='gpu':
-            save(work/'.runtime/gpu-jobs/active.json',dict(pid=os.getpid(),token=pid_token(os.getpid())))
+            job,registration=detached_job(work/'.runtime')
+            original=registration.read_bytes()
         if protection=='paused':(work/'.runtime/PAUSE').touch()
         assert m.launch_cli_job(name)
         deadline=time.monotonic()+1.5
@@ -587,7 +588,7 @@ while True:
             m.poll_cli_jobs();time.sleep(.02)
         assert m.states[name]['api_retries']>0
         assert m.states[name].get('last_response') is None
-        if protection:
+        if protection in ('pending_tool','child','paused'):
             assert m.active_sessions
             assert not m.states[name].get('gemini_recovery_route')
         else:
@@ -602,6 +603,8 @@ while True:
             assert m.states[name]['route_index']==0
             assert m.states[name]['token']=='retry-gemini'
             assert m.states[name]['api_retries']==0
+            if protection=='gpu':
+                assert job.poll() is None and registration.read_bytes()==original
     finally:m.close()
 
 

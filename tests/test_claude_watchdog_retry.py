@@ -206,32 +206,38 @@ def test_watchdog_requires_current_launch_session_and_wrapper(worker, monkeypatc
     assert manager.states[NAME]['worker_control_hold']['failure_category'] == 'infra_transient'
 
 
-@pytest.mark.parametrize('active', ['tool', 'gpu', 'pause'])
+@pytest.mark.parametrize('active', ['tool', 'pause'])
 def test_active_work_prevents_watchdog_stop(worker, active):
     manager, binary, work = worker
     sid = manager.states[NAME]['token']
     script = INIT + RETRIES
-    helper = None
-    try:
-        if active == 'tool':
-            script += ("emit({'type': 'assistant', 'message': {'content': "
-                       "[{'type': 'tool_use', 'id': 'tool-1', 'name': 'RemoteTool'}]}})\n")
-        elif active == 'gpu':
-            helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
-            save(work / '.runtime/gpu-jobs/helper.json',
-                 {'helper_pid': helper.pid, 'helper_token': pid_token(helper.pid)})
-        else:
-            (work / '.runtime/PAUSE').touch()
-        native(binary, script + STALL, sid)
-        assert manager.launch_cli_job(NAME)
-        session = manager.active_sessions[NAME]
-        deadline = time.monotonic() + .7
-        while time.monotonic() < deadline:
-            manager.poll_cli_jobs()
-            time.sleep(.02)
-        assert session.process.poll() is None
-        assert manager.states[NAME]['api_retries'] == (0 if active == 'tool' else 6)
-    finally:
-        if helper:
-            helper.terminate()
-            helper.wait()
+    if active == 'tool':
+        script += ("emit({'type': 'assistant', 'message': {'content': "
+                   "[{'type': 'tool_use', 'id': 'tool-1', 'name': 'RemoteTool'}]}})\n")
+    else:
+        (work / '.runtime/PAUSE').touch()
+    native(binary, script + STALL, sid)
+    assert manager.launch_cli_job(NAME)
+    session = manager.active_sessions[NAME]
+    deadline = time.monotonic() + .7
+    while time.monotonic() < deadline:
+        manager.poll_cli_jobs()
+        time.sleep(.02)
+    assert session.process.poll() is None
+    assert manager.states[NAME]['api_retries'] == (0 if active == 'tool' else 6)
+
+
+def test_detached_gpu_helper_survives_watchdog_resume(worker, monkeypatch, detached_job):
+    manager, binary, work = worker
+    monkeypatch.setattr(manager, '_check_provider_retry_stalls', lambda: None)
+    process, registration = detached_job(work / '.runtime', helper=True)
+    original = registration.read_bytes()
+    state = manager.states[NAME]
+    sid = state['token']
+    native(binary, INIT + RETRIES + STALL, sid)
+    assert manager.launch_cli_job(NAME)
+    stalled = manager.active_sessions[NAME]
+    drain(manager)
+    assert stalled.process.returncode == CLAUDE_WATCHDOG_EXIT
+    assert state['token'] == sid and state['status'] == 'retrying'
+    assert process.poll() is None and registration.read_bytes() == original

@@ -86,16 +86,14 @@ def test_two_busy_siblings_and_gpu_reservations_untouched(tmp_path):
         m.close()
 
 
-def test_target_gpu_job_defers_and_pause_is_preserved(tmp_path):
+def test_target_gpu_job_and_pause_are_preserved(tmp_path):
     c,e,m=setup(tmp_path)
     p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],start_new_session=True)
     f=tmp_path/'codex_1/.runtime';(f/'PAUSE').touch()
     save(f/'gpu-jobs/job.json',dict(pid=p.pid,token=pid_token(p.pid)))
     try:
         queue(tmp_path,e,model='new-model');process_requests(m)
-        assert m.worker('codex_1')['model']!='new-model' and p.poll() is None
-        p.terminate();p.wait();process_requests(m)
-        assert m.worker('codex_1')['model']=='new-model'
+        assert m.worker('codex_1')['model']=='new-model' and p.poll() is None
         assert (f/'PAUSE').exists() and m.states['codex_1']['status']=='paused'
     finally:
         if p.poll() is None:p.terminate();p.wait()
@@ -499,20 +497,19 @@ def test_dead_leader_with_surviving_tool_defers_change_and_old_launch(tmp_path):
         m.close()
 
 
-def test_gpu_helper_and_unreleased_reservation_defer_target(tmp_path):
+def test_gpu_helper_and_reservation_survive_target_update(tmp_path):
     from station.eval_research.gpu_coordinator import GPUCoordinator
     c,e,m=setup(tmp_path)
-    helper=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])
+    helper=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],start_new_session=True)
     folder=tmp_path/'codex_1/.runtime';job=folder/'gpu-jobs/finishing.json'
     gpu=GPUCoordinator(c['gpu_coord_file'],[0],'target-job',300);assert gpu.allocate('experiment',1)==[0]
     save(job,dict(owner='target-job',helper_pid=helper.pid,helper_token=pid_token(helper.pid),pid=None))
     try:
+        before=job.read_bytes(),Path(c['gpu_coord_file']).read_bytes()
         queue(tmp_path,e,restart=True);process_requests(m)
-        assert 'worker_control' not in m.states['codex_1']
-        helper.terminate();helper.wait();process_requests(m)
-        assert 'worker_control' not in m.states['codex_1']
-        gpu.deallocate('experiment');job.unlink();process_requests(m)
         assert 'worker_control' in m.states['codex_1']
+        assert helper.poll() is None
+        assert (job.read_bytes(),Path(c['gpu_coord_file']).read_bytes())==before
     finally:
         if helper.poll() is None:helper.terminate();helper.wait()
         m.close()

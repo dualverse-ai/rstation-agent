@@ -54,9 +54,9 @@ def test_issuer_atomic_immutable_binding(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('condition', ('approved', 'missing', 'forged_mode', 'forged_link',
-                                       'digest', 'workspace', 'session', 'launch', 'jobs',
+                                       'digest', 'workspace', 'session', 'launch',
                                        'active', 'tool', 'refusal', 'store_missing'))
-def test_recover_one_approved_launch(tmp_path, monkeypatch, condition):
+def test_recover_one_approved_launch(tmp_path, monkeypatch, condition, detached_job):
     m = Manager()
     m.run = tmp_path
     state = m.states['w']
@@ -68,10 +68,12 @@ def test_recover_one_approved_launch(tmp_path, monkeypatch, condition):
     rotation['session'] = sid
     if condition == 'active':
         m.active_sessions['w'] = object()
-    monkeypatch.setattr('worker_control.has_jobs', lambda work: condition == 'jobs')
     path = latest_launch(m, 'w').transcript_path
     path.parent.mkdir(parents=True)
     work = tmp_path / 'w'
+    if condition == 'approved':
+        process, registration = detached_job(path.parent.parent)
+        original_registration = registration.read_bytes()
     store = work / '.home/.gemini/antigravity-cli/conversations' / (sid + '.db')
     if condition != 'store_missing':
         store.parent.mkdir(parents=True)
@@ -135,6 +137,7 @@ def test_recover_one_approved_launch(tmp_path, monkeypatch, condition):
         assert guard(m, 'w') == (condition == 'approved')
         assert path.read_bytes() == raw
         if condition == 'approved':
+            assert process.poll() is None and registration.read_bytes() == original_registration
             assert state['token'] == sid and state['launches'] == 4
             assert rotation['saved_recovery_launch'] == 4
             state.update(status='blocked', blocked_reason='gemini_unclassified_failure')

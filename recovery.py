@@ -816,12 +816,9 @@ class ResearchManager(CliJobManager):
                  "saved the old session and continuation, and scheduled one fresh conversation in the same workspace.")
         return True
     def _gemini_has_live_work(self,name,session):
-        """Do not interrupt a silent foreground tool or a reserved experiment."""
+        """Check for work attached to the native process."""
+        if self.pending_tools.get(name):return True
         runtime=self.run/name/".runtime"
-        for path in (runtime/"gpu-jobs").glob("*.json"):
-            job=read(path,{})
-            if alive(job.get("pid"),job.get("token")):
-                return True
         # live_cli itself has one permanent native CLI child. Only children
         # below that CLI count as tool work; its existence is not progress.
         native=read(runtime/"live_input.json",{})
@@ -904,7 +901,6 @@ class ResearchManager(CliJobManager):
         now=time.time()
         from supervision import sleeping
         from controller_guard import reclaim_idle_clis
-        from worker_control import has_jobs
         for name,session in list(self.active_sessions.items()):
             state=self.states[name]
             if session.process.poll() is not None or session.transcript_idle_timeout_triggered:continue
@@ -912,9 +908,6 @@ class ResearchManager(CliJobManager):
             if now-max(state.get("started",now),self._research_progress(state))<limit:continue
             work=self.run/name
             if ((self.run/"STOP").exists() or (work/".runtime/PAUSE").exists() or sleeping(work)):continue
-            if any(alive(job.get("pid"),job.get("token")) for job in
-                   (read(path,{}) for path in (work/".runtime/gpu-jobs").glob("*.json"))):continue
-            if session.backend=="claude" and has_jobs(work):continue
             # This fences native groups and checks their journals and descendants,
             # including detached Codex hosts, before reclaiming only idle CLIs.
             scope={"workers":[self.worker(name)]}

@@ -46,7 +46,7 @@ def write_journal(path, events):
     path.write_text(''.join(json.dumps(event) + '\n' for event in events))
 
 
-def test_queued_model_change_survives_poll_and_replacement(tmp_path, monkeypatch):
+def test_queued_model_change_survives_poll_and_replacement(tmp_path, monkeypatch, detached_job):
     manager, name, path, events = case(tmp_path, monkeypatch)
     assert completed_turn(events[:-1])
     assert not completed_turn(events)
@@ -65,14 +65,10 @@ def test_queued_model_change_survives_poll_and_replacement(tmp_path, monkeypatch
     c, e = manager.config, manager.env
     manager.close()
     manager = ResearchManager(tmp_path, c, e)
-    import worker_control
-    jobs = True
-    monkeypatch.setattr(worker_control, 'has_jobs', lambda work: jobs)
+    folder = path.parent.parent
+    process, registration = detached_job(folder)
+    original_registration = registration.read_bytes()
     try:
-        process_requests(manager)
-        folder = path.parent.parent
-        assert (folder / 'worker-control-request.json').exists()
-        jobs = False
         process_requests(manager)
         process_requests(manager)
         state = manager.states[name]
@@ -83,6 +79,7 @@ def test_queued_model_change_survives_poll_and_replacement(tmp_path, monkeypatch
         assert manager.worker(name)['model'] == 'synthetic-model'
         assert read(folder / 'worker-control-receipt.json')['id'] == request['id']
         assert path.read_bytes() == original
+        assert process.poll() is None and registration.read_bytes() == original_registration
     finally:
         manager.close()
 

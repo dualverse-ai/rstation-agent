@@ -601,7 +601,6 @@ def _process_requests(manager):
             if route is not None and (original['kind'] == 'gemini' or route > len(pool)):
                 _reject(folder, request, 'Provider route is unavailable for this worker.')
                 continue
-            if has_jobs(work): continue
             if cancelled:
                 from gemini_failover import checkpoint_cancellation
                 if not checkpoint_cancellation(manager, name): continue

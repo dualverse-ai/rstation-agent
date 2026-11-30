@@ -14,7 +14,7 @@ import uuid
 
 from common import pid_token
 import gemini_failed_claim_permit as permits
-from worker_control import base_settings, control_lock, effective_worker, fingerprint, has_jobs, write
+from worker_control import base_settings, control_lock, effective_worker, fingerprint, write
 
 REQUEST = 'gemini-failed-claim-request.json'
 APPLIED = 'gemini_failed_claim_repair'
@@ -112,8 +112,8 @@ def check_idle(run, folder, state):
     require(native_pid is None or permits.integer(native_pid, 1), 'Invalid native process record.')
     groups = {state['last_process_group'], native_pid} - {None}
     require(not (native_pid and pid_token(native_pid))
-            and not any(group_has_work(group, set()) for group in groups)
-            and not has_jobs(folder.parent), 'Worker still has a process, tool or job.')
+            and not any(group_has_work(group, set()) for group in groups),
+            'Worker still has a native process or active process group.')
 
 
 def check_inventory(folder, real):

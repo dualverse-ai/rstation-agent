@@ -382,8 +382,8 @@ def test_idle_watchdog_and_retry(tmp_path,kind):
         assert m.states[kind+"_1"]["token"]=="idle-token"
     finally:m.close()
 
-@pytest.mark.parametrize("protected",[False,True])
-def test_repeated_provider_notices_do_not_mask_stall(tmp_path,protected):
+@pytest.mark.parametrize("registered",[False,True])
+def test_repeated_provider_notices_do_not_mask_stall(tmp_path,registered,detached_job):
     c=cfg(tmp_path,"codex");c["idle_seconds"]=.2
     save(tmp_path/"run.json",c);prepare_workspaces(tmp_path,c)
     e=env(tmp_path,"codex")
@@ -397,18 +397,18 @@ while True:
 ''')
     m=ResearchManager(tmp_path,c,e)
     try:
-        if protected:
-            save(tmp_path/'codex_1/.runtime/gpu-jobs/active.json',dict(pid=os.getpid(),token=pid_token(os.getpid())))
+        if registered:
+            job,registration=detached_job(tmp_path/'codex_1/.runtime')
+            before=registration.read_bytes()
         m.launch_cli_job('codex_1')
         deadline=time.monotonic()+1.5
         while m.active_sessions and time.monotonic()<deadline:
             m.poll_cli_jobs();time.sleep(.02)
-        if protected:
-            assert m.active_sessions and m.states['codex_1']['api_retries']>5
-        else:
-            assert not m.active_sessions
-            assert m.states['codex_1']['status']=='retrying'
-            assert m.states['codex_1']['token']=='retry-session'
+        assert not m.active_sessions
+        assert m.states['codex_1']['status']=='retrying'
+        assert m.states['codex_1']['token']=='retry-session'
+        if registered:
+            assert job.poll() is None and registration.read_bytes()==before
     finally:m.close()
 
 def test_claude_bare_avoids_project_instructions(tmp_path):

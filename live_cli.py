@@ -354,7 +354,6 @@ class LiveCLI:
 
     def _stop_idle_claude(self, recovery, child_token):
         from controller_guard import pending_tools, stopped
-        from worker_control import has_jobs
 
         work = Path(self.args.workspace)
         pid = self.child.pid
@@ -370,7 +369,7 @@ class LiveCLI:
                 folder = work / '.runtime'
                 state = read(folder / 'state.json', {})
                 if ((work.parent / 'STOP').exists() or (folder / 'PAUSE').exists()
-                        or has_jobs(work) or pending_tools(work.parent, self.run_worker, state)):
+                        or pending_tools(work.parent, self.run_worker, state)):
                     return None
             # Give the stream reader a chance to dispatch late output before retrying.
             if select([self.child.stdout], [], [], 0)[0] or not self.events.empty():

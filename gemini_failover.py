@@ -322,7 +322,6 @@ def recovered_wrapper_turn(session, sid):
 
 def can_reclassify_turn(manager, name, state, session):
     from live_watchdog import group_has_work
-    from worker_control import has_jobs
 
     work = manager.run / name
     runtime = work / '.runtime'
@@ -347,7 +346,7 @@ def can_reclassify_turn(manager, name, state, session):
             return False
         native = read(runtime / 'live_input.json', {})
         return (not alive(native.get('pid'), native.get('token')) and not group_has_work(group, set())
-                and not has_jobs(work) and recovered_wrapper_turn(session, state['token']))
+                and recovered_wrapper_turn(session, state['token']))
     except (OSError, ValueError, TypeError, AttributeError):
         return False
 
@@ -496,7 +495,7 @@ def latest_launch(manager, name):
 def checkpoint_cancellation(manager, name, session=None, *, require_idle=True):
     """Verify a saved interruption and that its original worker is idle."""
     from controller_guard import pending_tools
-    from worker_control import fresh_process_absent, has_jobs
+    from worker_control import fresh_process_absent
 
     state = manager.states[name]
     rotation = state.get('gemini_rotation', {})
@@ -547,7 +546,7 @@ def checkpoint_cancellation(manager, name, session=None, *, require_idle=True):
                            and event['step_update'].get('state') == 'DONE' for event in events[:-2])):
             return False
         return (not pending_tools(manager.run, dict(name=name, kind='gemini'), state)
-                and (not require_idle or fresh_process_absent(folder, state) and not has_jobs(folder.parent)))
+                and (not require_idle or fresh_process_absent(folder, state)))
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return False
 
