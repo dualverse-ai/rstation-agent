@@ -588,6 +588,14 @@ class ResearchManager(CliJobManager):
                  next=failure.next_resume_timestamp or time.time()+10,status="retrying",pid=None)
         self.persist(name);self.log(name,f"Interrupted; resuming the same session in {max(0,int(s['next']-time.time()))}s.")
     def _classify_cli_job_failure(self,name,session):
+        if getattr(session, 'backend', None) == 'gemini':
+            from gemini_failover import exact_native_outage, native_result
+            terminal = native_result(session, terminal=True)
+            if (not getattr(session, 'same_session_resume_disabled', False)
+                    and not getattr(session, 'same_session_resume_disabled_reason', None)
+                    and not self.states[name].get('session_unavailable')
+                    and exact_native_outage(terminal, self.states[name].get('token'))):
+                return CliJobFailure('provider_unavailable', True, 'Gemini provider unavailable.')
         # Only a concrete CLI error can invalidate a saved conversation.
         texts=[]
         model_refusal="the selected model cannot continue this conversation"
@@ -992,6 +1000,24 @@ class ResearchManager(CliJobManager):
                     if e.get("type")=="user" and any(p.get("type")=="tool_result" for p in claude_content(e)):
                         state["last_tool_completed"]=now
             if changed:self.persist(name)
+    def _after_cli_job_poll(self):
+        if self.probe:
+            return
+        from gemini_outage import publish
+        now = time.monotonic()
+        if now < getattr(self, '_next_gemini_alert_check', 0):
+            return
+        self._next_gemini_alert_check = now + 30
+        for name in self.states:
+            if self.states[name].get('gemini_outage'):
+                try:
+                    publish(self, name)
+                except OSError:
+                    try:
+                        self.log(name, 'Gemini outage event could not be queued. Will retry.')
+                    except OSError:
+                        pass
+
     def _record_gemini_event(self,name,event,now):
         state=self.states[name]
         step=event.get("step_update",{})

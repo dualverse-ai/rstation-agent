@@ -93,15 +93,19 @@ def test_exhausted_stream_reset_uses_transport_rotation(tmp_path, monkeypatch):
     monkeypatch.setattr(g, 'ROOT', tmp_path)
     monkeypatch.setattr(g.time, 'time', lambda: 1000)
     m = Manager()
+    m.run = tmp_path
     state = m.states['w']
-    path = tmp_path/'transcript.jsonl'
-    path.write_text(json.dumps({'event': 'result', 'result': {
-        'status': 'ERROR', 'conversation_id': 'saved', 'error': STREAM_RESET_ERROR}}))
-    session = SimpleNamespace(transcript_path=path)
+    state.pop('worker_control')
     failure = SimpleNamespace(category='infra_transient', resume_token='saved')
     for launch, (index, next_index, delay) in enumerate(
             [(0, 0, 10), (0, 1, 10), (1, 2, 10), (2, 0, 300)], start=1):
         state['launches'] = launch
+        session = g.latest_launch(m, 'w')
+        path = session.transcript_path
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({'event': 'result', 'result': {
+            'status': 'ERROR', 'finished_reason': 'error', 'response': '',
+            'conversation_id': 'saved', 'error': STREAM_RESET_ERROR}}) + '\n')
         assert g.choose(state, m.routes) == index
         g.begin(state, m.routes, index, 'carbon')
         assert g.schedule(m, 'w', session, failure)
@@ -152,7 +156,7 @@ def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, conditi
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({'event': 'result', 'result': {
         'status': 'ERROR', 'conversation_id': 'other' if condition == 'wrong_sid' else 'saved',
-        'error': STREAM_RESET_ERROR}}))
+        'finished_reason': 'error', 'response': '', 'error': STREAM_RESET_ERROR}}) + '\n')
     if condition == 'hold':
         state['worker_control_hold'] = {'session_id': 'saved', 'failure_category': 'owner_hold'}
     elif condition == 'active':
@@ -161,9 +165,9 @@ def test_guard_rearms_exhausted_stream_reset_once(tmp_path, monkeypatch, conditi
         state['blocked_reason'] = 'model_refusal'
 
     assert g.guard(m, 'w') == (condition == 'idle')
-    if condition in ('idle', 'jobs'):
+    if condition == 'idle':
         rotation = state['gemini_rotation']
-        assert rotation.get('await_idle', False) == (condition == 'jobs')
+        assert not rotation.get('await_idle', False)
         assert state['status'] == 'retrying' and state['token'] == 'saved'
         assert state['retry_total'] == 1 and rotation['scheduled_launch'] == 1
         assert g.choose(state, m.routes) == 0

@@ -24,6 +24,7 @@ def code_revision():
     for name in ('main.py', 'recovery.py', 'gemini_failover.py', 'gemini_compaction.py', 'gemini_stream.py', 'claude_compaction.py', 'worker_control.py', 'fresh_approval.py', 'provider_control.py', 'live_cli.py', 'messages.py', 'controller_guard.py', 'capabilities.py', 'coder.py', 'coder_service.py', 'coder_workspace.py', 'council.py', 'council_service.py', 'antigravity.py'):
         digest.update((ROOT/name).read_bytes())
     digest.update((ROOT/'gemini_saved_approval.py').read_bytes())
+    digest.update((ROOT/'gemini_outage.py').read_bytes())
     digest.update((ROOT/'controller_upgrade.py').read_bytes())
     return digest.hexdigest()[:16]
 

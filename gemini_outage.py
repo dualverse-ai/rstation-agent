@@ -1,0 +1,155 @@
+"""Exact native outage evidence and a durable local notification outbox."""
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+import uuid
+
+from antigravity import provider_account_error
+from common import NAME
+
+_PREFIX = r'agent executor error: (?:generating and executing|pre-invocation hook: context summarization): '
+_EMPTY = re.compile(
+    _PREFIX + r'Error 400, Message: Generation ended without output\. '
+    r'Gateway recovery is exhausted; this turn has failed \(EMPTY_NATIVE_RESPONSE: phase=validate, '
+    r'upstream_http=200, grpc=0, frames=[0-9]{1,12}, received=[0-9]{1,12}B, empty=no_text\)\., '
+    r'Status: INVALID_ARGUMENT, Details: \[map\[@type:type\.googleapis\.com/google\.rpc\.ErrorInfo '
+    r'domain:gemini-app2api reason:GENERATION_FAILED\]\]')
+_UNAVAILABLE = re.compile(_PREFIX + r'Error 503, Message: (?:Service unavailable|The service is currently unavailable\.), '
+                          r'Status: UNAVAILABLE(?:, Details: \[\])?')
+_DENIAL = re.compile(r'\b(?:refus(?:al|ed)|safety|safeguard|prohibited|permission.denied|policy.violation|'
+                     r'blocklist|unauthenticated|access.denied|context.limit)\b', re.I)
+ALERT_AGE = 3600
+IDENTITY = re.compile(r'[a-f0-9]{32}')
+
+
+def denied(result):
+    return (any(result.get(field) for field in ('denied_actions', 'permission_denied', 'denied', 'refusal'))
+            or any(_DENIAL.search(str(result.get(field, ''))) for field in
+                   ('status', 'stop_reason', 'finished_reason', 'message', 'error'))
+            or provider_account_error(result.get('response')))
+
+
+def safe_result(result, sid):
+    return (isinstance(sid, str) and bool(sid) and result.get('conversation_id') == sid
+            and result.get('status') == 'ERROR' and result.get('finished_reason') == 'error'
+            and isinstance(result.get('response'), str) and not denied(result))
+
+
+def candidate(result):
+    error = result.get('error')
+    return isinstance(error, str) and (bool(_UNAVAILABLE.fullmatch(error)) or 'EMPTY_NATIVE_RESPONSE:' in error)
+
+
+def matches(result, sid):
+    error = result.get('error')
+    return (safe_result(result, sid) and not result['response'].strip() and isinstance(error, str)
+            and (_EMPTY.fullmatch(error) is not None or _UNAVAILABLE.fullmatch(error) is not None))
+
+
+def start(state, sid, now):
+    incident = state.get('gemini_outage')
+    if incident and incident['session'] == sid:
+        return False
+    state['gemini_outage'] = dict(id=uuid.uuid4().hex, session=sid, started_at=now,
+                                launch=state['launches'])
+    return True
+
+
+def close(state, sid):
+    incident = state.get('gemini_outage')
+    if incident and incident['session'] == sid and state.get('launches', 0) > incident['launch']:
+        state.pop('gemini_outage')
+
+
+def publish(manager, name, *, now=None):
+    """Keep one immutable event per incident, including after receiver retries."""
+    state = manager.states[name]
+    incident = state.get('gemini_outage')
+    if manager.probe or not incident or incident['session'] != state.get('token'):
+        return
+    now = time.time() if now is None else now
+    identity, started = incident['id'], incident['started_at']
+    if (not IDENTITY.fullmatch(identity) or not math.isfinite(started)
+            or now - started <= ALERT_AGE):
+        return
+    folder = manager.run / name / '.runtime' / 'admin-outbox'
+    path = folder / (identity + '.json')
+    if path.exists():
+        return
+    write_once(path, dict(version=1, kind='gemini_provider_outage', id=identity,
+                          worker=name, started_at=started, queued_at=now))
+
+
+def write_once(path, value):
+    folder = path.parent
+    folder.mkdir(mode=0o700, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='.event-', dir=folder)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(value, stream)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        os.unlink(temporary)
+
+
+def pending(folder, worker):
+    for path in sorted(folder.glob('*.json')):
+        if not IDENTITY.fullmatch(path.stem) or path.is_symlink() or not path.is_file():
+            continue
+        if path.with_suffix('.ack').exists():
+            continue
+        with path.open() as stream:
+            event = json.loads(stream.read(4096))
+        if (isinstance(event, dict)
+                and event.keys() == {'version', 'kind', 'id', 'worker', 'started_at', 'queued_at'}
+                and (event['version'], event['kind'], event['id'], event['worker'])
+                == (1, 'gemini_provider_outage', path.stem, worker)
+                and all(type(event[key]) in (float, int) and math.isfinite(event[key])
+                        for key in ('started_at', 'queued_at'))):
+            yield event
+
+
+def receiver_cli(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('run', type=Path)
+    parser.add_argument('worker')
+    actions = parser.add_subparsers(dest='action', required=True)
+    actions.add_parser('list')
+    ack = actions.add_parser('ack')
+    ack.add_argument('id')
+    args = parser.parse_args(argv)
+    if not NAME.fullmatch(args.worker):
+        parser.error('Invalid worker name.')
+    folder = args.run / args.worker / '.runtime' / 'admin-outbox'
+    try:
+        if args.action == 'list':
+            print(json.dumps(list(pending(folder, args.worker))))
+        else:
+            if not IDENTITY.fullmatch(args.id):
+                parser.error('Invalid incident ID.')
+            event = folder / (args.id + '.json')
+            if not event.is_file() or event.is_symlink():
+                parser.error('Unknown incident.')
+            write_once(event.with_suffix('.ack'), {'version': 1, 'id': args.id})
+    except (OSError, ValueError, RecursionError):
+        parser.exit(1, 'Outbox unavailable. Retry from the approved runtime account.\n')
+
+
+if __name__ == '__main__':
+    receiver_cli()

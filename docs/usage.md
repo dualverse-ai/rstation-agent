@@ -98,3 +98,16 @@ The Claude slot must have live input enabled. Wait for its wrapper, native CLI a
 Reuse the same UUID and expected values when checking or retrying submission. `receipt.status=applied` means the controller archived the old state and committed the transition. `fresh_session.phase=bound` means Claude reported the reserved new ID. An unconfirmed launch blocks the slot for review and consumes the single launch attempt. If the controller crashes before observing the new ID, recovery waits for the outstanding wrapper and its process group to exit. It then checks only that launch's transcript for the reserved ID.
 
 The worker keeps its effective model, provider and account configuration, context settings, and workspace. The controller archives the previous state in the slot's private runtime directory and leaves native stores, prior transcripts, research files and GPU reservations in place. Fresh startup uses the standard research assignment and queued, previously undispatched mail. Previously dispatched messages stay in history. Subsequent launches resume the new conversation.
+
+## Gemini outage notifications
+
+The launcher retries a verified native provider outage in the saved conversation using the configured routes and existing cooldown. It checks held launches against the terminal result and the normal safety gates before rearming them. Incident age starts at the first confirmed observation when no reliable terminal timestamp is available.
+
+After an incident remains open for more than one hour, the controller writes one local event under the worker's `.runtime/admin-outbox/`. Configure the admin receiver to poll the outbox as the runtime account. This interface queues events locally. Delivery depends on the receiver.
+
+```sh
+python3 gemini_outage.py "$run" "$worker" list
+python3 gemini_outage.py "$run" "$worker" ack "$incident_id"
+```
+
+Use the event ID as the receiver's idempotency key and acknowledge it only after the receiving system durably records delivery. When delivery or acknowledgement fails, poll again and retry with the same event ID. Leave the event and acknowledgement files in place while that roster is active. A verified same-conversation success closes the incident. Previously queued events remain available to the receiver.
