@@ -103,7 +103,7 @@ The worker keeps its effective model, provider and account configuration, contex
 
 The launcher retries a verified native provider outage in the saved conversation using the configured routes and existing cooldown. It records confirmed incidents even when work or a pending operation defers the retry. Held launches still have to pass the normal safety checks before rearming. Incident age starts at the first confirmed observation when no reliable terminal timestamp is available.
 
-After an incident remains open for more than one hour, the controller writes one local event under the worker's `.runtime/admin-outbox/`. Configure the admin receiver to poll the outbox as the runtime account. This interface queues events locally. Delivery depends on the receiver.
+After an incident remains open for more than six hours, the controller writes one local event under the worker's `.runtime/admin-outbox/`. Configure the admin receiver to poll the outbox as the runtime account. This interface queues events locally. Delivery depends on the receiver.
 
 ```sh
 python3 gemini_outage.py "$run" "$worker" list

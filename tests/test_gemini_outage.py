@@ -18,6 +18,7 @@ EMPTY = (
 UNAVAILABLE = ('agent executor error: generating and executing: Error 503, '
                'Message: Service unavailable, Status: UNAVAILABLE')
 NO_CHANNEL = UNAVAILABLE.replace('Service unavailable', 'no available channel for model gemini-4-neon')
+SIX_HOURS = 6 * 60 * 60
 
 
 @pytest.fixture
@@ -148,11 +149,12 @@ def test_gated_outage_alerts_across_restart_and_rearms_after_clear(worker, monke
     assert writes == ['blocked']
     state = restarted.states['w']
     assert state['gemini_outage'] == incident and 'retry_total' not in state
-    gemini_outage.publish(restarted, 'w', now=4600)
+    boundary = incident['started_at'] + SIX_HOURS
+    gemini_outage.publish(restarted, 'w', now=boundary)
     outbox = folder / 'admin-outbox'
     assert not outbox.exists()
-    gemini_outage.publish(restarted, 'w', now=4601)
-    gemini_outage.publish(restarted, 'w', now=4800)
+    gemini_outage.publish(restarted, 'w', now=boundary + 1)
+    gemini_outage.publish(restarted, 'w', now=boundary + 200)
     queued, = outbox.iterdir()
     assert read(queued)['id'] == incident['id']
     hold.unlink(missing_ok=True)
@@ -188,31 +190,34 @@ def test_incident_backoff_progress_and_durable_outbox(worker, monkeypatch):
     incident = state['gemini_outage']
     assert incident['started_at'] == 1000
     outbox = state_file.parent / 'admin-outbox'
-    gemini_outage.publish(manager, 'w', now=4600)
+    boundary = incident['started_at'] + SIX_HOURS
+    gemini_outage.publish(manager, 'w', now=boundary - 1)
+    assert not outbox.exists()
+    gemini_outage.publish(manager, 'w', now=boundary)
     assert not outbox.exists()
     with monkeypatch.context() as fault:
         def fail(*_):
             raise OSError('simulated enqueue failure')
         fault.setattr(gemini_outage.os, 'link', fail)
         with pytest.raises(OSError):
-            gemini_outage.publish(manager, 'w', now=4601)
+            gemini_outage.publish(manager, 'w', now=boundary + 1)
     restarted = Manager()
     restarted.run = manager.run
     restarted.states['w'] = read(state_file)
-    gemini_outage.publish(restarted, 'w', now=4602)
-    gemini_outage.publish(restarted, 'w', now=4700)
+    gemini_outage.publish(restarted, 'w', now=boundary + 2)
+    gemini_outage.publish(restarted, 'w', now=boundary + 100)
     event, = outbox.iterdir()
     assert read(event) == dict(version=1, kind='gemini_provider_outage', id=incident['id'],
-                               worker='w', started_at=1000, queued_at=4602)
+                               worker='w', started_at=1000, queued_at=boundary + 2)
     assert event.stat().st_mode & 0o777 == 0o600
     resumed = restarted.states['w']
     resumed['launches'] += 1
     failover.begin(resumed, restarted.routes, 0, 'carbon')
     failover.event_evidence(resumed, {'event': 'result', 'result': {
-        'status': 'SUCCESS', 'conversation_id': 'other', 'response': 'Hello'}}, 4701)
+        'status': 'SUCCESS', 'conversation_id': 'other', 'response': 'Hello'}}, boundary + 101)
     assert resumed['gemini_outage'] == incident
     failover.event_evidence(resumed, {'event': 'result', 'result': {
-        'status': 'SUCCESS', 'conversation_id': 'saved', 'response': 'Hello'}}, 4702)
+        'status': 'SUCCESS', 'conversation_id': 'saved', 'response': 'Hello'}}, boundary + 102)
     assert 'gemini_outage' not in resumed
     assert list(outbox.iterdir()) == [event]
 
@@ -223,7 +228,7 @@ def test_receiver_retries_until_ack(worker, capsys):
     manager, state, _ = worker
     state['gemini_rotation']['started'] = 1000
     gemini_outage.start(state, 'saved', 1000)
-    gemini_outage.publish(manager, 'w', now=4601)
+    gemini_outage.publish(manager, 'w', now=1000 + SIX_HOURS + 1)
     args = [str(manager.run), 'w']
     gemini_outage.receiver_cli([*args, 'list'])
     queued, = json.loads(capsys.readouterr().out)
@@ -231,7 +236,7 @@ def test_receiver_retries_until_ack(worker, capsys):
     assert json.loads(capsys.readouterr().out) == [queued]
     for _ in range(2):
         gemini_outage.receiver_cli([*args, 'ack', queued['id']])
-    gemini_outage.publish(manager, 'w', now=4800)
+    gemini_outage.publish(manager, 'w', now=1000 + SIX_HOURS + 200)
     gemini_outage.receiver_cli([*args, 'list'])
     assert json.loads(capsys.readouterr().out) == []
 
@@ -240,12 +245,14 @@ def test_long_launch_does_not_age_new_outage(worker, monkeypatch):
     import gemini_outage
 
     manager, state, session = worker
-    state['gemini_rotation']['started'] = 100
-    monkeypatch.setattr(failover.time, 'time', lambda: 5000)
+    launch_started = 100
+    failure_observed = launch_started + SIX_HOURS + 1
+    state['gemini_rotation']['started'] = launch_started
+    monkeypatch.setattr(failover.time, 'time', lambda: failure_observed)
     journal(session, result(EMPTY))
     assert failover.schedule(manager, 'w', session, SimpleNamespace(category='infra_transient'))
-    assert state['gemini_outage']['started_at'] == 5000
-    gemini_outage.publish(manager, 'w', now=5001)
+    assert state['gemini_outage']['started_at'] == failure_observed
+    gemini_outage.publish(manager, 'w', now=failure_observed + 1)
     assert not (session.transcript_path.parent.parent / 'admin-outbox').exists()
 
 
@@ -307,7 +314,7 @@ def test_idle_controller_poll_retries_outbox_write(worker, monkeypatch):
     manager.active_sessions = {}
     manager.probe = False
     state.update(status='blocked', blocked_reason='gemini_unclassified_failure')
-    wall = [4601]
+    wall = [1000 + SIX_HOURS + 1]
     clock = [100]
     monkeypatch.setattr(gemini_outage.time, 'time', lambda: wall[0])
     monkeypatch.setattr(gemini_outage.time, 'monotonic', lambda: clock[0])

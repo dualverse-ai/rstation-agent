@@ -26,7 +26,7 @@ _DENIAL = re.compile(r'\b(?:refus(?:al|ed)|safety|safeguard|prohibited|permissio
                      r'blocklist|unauthenticated|access.denied|context.limit|account.restriction(?:s)?|'
                      r'invalid.api.key|api.key (?:not valid|invalid|expired)|unauthorized|'
                      r'permission denied|failed.precondition|resource.exhausted)\b', re.I)
-ALERT_AGE = 3600
+ALERT_AGE = 21600
 IDENTITY = re.compile(r'[a-f0-9]{32}')
 
 
