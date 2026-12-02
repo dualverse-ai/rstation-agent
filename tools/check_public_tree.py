@@ -11,7 +11,7 @@ import sys
 RULES = {
     'deployment-only path': re.compile(
         rb'(?:^|/)(?:\.internal|agent_data|\.aws|\.codex|\.claude)(?:/|$)'
-        rb'|(?:^|/)\.env(?!\.example$)(?:\.[^/]+)?$'
+        rb'|(?:^|/)(?:\.env(?!\.example$)(?:\.[^/]+)?|providers\.env)$'
         rb'|^compat/(?!README\.md$)', re.I),
     'internal endpoint': re.compile(
         rb'(?i)\b(?:https?|ssh|sftp)://(?:[^\s/@]+@)?'

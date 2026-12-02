@@ -1,0 +1,239 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+import pytest
+
+from fleet_collect import collect, configured_pool, pool_fingerprint
+from fleet_dashboard import Store
+
+
+REPO = Path(__file__).resolve().parents[1]
+SECRETS = ('dummy-api-key', 'dummy-user', 'dummy-url-password', 'dummy-url-path',
+           'dummy-url-query', 'dummy-url-fragment', 'dummy-proxy-password',
+           'dummy-legacy-key', 'proxy.example', ':9443')
+
+
+def write_worker(root, family, name, state):
+    run = root / 'agent_data' / name
+    runtime = run / name / '.runtime'
+    runtime.mkdir(parents=True, exist_ok=True)
+    (run / 'run.json').write_text(json.dumps({
+        'workers': [{'name': name, 'kind': family, 'model': 'fixture-model'}],
+    }))
+    (runtime / 'state.json').write_text(json.dumps(state))
+
+
+def definition(family, name, hostname):
+    prefix = f'{family}_{name}_'
+    return (
+        f'{prefix}API_KEY = "dummy-api-key#literal"\n'
+        f"{prefix}BASE_URL='https://dummy-user:dummy-url-password@{hostname}:9443/"
+        "dummy-url-path?q=dummy-url-query#dummy-url-fragment'\n"
+        f'{prefix}HTTPS_PROXY=https://example:dummy-proxy-password@proxy.example\n'
+    )
+
+
+def cli_fixture(tmp_path, hosts):
+    # Execute the exact checked-out entry point with disposable site settings.
+    app = tmp_path / 'app'
+    app.mkdir()
+    for filename in ('fleet_dashboard.py', 'fleet_collect.py', 'site_config.py'):
+        shutil.copyfile(REPO / filename, app / filename)
+    (app / 'site.local.json').write_text('{}')
+    config = tmp_path / 'fleet.json'
+    config.write_text(json.dumps({'hosts': hosts}))
+    transport = tmp_path / 'ssh'
+    transport.write_text(f'#!{sys.executable}\n' + '''
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+flags, host, command = sys.argv[1:5], sys.argv[5], sys.argv[6]
+assert flags == ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
+assert len(sys.argv) == 7
+fixture = Path(__file__).parent
+roots = json.loads((fixture / 'fleet.json').read_text())['hosts'][host]
+assert shlex.split(command) == ['python3', '-', '--host', host, *roots]
+if (fixture / (host + '.offline')).exists():
+    sys.exit(1)
+result = subprocess.run([sys.executable, '-', '--host', host, *roots],
+                        input=sys.stdin.buffer.read(), capture_output=True, check=True)
+(fixture / (host + '.json')).write_bytes(result.stdout)
+sys.stdout.buffer.write(result.stdout)
+''')
+    transport.chmod(0o755)
+    return [sys.executable, str(app / 'fleet_dashboard.py'), '--config', str(config),
+            '--data', str(tmp_path / 'data'), '--once'], {
+                **os.environ, 'PATH': str(tmp_path),
+            }
+
+
+def run_once(command, env):
+    cli = subprocess.run(command, env=env, cwd=REPO, capture_output=True, text=True,
+                         check=True, timeout=30)
+    assert all(secret not in cli.stdout + cli.stderr for secret in SECRETS)
+    return json.loads(cli.stdout)
+
+
+@pytest.mark.parametrize('order', [
+    ('UK_Ikun', 'HAPI', '4Router'),
+    ('4Router', 'UK_Ikun', 'HAPI'),
+])
+def test_providers_env_once_and_renderer(tmp_path, order):
+    named = tmp_path / 'first installation'
+    legacy = tmp_path / 'legacy installation'
+    other = tmp_path / 'second installation'
+    for root in (named, legacy, other):
+        (root / 'agent_data').mkdir(parents=True)
+        (root / 'main.py').touch()
+    now = time.time()
+    write_worker(named, 'gemini', 'with_launch', {
+        'status': 'blocked', 'started': now - 60, 'last_response': now - 10,
+        'route_current': '4Router', 'launch_route_id': 'UK_Ikun',
+    })
+    write_worker(named, 'gemini', 'without_launch', {
+        'status': 'blocked', 'started': now - 60, 'last_response': now - 5,
+        'route_current': 'HAPI',
+    })
+    legacy_env = {'RSTATION_WORKER_CODEX_API_KEY': 'dummy-legacy-key',
+                  'RSTATION_WORKER_CODEX_BASE_URL': 'https://legacy.example/v1'}
+    (legacy / '.env').write_text(''.join(f'{key}={value}\n' for key, value in legacy_env.items()))
+    write_worker(legacy, 'codex', 'legacy_worker', {
+        'status': 'blocked', 'route_index': 0,
+        'providers': {'pool_sha256': pool_fingerprint(configured_pool(legacy_env, 'codex'))},
+    })
+    named_file = named / 'providers.env'
+    named_file.write_text(
+        "  # GEMINI_PROVIDERS=comment_only\n"
+        "GEMINI_blank_API_KEY=''\nGEMINI_blank_BASE_URL=\n"
+        + 'GEMINI_PROVIDERS = "' + ', '.join(order) + '"\n'
+        + ''.join(definition('GEMINI', name, f'{name.lower().replace("_", "-")}.example')
+                  for name in ('RightCode_a', 'HAPI', 'UK_Ikun', 'RightCode_b', '4Router'))
+        + 'CODEX_PROVIDERS=HAPI\n' + definition('CODEX', 'HAPI', 'codex.example')
+    )
+    (other / 'providers.env').write_text(
+        definition('GEMINI', 'HAPI', 'second-hapi.example')
+        + 'CLAUDE_PROVIDERS=Example, MissingKey\n'
+        + definition('CLAUDE', 'Example', 'claude.example')
+        + 'CLAUDE_MissingKey_BASE_URL=https://missing.example\n'
+    )
+    command, env = cli_fixture(tmp_path, {
+        'fleet-a.example': [str(named), str(legacy), str(tmp_path / 'unavailable')],
+        'fleet-b.example': [str(other)],
+    })
+    snapshot = run_once(command, env)
+    for name in ('a', 'b'):
+        raw = (tmp_path / f'fleet-{name}.example.json').read_text()
+        assert all(secret not in raw for secret in SECRETS)
+        collected = json.loads(raw)
+        for metadata in (collected['provider_keys'], collected['provider_inventory']):
+            assert str(tmp_path) not in json.dumps(metadata)
+    assert [(entry['host'], entry['status']) for entry in snapshot['provider_inventory']] == [
+        ('fleet-a.example', 'named'), ('fleet-a.example', 'missing'),
+        ('fleet-a.example', 'root_unavailable'), ('fleet-b.example', 'named'),
+    ]
+    workers = {worker['worker']: worker for worker in snapshot['workers']}
+    keys = {key['id']: key for key in snapshot['provider_keys']}
+    assert workers['with_launch']['provider_key_id'] == 'named:gemini:UK_Ikun'
+    assert workers['without_launch']['provider_key_id'] is None
+    assert workers['legacy_worker']['provider_key_id'] in keys
+    assert keys['named:gemini:UK_Ikun']['recent_successes'] == 1
+    assert keys['named:gemini:4Router']['workers'] == 0
+    assert keys['named:gemini:HAPI']['hosts'] == ['fleet-a.example', 'fleet-b.example']
+    assert keys['named:gemini:HAPI']['endpoint'] == 'hapi.example'
+    assert keys['named:gemini:HAPI']['enabled'] is True
+    assert keys['named:claude:MissingKey']['available'] is False
+    assert keys['named:codex:HAPI']['endpoint'] == 'codex.example'
+
+    page = subprocess.run(['node', 'tests/test_fleet_ui.js', '--snapshot'],
+                          input=json.dumps(snapshot), cwd=REPO, capture_output=True,
+                          check=True, text=True, timeout=15)
+    rendered = json.loads(page.stdout)
+    gemini = [route for route in rendered['routes'] if route['id'].startswith('named:gemini:')]
+    assert [route['name'] for route in gemini] == [
+        *(name.replace('_', ' ') for name in order), 'RightCode a', 'RightCode b',
+    ]
+    assert [route['now'] for route in gemini[-2:]] == ['Disabled', 'Disabled']
+    assert next(route for route in gemini if route['name'] == '4Router')['workers'] == 0
+    assert rendered['activeWorkers'] == 3
+    assert 'fleet-a.example' in rendered['coverage']
+    assert 'unavailable' in rendered['coverage'].lower()
+
+    # A per-root read error and a failed whole host leave earlier rows visible.
+    named_file.write_bytes(b'\xffdummy-api-key')
+    (tmp_path / 'fleet-b.example.offline').touch()
+    failed = run_once(command, env)
+    coverage = {(entry['host'], entry['root']): entry for entry in failed['provider_inventory']}
+    assert coverage['fleet-a.example', 1]['status'] == 'read_error'
+    assert coverage['fleet-b.example', 1]['stale'] is True
+    stale = {key['id']: key for key in failed['provider_keys']}
+    assert stale['named:gemini:UK_Ikun']['stale'] is True
+    assert stale['named:gemini:RightCode_a']['enabled'] is None
+    assert {worker['id'] for worker in failed['workers']} == {worker['id'] for worker in workers.values()}
+
+
+def test_conversion_replaces_only_the_converted_roots_legacy_keys(tmp_path):
+    now = time.time()
+    first, second = (tmp_path / name for name in ('first', 'second'))
+    for root in (first, second):
+        env = {'RSTATION_WORKER_GEMINI_API_KEY': 'dummy-legacy-key',
+               'RSTATION_WORKER_GEMINI_BASE_URL': f'https://{root.name}.example'}
+        write_worker(root, 'gemini', root.name, {
+            'status': 'blocked', 'route_index': 0, 'started': now - 60,
+            'providers': {'pool_sha256': pool_fingerprint(configured_pool(env, 'gemini'))},
+        })
+        (root / '.env').write_text(''.join(f'{key}={value}\n' for key, value in env.items()))
+    host = 'fleet-a.example'
+    store = Store(tmp_path / 'history.sqlite3')
+    old = collect([first, second], host)
+    old_keys = {worker['worker']: worker['provider_key_id'] for worker in old['workers']}
+    assert len(old_keys) == 2
+    assert None not in old_keys.values()
+    store.record(old)
+
+    (first / 'providers.env').write_text('GEMINI_PROVIDERS=Example\n' +
+                                        definition('GEMINI', 'Example', 'named.example'))
+    write_worker(first, 'gemini', first.name, {
+        'status': 'blocked', 'launch_route_id': 'Example', 'started': now - 60,
+        'route_index': 0, 'last_response': now - 10,
+        'gemini_rotation': {'version': 1, 'enabled': [old_keys[first.name]],
+                            'key': old_keys[first.name], 'started': now - 60},
+    })
+    # Fail another root on the same host during the migration.
+    second.rename(tmp_path / 'temporarily-missing')
+    current = collect([first, second], host)
+    store.record(current)
+    snapshot = store.view()
+    keys = {key['id']: key for key in snapshot['provider_keys']}
+    assert set(keys) == {'named:gemini:Example', old_keys[second.name]}
+    active = next(worker for worker in snapshot['workers'] if worker['worker'] == first.name)
+    assert active['provider_key_id'] == 'named:gemini:Example'
+    assert active['gemini_enabled'] == [old_keys[first.name]]
+    assert keys['named:gemini:Example']['recent_successes'] == 1
+
+
+def test_named_inventory_order_and_endpoint_are_deterministic_across_hosts(tmp_path):
+    first, second = (tmp_path / name for name in ('first', 'second'))
+    for root, order in ((first, ('Zebra', 'Alpha')), (second, ('Alpha', 'Zebra'))):
+        root.mkdir()
+        (root / 'providers.env').write_text('GEMINI_PROVIDERS=' + ','.join(order) + '\n' +
+                                           ''.join(definition('GEMINI', name, f'{root.name}.example')
+                                                   for name in order))
+    samples = [collect([first], 'fleet-b.example'), collect([second], 'fleet-a.example')]
+    for index, sequence in enumerate((samples, list(reversed(samples)))):
+        store = Store(tmp_path / f'history-{index}.sqlite3')
+        for sample in sequence:
+            store.record(sample)
+        snapshot = store.view()
+        assert [(key['display_name'], key['order'], key['endpoint'])
+                for key in snapshot['provider_keys']] == [
+            ('Alpha', 0, 'second.example'), ('Zebra', 0, 'first.example'),
+        ]
+        assert all(key['hosts'] == ['fleet-a.example', 'fleet-b.example'] for key in snapshot['provider_keys'])

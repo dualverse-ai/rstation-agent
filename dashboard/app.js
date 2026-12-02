@@ -41,7 +41,8 @@ const keyTones={working:'working',errors:'down',untried:'intentional',attempting
 function workerStatus(rows,keys){
  const active=rows.filter(w=>!w.intentional_stop&&w.health!=='intentional');
  const fresh=active.filter(w=>snapshot.now>=w.sampled_at&&snapshot.now-w.sampled_at<=300
-  && !snapshot.hosts.some(h=>h.host===w.host&&(h.stale||h.error)));
+  && !snapshot.hosts.some(h=>h.host===w.host&&(h.stale||h.error==='collection_failed'
+   ||(h.error&&h.sampled_at!==w.sampled_at))));
  const running=fresh.filter(w=>w.state==='running'||w.state==='continuing').length;
  const assigned=fresh.filter(w=>['running','continuing','retrying'].includes(w.state));
  const assignments=new Map();
@@ -53,9 +54,49 @@ function workerStatus(rows,keys){
  const state=active.length===0?'No active workers':running===active.length
   ?(running===1?'1 worker running':'All '+running+' workers running')
   :running+' of '+active.length+' workers running';
- return [state,...Array.from(assignments,([key,count])=>count+' '+(count===1?'worker':'workers')+' on '+(key.display_name||routeEndpoint(key)))].join(' · ');
+ return [state,...Array.from(assignments,([key,count])=>count+' '+(count===1?'worker':'workers')+' on '+(providerName(key)||routeEndpoint(key)))].join(' · ');
 }
-function routeEndpoint(key){return key.endpoint||'Endpoint unidentified · '+key.id.slice(0,8);}
+const namedRoute=id=>id?.match(/^named:(gemini|claude|codex):([A-Za-z0-9_]{1,40})$/);
+const providerLabel=name=>name.replace(/([a-z0-9])_(?=[a-z0-9])/gi,'$1 ');
+function providerName(key){
+ const named=namedRoute(key.id);
+ if(named)return named[2]===key.display_name?providerLabel(named[2]):null;
+ const name=key.display_name;
+ return typeof name==='string'&&[...name].length<=100
+  &&name===name.toLowerCase()&&name===name.normalize('NFC')
+  &&!/[^\p{L}\p{Nd}_]/u.test(name)&&/^[a-z0-9]+(?:_[\p{L}\p{Nd}]+){2,}$/u.test(name)?name:null;
+}
+function routeEndpoint(key){
+ return key.endpoint||('Endpoint unidentified'+(namedRoute(key.id)?'':' · '+key.id.slice(0,8)));
+}
+function compareRoutes(a,b,legacyPriority){
+ const aNamed=!!namedRoute(a.id),bNamed=!!namedRoute(b.id);
+ if(aNamed!==bNamed)return aNamed?-1:1;
+ if(aNamed){
+  const priority=k=>k.enabled===true?0:k.enabled===false?2:1;
+  return priority(a)-priority(b)||(a.order??Number.MAX_SAFE_INTEGER)-(b.order??Number.MAX_SAFE_INTEGER);
+ }
+ return legacyPriority(a)-legacyPriority(b)||routeEndpoint(a).localeCompare(routeEndpoint(b))||a.id.localeCompare(b.id);
+}
+const inventoryLabels={
+ named:'Named inventory available',
+ missing:'Named inventory unavailable (providers.env missing)',
+ read_error:'Named inventory unavailable (providers.env unreadable)',
+ root_unavailable:'Installation unavailable',
+ collection_failed:'Host collection failed',
+ unknown:'Named inventory unavailable'
+};
+function renderInventoryCoverage(){
+ const coverage=snapshot.provider_inventory||[];
+ const text=$('provider-coverage');
+ text.hidden=coverage.length===0;
+ text.textContent=coverage.map(entry=>{
+  const place=entry.host+(entry.root===null||entry.root===undefined?'':' · installation '+entry.root);
+  const condition=inventoryLabels[entry.status]||inventoryLabels.unknown;
+  const workerCoverage=entry.workers_complete===false?' · worker collection incomplete':'';
+  return place+' · '+condition+(entry.stale?' · stale coverage':'')+workerCoverage;
+ }).join(' | ');
+}
 // Success-rate shading from the page theme: --bad at 0%, --warn at 50%, --good at 100%.
 function rateColor(rate){
  const r=Math.max(0,Math.min(1,rate));
@@ -111,28 +152,33 @@ function render(){if(!snapshot)return;
  $('workers-title').textContent='Active workers ('+active.length+')';
  $('retired-title').textContent='Retired workers ('+retired.length+')';
  $('retired-panel').hidden=!$('show-paused').checked;
-$('key-count').textContent=(snapshot.provider_keys||[]).length+' keys'+(snapshot.key_identity_unknown?' · '+snapshot.key_identity_unknown+' worker connections unidentified':'');
+$('key-count').textContent=(snapshot.provider_keys||[]).length+' routes'+(snapshot.key_identity_unknown?' · '+snapshot.key_identity_unknown+' worker connections unidentified':'');
+renderInventoryCoverage();
 const keyRows=[];
 routeNowCells.length=0;
 const renderedKeys=new Set();
 for(const family of ['gemini','claude','codex']){
  const priority=k=>Math.min(...k.names.filter(n=>n.toLowerCase().startsWith(family+' ')).map(n=>/ primary$/.test(n)?0:Number(n.match(/ backup (\d+)$/)?.[1]??999)),999);
- const keys=(snapshot.provider_keys||[]).filter(k=>k.families.includes(family)).sort((a,b)=>priority(a)-priority(b)||routeEndpoint(a).localeCompare(routeEndpoint(b))||a.id.localeCompare(b.id));if(!keys.length)continue;
- const heading=node('tr',undefined,'key-group');heading.dataset.family=family;const title=node('th',family[0].toUpperCase()+family.slice(1)+' · '+keys.length+' keys');title.colSpan=7;title.scope='colgroup';title.append(node('div',workerStatus(snapshot.workers.filter(w=>w.family===family),keys),'muted'));heading.append(title);keyRows.push(heading);
+ const keys=(snapshot.provider_keys||[]).filter(k=>k.families.includes(family)).sort((a,b)=>compareRoutes(a,b,priority));if(!keys.length)continue;
+ const heading=node('tr',undefined,'key-group');heading.dataset.family=family;const title=node('th',family[0].toUpperCase()+family.slice(1)+' · '+keys.length+' routes');title.colSpan=7;title.scope='colgroup';title.append(node('div',workerStatus(snapshot.workers.filter(w=>w.family===family),keys),'muted'));heading.append(title);keyRows.push(heading);
  for(const k of keys){
   if(renderedKeys.has(k.id))continue;
   renderedKeys.add(k.id);
   const tr=node('tr');
   tr.dataset.route=k.id;
-  const canonical=typeof k.display_name==='string'&&[...k.display_name].length<=100
-   &&k.display_name===k.display_name.toLowerCase()&&k.display_name===k.display_name.normalize('NFC')
-   &&!/[^\p{L}\p{Nd}_]/u.test(k.display_name)&&/^[a-z0-9]+(?:_[\p{L}\p{Nd}]+){2,}$/u.test(k.display_name)?k.display_name:null;
-  const name=cell(tr,canonical||(k.name_status==='conflict'?'Name conflict':'Name unavailable'),
+  const displayName=providerName(k);
+  const name=cell(tr,displayName||(k.name_status==='conflict'?'Name conflict':'Name unavailable'),
    (k.models.length?k.models.join(', '):k.families.join(', '))+' · '+k.hosts.join(', '));
-  name.title=canonical||'';
+  name.title=displayName?k.display_name:'';
   cell(tr,routeEndpoint(k));
   const status=cell(tr,'');
   status.append(node('span',keyLabels[k.status],'badge '+keyTones[k.status]));
+  if(namedRoute(k.id)){
+   const configuration=k.stale?'Inventory stale':k.available===false?'Configuration unavailable':
+    k.enabled===false&&k.status!=='disabled'?'Disabled in configuration':null;
+   if(configuration)status.append(node('small',configuration));
+   if(k.partial&&!k.stale)status.append(node('small','Partial inventory coverage'));
+  }
   const modelStatuses=Object.entries(k.model_status||{});
   for(const [model,task] of modelStatuses){
    const outcome=node('small',model+' · '+(keyLabels[task.status]||task.status)
@@ -164,9 +210,19 @@ function workerRow(w){const tr=node('tr');tr.dataset.id=w.id;tr.addEventListener
   note.append(node('span','retry overdue '+overdue+' min','badge '+(overdue>60?'down':'degraded')));
   h.append(note);
  }
- cell(tr,(w.problem||'Unknown').replaceAll('_',' '));const id=cell(tr,'');const b=node('button',w.handle||w.worker,'worker-link');b.title=w.run+'/'+w.worker;id.append(b,node('small',w.worker));cell(tr,w.model,w.host+' · route '+(w.route??'?'));tr.append(timeCell(w.last_response));cell(tr,why(w));return tr;}
+ cell(tr,(w.problem||'Unknown').replaceAll('_',' '));const id=cell(tr,'');const b=node('button',w.handle||w.worker,'worker-link');b.title=w.run+'/'+w.worker;id.append(b,node('small',w.worker));
+ const provider=namedRoute(w.provider_key_id)?.[2];
+ const route=cell(tr,w.model,w.host+' · route '+(w.route??'?')+(provider?' · '+providerLabel(provider):''));
+ if(provider)route.title=provider;
+ tr.append(timeCell(w.last_response));cell(tr,why(w));return tr;}
 $('workers').replaceChildren(...active.map(workerRow));$('retired-workers').replaceChildren(...retired.map(workerRow));$('empty').hidden=active.length!==0;if(selected&&$('detail').open)detail();}
-function detail(){const w=snapshot.workers.find(x=>x.id===selected);if(!w)return;const d=$('detail');const top=node('div',undefined,'detail-top'),title=node('div');const h=node('h2',w.handle||w.worker);h.id='detail-title';title.append(h,node('p',w.run+'/'+w.worker,'muted'));const close=node('button','Close','button');close.type='button';close.addEventListener('click',()=>d.close());top.append(title,close);d.replaceChildren(top,node('p',why(w),'muted'));
+function detail(){const w=snapshot.workers.find(x=>x.id===selected);if(!w)return;const d=$('detail');const top=node('div',undefined,'detail-top'),title=node('div');const h=node('h2',w.handle||w.worker);h.id='detail-title';title.append(h,node('p',w.run+'/'+w.worker,'muted'));
+const provider=namedRoute(w.provider_key_id)?.[2];
+if(provider){
+ const launch=node('p','Launch provider · '+providerLabel(provider),'muted');
+ launch.title=provider;title.append(launch);
+}
+const close=node('button','Close','button');close.type='button';close.addEventListener('click',()=>d.close());top.append(title,close);d.replaceChildren(top,node('p',why(w),'muted'));
 const freezeDue=w.foreground_command_progress?.freeze_due_at;
 if(w.foreground_command_progress?.state==='observed'&&freezeDue)d.append(node('p','One-hour freeze threshold · '+new Date(freezeDue*1000).toISOString()+' if the counter stays unchanged and verified','muted'));
 if(w.gemini_enabled?.length){
@@ -196,7 +252,11 @@ function ageUnavailableSnapshot(){
   else {w.health='transient_error';w.health_reason='Dashboard connection unavailable';}
   w.needs_attention=w.health==='needs_attention';
  }
- for(const k of snapshot.provider_keys||[])k.status='unknown';
+ for(const entry of snapshot.provider_inventory||[])entry.stale=true;
+ for(const k of snapshot.provider_keys||[]){
+  k.status='unknown';
+  if(namedRoute(k.id))k.stale=true;
+ }
  for(const f of snapshot.families||[])f.status='unknown';
 }
 async function load(){

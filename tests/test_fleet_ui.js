@@ -3,11 +3,29 @@ class El{constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.sty
 const elements={};let now=100000;
 let timer;
 const context={document:{getElementById:id=>elements[id]??=new El(id),createElement:tag=>new El(tag),documentElement:new El('html')},localStorage:{getItem:()=>null,setItem(){}},setInterval(){},setTimeout(callback,delay){timer={callback,delay};},clearTimeout(){timer=undefined;},fetch:()=>new Promise(()=>{}),Date:class extends Date{static now(){return now*1000;}}};
-vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[2]||'dashboard/app.js','utf8'),context);
+const renderSnapshot=process.argv[2]==='--snapshot';
+const appPath=(renderSnapshot?process.argv[3]:process.argv[2])||'dashboard/app.js';
+vm.createContext(context);vm.runInContext(fs.readFileSync(appPath,'utf8'),context);
+function render(){vm.runInContext('snapshot=data;render()',context);}
+if(renderSnapshot){
+ context.data=JSON.parse(fs.readFileSync(0,'utf8'));
+ now=context.data.now;
+ render();
+ const routes=elements.keys.children.filter(row=>row.dataset.route).map(row=>({
+  id:row.dataset.route,
+  name:row.children[0].textContent,
+  endpoint:row.children[1].textContent,
+  status:row.children[2].children[0].textContent,
+  workers:Number(row.children[4].textContent),
+  now:row.children[6].children[0].textContent,
+  text:row.text
+ }));
+ fs.writeFileSync(1,JSON.stringify({routes,coverage:elements['provider-coverage'].text,activeWorkers:elements.workers.children.length})+'\n');
+ process.exit(0);
+}
 const workers=[];for(const family of ['gemini','claude','codex'])for(const [i,health]of ['working','transient_error','needs_attention','intentional'].entries())workers.push({id:family+i,health,state:i===1?'blocked':i===3?'paused':'running',health_reason:'Reason '+i,needs_attention:i===2,attention_known:true,attention_due_at:i===2?100000:100001,host:'test-host-6',family,model:family,worker:family+i,run:'run',problem:'test',last_response:i===2?78400:78401,error:{category:'infra_transient'}});
 const workerSnapshot={now,hosts:[{host:'test-host-6'}],workers,provider_keys:[],families:['gemini','claude','codex'].map(family=>({family,status:'responding',last_response:99999}))};
 context.data=workerSnapshot;
-function render(){vm.runInContext('snapshot=data;render()',context);}
 function verify(expectedActive,expectedRetired){
  const rows=elements.workers.children;assert.equal(rows.length,expectedActive);
  assert.equal(elements['retired-workers'].children.length,expectedRetired);
@@ -124,6 +142,65 @@ verifyCommandProgress({state:'frozen',step:11,at:100000,freeze_due_at:103600},
 vm.runInContext('ageUnavailableSnapshot();render();detail()',context);
 assert.match(dialog.text,/Foreground command progress unknown/);
 assert.doesNotMatch(dialog.text,/frozen at step/);
+
+const namedKey=(name,endpoint,order,enabled,overrides={})=>({
+ ...key,id:'named:gemini:'+name,display_name:name,endpoint,order,enabled,
+ available:true,workers:0,status:enabled?'untried':'disabled',...overrides
+});
+const namedRoutes=[
+ namedKey('RightCode_b','right-b.example',null,false),
+ namedKey('4Router','a-router.example',2,true),
+ namedKey('UK_Ikun','z-relay.example',0,true,{workers:1,status:'working',latest_outcome:outcome('working',15)}),
+ namedKey('RightCode_a','right-a.example',null,false),
+ namedKey('HAPI','b-relay.example',1,true,{partial:true}),
+ {...key,id:'legacy-claude',display_name:'fixture_legacy_claude',names:['Claude primary'],families:['claude'],status:'unknown'},
+ namedKey('HAPI','code-relay.example',0,true,{id:'named:codex:HAPI',families:['codex']})
+];
+context.data={
+ now,hosts:[{host:'worker-b',sampled_at:now,error:'missing_root'}],
+ workers:[{id:'named-worker',state:'running',health:'working',health_reason:'Recent model response',
+  worker:'gemini_1',run:'fixture-run',model,host:'worker-b',family:'gemini',route:2,
+  sampled_at:now,provider_key_id:'named:gemini:UK_Ikun',
+  gpu:[],history:[],observed_hours:1,stalled_hours:0,gpu_hours:0,disk_bytes:null}],
+ provider_keys:namedRoutes,
+ provider_inventory:[
+  {host:'worker-b',root:1,status:'named',stale:false,workers_complete:true},
+  {host:'worker-b',root:2,status:'missing',stale:false,workers_complete:true},
+  {host:'worker-b',root:3,status:'read_error',stale:true,workers_complete:true},
+  {host:'worker-b',root:4,status:'root_unavailable',stale:false,workers_complete:false}
+ ]
+};
+const renderedRouteNames=()=>elements.keys.children.filter(row=>row.dataset.route).map(row=>row.children[0].textContent);
+render();
+assert.deepEqual(renderedRouteNames(),['UK Ikun','HAPI','4Router','RightCode b','RightCode a','fixture_legacy_claude','HAPI']);
+assert.equal(keyRow('named:gemini:UK_Ikun').children[0].title,'UK_Ikun');
+assert.equal(keyRow('named:gemini:4Router').children[4].textContent,0);
+assert.equal(nowBadge('named:gemini:4Router').text,'Unknown');
+assert.equal(nowBadge('named:gemini:UK_Ikun').text,'Working');
+for(const name of ['RightCode_a','RightCode_b'])assert.equal(nowBadge('named:gemini:'+name).text,'Disabled');
+assert.match(keyRow('named:gemini:HAPI').text,/Partial inventory coverage/);
+assert.match(elements.keys.children[0].text,/1 worker running · 1 worker on UK Ikun/);
+assert.equal(elements.workers.children[0].children[0].children[0].text,'Working');
+assert.match(elements.workers.children[0].text,/route 2 · UK Ikun/);
+context.data.workers[0].provider_key_id='named:gemini:prior_route';
+vm.runInContext('selected="named-worker";detail()',context);
+assert.match(elements.detail.text,/Launch provider · prior route/);
+context.data.workers[0].provider_key_id='named:gemini:UK_Ikun';
+assert.match(elements['provider-coverage'].text,/installation 1 · Named inventory available/);
+assert.match(elements['provider-coverage'].text,/installation 2 · Named inventory unavailable \(providers.env missing\)/);
+assert.match(elements['provider-coverage'].text,/installation 3 · Named inventory unavailable \(providers.env unreadable\) · stale coverage/);
+assert.match(elements['provider-coverage'].text,/installation 4 · Installation unavailable · worker collection incomplete/);
+namedRoutes.find(route=>route.id==='named:gemini:4Router').order=0;
+namedRoutes.find(route=>route.id==='named:gemini:UK_Ikun').order=2;
+namedRoutes.push(namedKey('Incomplete',null,0,null,{available:false,status:'unknown'}));
+render();
+assert.deepEqual(renderedRouteNames().slice(0,6),['4Router','HAPI','UK Ikun','Incomplete','RightCode b','RightCode a']);
+assert.match(keyRow('named:gemini:Incomplete').text,/Configuration unavailable/);
+vm.runInContext('ageUnavailableSnapshot();render()',context);
+assert.match(elements['provider-coverage'].text,/installation 1 · Named inventory available · stale coverage/);
+assert.match(keyRow('named:gemini:4Router').text,/Inventory stale/);
+assert.equal(elements.workers.children.length,1);
+console.log('Named route ordering, idle and disabled entries, and mixed inventory coverage render.');
 
 async function verifyRouteExpiry(){
  const serverNow=20125.125;

@@ -6,18 +6,28 @@ import json
 import math
 from pathlib import Path
 import re
+import stat
 import time
 import unicodedata
+from urllib.parse import urlsplit
 
 STATES={'running','retrying','blocked','paused','stopped','continuing','starting','sleeping','not_started','unknown'}
 ERRORS={'provider_unavailable','model_refusal','session_unavailable','infra_transient','local_launch_error','route_selection_conflict','session_adoption_failed','worker_control_failed','provider_session_conflict'}
+PROVIDER_FAMILIES=('gemini','claude','codex')
+PROVIDER_NAME=re.compile(r'[A-Za-z0-9_]{1,40}')
+PROVIDER_DEFINITION=re.compile(r'(GEMINI|CLAUDE|CODEX)_([A-Za-z0-9_]{1,40})_(?:API_KEY|BASE_URL)')
+PROVIDER_FILE_LIMIT=1024*1024
 
 
-def read(path):
+def read(path,*,strict=False):
  try:
-  if path.stat().st_size>8*1024*1024:return {}
-  value=json.loads(path.read_text());return value if isinstance(value,dict) else {}
- except (OSError,ValueError):return {}
+  if path.stat().st_size>8*1024*1024:raise ValueError('JSON metadata is too large')
+  value=json.loads(path.read_text())
+  if not isinstance(value,dict):raise ValueError('Expected JSON metadata object')
+  return value
+ except (OSError,ValueError,RecursionError):
+  if strict:raise
+  return {}
 
 
 def label(value):return value if isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9_.:/@+-]{1,160}',value) else None
@@ -82,7 +92,6 @@ def process_provider_environment(pid,token):
 
 
 def safe_endpoint(value):
- from urllib.parse import urlsplit
  try:
   p=urlsplit(value)
   if p.scheme not in ('https','http') or not p.hostname:return None
@@ -93,6 +102,94 @@ def safe_endpoint(value):
   path=p.path if p.path in ('','/','/v1','/v1/','/v1beta','/v1beta/','/api','/api/','/anthropic','/anthropic/') else ''
   return p.scheme+'://'+host+(':'+str(p.port) if p.port else '')+path.rstrip('/')
  except (TypeError,ValueError):return None
+
+
+def provider_hostname(value):
+ """Extract hostname only from an HTTP(S) provider address."""
+ if not value.startswith(('http://','https://')):
+  return None
+ try:
+  hostname=urlsplit(value).hostname
+  if hostname and re.fullmatch(r'[A-Za-z0-9.:-]{1,253}',hostname):
+   return hostname
+ except ValueError:
+  pass
+ return None
+
+
+def provider_file_settings(text):
+ """Match launcher providers.env parsing while running as a standalone collector."""
+ settings={}
+ for line in text.splitlines():
+  line=line.strip()
+  if not line or line.startswith('#') or '=' not in line:
+   continue
+  key,_,value=line.partition('=')
+  value=value.strip()
+  if len(value)>1 and value[0]==value[-1] and value[0] in "\"'":
+   value=value[1:-1]
+  settings[key.strip()]=value
+ return settings
+
+
+def named_provider_id(family,name):
+ if family in PROVIDER_FAMILIES and isinstance(name,str) and PROVIDER_NAME.fullmatch(name):
+  return f'named:{family}:{name}'
+ return None
+
+
+def named_provider_inventory(root):
+ try:
+  if not root.is_dir():
+   return 'root_unavailable',[]
+ except OSError:
+  return 'root_unavailable',[]
+
+ path=root/'providers.env'
+ try:
+  info=path.stat()
+ except FileNotFoundError:
+  # A dangling link is a read failure, so it cannot activate the legacy fallback.
+  try:
+   return ('read_error' if path.is_symlink() else 'missing'),[]
+  except OSError:
+   return 'read_error',[]
+ except OSError:
+  return 'read_error',[]
+ if not stat.S_ISREG(info.st_mode) or info.st_size>PROVIDER_FILE_LIMIT:
+  return 'read_error',[]
+ try:
+  with path.open('rb') as stream:
+   raw=stream.read(PROVIDER_FILE_LIMIT+1)
+  if len(raw)>PROVIDER_FILE_LIMIT:
+   return 'read_error',[]
+  settings=provider_file_settings(raw.decode('utf-8'))
+ except (OSError,UnicodeError):
+  return 'read_error',[]
+
+ definitions={family:{} for family in PROVIDER_FAMILIES}
+ for key in settings:
+  if match:=PROVIDER_DEFINITION.fullmatch(key):
+   family,name=match.groups()
+   definitions[family.lower()][name]=None
+
+ inventory=[]
+ for family in PROVIDER_FAMILIES:
+  prefix=family.upper()+'_'
+  listed={}
+  for part in settings.get(prefix+'PROVIDERS','').split(','):
+   name=part.strip()
+   if PROVIDER_NAME.fullmatch(name):
+    listed.setdefault(name,None)
+  order={name:i for i,name in enumerate(listed)}
+  for name in listed|definitions[family]:
+   endpoint=provider_hostname(settings.get(prefix+name+'_BASE_URL','').strip())
+   available=bool(endpoint and settings.get(prefix+name+'_API_KEY','').strip())
+   if available or name in order:
+    inventory.append({'id':named_provider_id(family,name),'name':name,'family':family,
+                      'endpoint':endpoint,'available':available,
+                      'enabled':name in order if available else None,'order':order.get(name)})
+ return 'named',inventory
 
 
 def key_metadata(key,endpoint,family,index,source):
@@ -130,23 +227,26 @@ def validate_profile_env_paths(paths):
  return tuple(paths)
 
 
-def profile_environment(root,paths=None):
+def profile_environment(root,paths=None,failures=None):
  """Read literal rStation-purpose assignments; never execute or source shell code."""
  if paths is None:paths=('.env','.internal/provider.env')
- return read_profile_environment(
-  Path(root)/(Path(path).expanduser() if path=='~' or path.startswith('~/') else Path(path))
-  for path in paths
- )
+ paths=(Path(root)/(Path(path).expanduser() if path=='~' or path.startswith('~/') else Path(path))
+        for path in paths)
+ return read_profile_environment(paths,failures=failures) if failures is not None else read_profile_environment(paths)
 
 
-def read_profile_environment(paths):
+def read_profile_environment(paths,*,failures=None):
  import shlex
  result={}
  for path in paths:
   try:
-   if path.stat().st_size>1024*1024:continue
+   if path.stat().st_size>1024*1024:raise ValueError('Legacy profile is too large')
    lines=path.read_text().splitlines()
-  except OSError:continue
+  except FileNotFoundError:
+   continue
+  except (OSError,ValueError):
+   if failures is not None:failures.append('profile_unavailable')
+   continue
   for line in lines:
    match=re.match(r'\s*(?:export\s+)?((?:RSTATION_WORKER_)?(?:CODEX|CLAUDE|GEMINI)_(?:BACKUP_)?(?:API_KEY|BASE_URL|HTTP_PROXY|HTTPS_PROXY))=(.*)$',line)
    if not match:continue
@@ -840,38 +940,63 @@ def rotation_observation(rotation):
 
 
 def collect(roots,host,profile_env_paths=None):
- now=time.time();rows=[];failures=[];inventory={};host_enabled=set()
+ now=time.time();rows=[];failures=[];inventory=[];coverage=[];host_enabled=set()
  for root in roots:
-  root=Path(root);data=root/'agent_data';profile_env=profile_environment(root,profile_env_paths)
-  policy=read(root/'gemini-routing.json')
-  allowed=policy.get('enabled')
-  if isinstance(allowed,list):host_enabled.update(k for k in allowed if isinstance(k,str) and re.fullmatch('[0-9a-f]{64}',k))
-  key_labels=read(root/'.provider-labels.json').get('labels',{})
-  if policy.get('include_installation_profile') and isinstance(allowed,list):
-   for i,route in enumerate(configured_pool(read_profile_environment((root/'.env',)),'gemini')):
-    key=key_metadata(route['api_key'],route['base_url'],'gemini',i,'installation routing profile')
-    if not key or key['id'] not in allowed:continue
-    key['enabled']=True
-    canonical=canonical_key_name(key_labels.get(key['id'])) if isinstance(key_labels,dict) else None
-    if canonical:key['label']=canonical
-    inventory[(key['id'],key['name'])]=key
-  if not data.is_dir():failures.append('missing_root');continue
-  for config_path in sorted(data.glob('*/run.json')):
-   run=config_path.parent;config=read(config_path);ctl=read(run/'controller.json')
-   if not isinstance(config.get('workers'),list):continue
-   controller_env=process_provider_environment(ctl.get('pid'),ctl.get('token'))
+  root=Path(root);installation=str(root)
+  root_id=hashlib.sha256(installation.encode()).hexdigest()[:20]
+  inventory_status,named_keys=named_provider_inventory(root)
+  legacy=inventory_status=='missing'
+  legacy_keys={}
+  profile_failures=[]
+  if legacy:
+   profile_env=profile_environment(root,profile_env_paths,profile_failures)
+   policy=read(root/'gemini-routing.json')
+   allowed=policy.get('enabled')
+   if isinstance(allowed,list):host_enabled.update(k for k in allowed if isinstance(k,str) and re.fullmatch('[0-9a-f]{64}',k))
+   key_labels=read(root/'.provider-labels.json').get('labels',{})
+   if policy.get('include_installation_profile') and isinstance(allowed,list):
+    installation_env=read_profile_environment((root/'.env',),failures=profile_failures)
+    for i,route in enumerate(configured_pool(installation_env,'gemini')):
+     key=key_metadata(route['api_key'],route['base_url'],'gemini',i,'installation routing profile')
+     if not key or key['id'] not in allowed:continue
+     key['enabled']=True
+     canonical=canonical_key_name(key_labels.get(key['id'])) if isinstance(key_labels,dict) else None
+     if canonical:key['label']=canonical
+     legacy_keys[(key['id'],key['name'])]=key
+  try:
+   configs=sorted(run/'run.json' for run in (root/'agent_data').iterdir())
+   workers_complete=not profile_failures
+  except OSError:
+   configs=[]
+   workers_complete=False
+   failures.append('missing_root')
+  for config_path in configs:
+   try:
+    config=read(config_path,strict=True)
+   except (FileNotFoundError,NotADirectoryError):
+    continue
+   except (OSError,ValueError,RecursionError):
+    workers_complete=False
+    continue
+   if not isinstance(config.get('workers'),list):
+    workers_complete=False
+    continue
+   run=config_path.parent;ctl=read(run/'controller.json')
+   controller_env=process_provider_environment(ctl.get('pid'),ctl.get('token')) if legacy else {}
    for worker in config['workers']:
     if not isinstance(worker,dict) or not label(worker.get('name')) or Path(worker['name']).name!=worker['name']:continue
     name=worker['name'];work=run/name;runtime=work/'.runtime';state=read(runtime/'state.json')
     effective={**worker,**state.get('worker_control',{}).get('settings',{})}
-    keys,selected_key=worker_key_inventory(run,worker,state,controller_env,profile_env)
-    for key in keys:
-     title=key_labels.get(key['id']) if isinstance(key_labels,dict) else None
-     canonical=canonical_key_name(title)
-     if canonical:key['label']=canonical
-     if key['family']=='gemini' and isinstance(allowed,list):
-      key['enabled']=key['id'] in allowed
-     inventory[(key['id'],key['name'])]=key
+    selected_key=None
+    if legacy:
+     keys,selected_key=worker_key_inventory(run,worker,state,controller_env,profile_env)
+     for key in keys:
+      title=key_labels.get(key['id']) if isinstance(key_labels,dict) else None
+      canonical=canonical_key_name(title)
+      if canonical:key['label']=canonical
+      if key['family']=='gemini' and isinstance(allowed,list):
+       key['enabled']=key['id'] in allowed
+      legacy_keys[(key['id'],key['name'])]=key
     held=[];job_live=False
     for path in (runtime/'gpu-jobs').glob('*.json'):
      job=read(path)
@@ -905,7 +1030,7 @@ def collect(roots,host,profile_env_paths=None):
      account=read(work/name_file);handle=label(account.get('handle') or account.get('agent_handle') or account.get('agent_name'))
      if handle:break
     row={'id':hashlib.sha256((host+str(root)+str(run.name)+name).encode()).hexdigest()[:20],
-         'host':host,'installation':str(root),'run':label(run.name),'worker':name,'problem':label(config.get('problem')),
+         'host':host,'installation':installation,'root_id':root_id,'run':label(run.name),'worker':name,'problem':label(config.get('problem')),
          'role':'supervisor' if config.get('role')=='supervisor' else 'researcher','model':label(effective.get('model')),
          'family':worker.get('kind') if worker.get('kind') in ('codex','claude','gemini') else 'unknown',
          'route':(state['route_index']+1) if type(state.get('route_index'))==int else None,
@@ -925,7 +1050,8 @@ def collect(roots,host,profile_env_paths=None):
          'provider_revision':number(state.get('providers',{}).get('revision')),
          'handle':handle,'sampled_at':now,'error':error(state),
          'last_platform_receipt':None,'last_interaction':None,'provider_key_id':selected_key['id'] if selected_key else None,
-         'provider_key_source':selected_key['source'] if selected_key else None}
+         'provider_key_source':selected_key['source'] if selected_key else None,
+         'provider_inventory_status':inventory_status}
     if native_terminal_refusal(runtime,state,worker.get('kind'),now):
      row['error']={'category':'model_refusal','http_status':None}
      row['native_provider_retry']=None
@@ -938,13 +1064,21 @@ def collect(roots,host,profile_env_paths=None):
      if state.get('blocked_reason') in ('gemini_context_limit','gemini_compaction_failed'):
       row['gemini_compaction_block']=state['blocked_reason']
      row['gemini_tool_observation']=tools
+    if not legacy:
+     # route_current describes the next launch. Only the launch record attributes this one.
+     ident=named_provider_id(kind,state.get('launch_route_id'))
+     row['provider_key_id']=ident
+     row['provider_key_source']='named launch record' if ident else None
     rows.append(row)
+  inventory.extend(dict(key,root_id=root_id) for key in (legacy_keys.values() if legacy else named_keys))
+  coverage.append({'root_id':root_id,'status':inventory_status,'workers_complete':workers_complete})
  # Historical roots can contribute key labels even when all of their runs are retired.
  # Apply the current host policy to those identities without treating a retired configuration as enabled.
- for key in inventory.values():
+ for key in inventory:
   if host_enabled and key['family']=='gemini' and 'enabled' not in key:
    key['enabled']=key['id'] in host_enabled
- return {'host':host,'sampled_at':now,'workers':rows,'errors':failures,'provider_keys':list(inventory.values())}
+ return {'host':host,'sampled_at':now,'workers':rows,'errors':failures,'provider_keys':inventory,
+         'provider_inventory':coverage}
 
 
 def profile_env_paths_argument(value):

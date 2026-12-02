@@ -39,3 +39,10 @@ def test_checker_reads_staged_paths_and_contents_without_disclosing_matches(tmp_
     assert result.returncode == 1
     assert 'deployment-only path: 1 tracked entries' in result.stderr
     assert marker not in result.stderr
+
+    (tmp_path / 'providers.env').write_text('GEMINI_Example_API_KEY=dummy-value\n')
+    git('add', '-f', 'providers.env')
+    result = check()
+    assert result.returncode == 1
+    assert 'deployment-only path: 2 tracked entries' in result.stderr
+    assert 'dummy-value' not in result.stderr

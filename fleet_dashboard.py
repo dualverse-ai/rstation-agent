@@ -177,6 +177,8 @@ def gemini_key_evidence(key_id,rows,now):
  for row in rows:
   if row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=300:
    continue
+  if row.get('provider_inventory_status') not in (None,'missing'):
+   continue
   if key_id not in row.get('gemini_enabled',[]):
    continue
   if row.get('model'):
@@ -242,13 +244,16 @@ def provider_attempts(rows,now):
   if row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=HOST_FRESH_SECONDS:
    continue
   worker,family,model,key=(row.get(field) for field in ('id','family','model','provider_key_id'))
-  started=number(row.get('gemini_attempt_started')) or number(row.get('started_at'))
+  legacy=row.get('provider_inventory_status') in (None,'missing')
+  started=number(row.get('started_at'))
+  if legacy:
+   started=number(row.get('gemini_attempt_started')) or started
   progress={at for field in ('last_response','last_tool') if (at:=number(row.get(field))) and
             started and started<=at<=now and now-at<=KEY_RETENTION_SECONDS}
   if key and model:
    for at in sorted(progress):
     yield key,family,model,worker,dict(status='working',at=at)
-  observations=row.get('gemini_model_observations',{})
+  observations=row.get('gemini_model_observations',{}) if legacy else {}
   for observed_model,items in observations.items():
    for ident,item in items.items():
     at=number(item.get('at'))
@@ -301,6 +306,28 @@ def route_activity(now,history):
  return recent_successes,recent_attempts,counts,latest
 
 
+def named_inventory_summary(entries):
+ """Merge each family/name across roots using covered definitions first."""
+ fresh=[entry for entry in entries if entry[2]]
+ enabled=any(info.get('enabled') is True for _,_,_,info in fresh)
+ disabled=len(fresh)==len(entries) and all(info.get('enabled') is False for _,_,_,info in fresh)
+ applicable=[entry for entry in fresh if not enabled or entry[3].get('enabled') is True]
+ order=min((info['order'] for _,_,_,info in applicable or entries if type(info.get('order')) is int),default=None)
+ # A stable host/root tie-break picks one address even if deployments differ.
+ _,_,_,preferred=min(entries,key=lambda entry:(
+     not entry[2],entry[3].get('enabled') is not True,
+     entry[3].get('endpoint') is None,
+     entry[3].get('order') if entry[3].get('order') is not None else float('inf'),
+     entry[0],entry[1]))
+ return {
+     'enabled':True if enabled else False if disabled else None,
+     'available':any(info.get('available') is True for _,_,_,info in fresh) if fresh else None,
+     'stale':not fresh,'partial':0<len(fresh)<len(entries),
+     'order':order,'endpoint':preferred.get('endpoint'),
+     'display_name':preferred['name'],'name_status':'named',
+ }
+
+
 class Store:
  def __init__(self,path):
   self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -311,6 +338,7 @@ CREATE TABLE IF NOT EXISTS current(worker TEXT PRIMARY KEY,body TEXT);
 CREATE TABLE IF NOT EXISTS hosts(host TEXT PRIMARY KEY,at REAL,error TEXT);
 CREATE TABLE IF NOT EXISTS profiles(handle TEXT PRIMARY KEY,at REAL,body TEXT);
 CREATE TABLE IF NOT EXISTS key_inventory(host TEXT,key_id TEXT,name TEXT,at REAL,body TEXT,PRIMARY KEY(host,key_id,name));
+CREATE TABLE IF NOT EXISTS root_inventory(host TEXT,root_id TEXT,position INTEGER,at REAL,status TEXT,workers_complete INTEGER,body TEXT,PRIMARY KEY(host,root_id));
 CREATE TABLE IF NOT EXISTS key_samples(host TEXT,key_id TEXT,at REAL,status TEXT,response REAL,PRIMARY KEY(host,key_id,at));
 CREATE TABLE IF NOT EXISTS key_attempts(key_id TEXT,family TEXT,model TEXT,worker TEXT,at REAL,status TEXT,attempted_at REAL,http_status INTEGER,PRIMARY KEY(key_id,family,model,worker,at,status));
 CREATE INDEX IF NOT EXISTS key_samples_at ON key_samples(at);
@@ -323,6 +351,47 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
   try:
    with con:yield con
   finally:con.close()
+ def record_inventory(self,con,snapshot):
+  host,now=snapshot['host'],snapshot['sampled_at']
+  keys=snapshot.get('provider_keys',[])
+  if 'provider_inventory' not in snapshot:
+   if 'provider_keys' in snapshot and not snapshot.get('errors'):
+    con.execute('DELETE FROM key_inventory WHERE host=?',(host,))
+   con.executemany('INSERT OR REPLACE INTO key_inventory VALUES(?,?,?,?,?)',
+                   ((host,key['id'],key['name'],now,json.dumps(key)) for key in keys))
+   return keys
+
+  roots=snapshot['provider_inventory']
+  by_root={}
+  for key in keys:
+   by_root.setdefault(key['root_id'],[]).append(key)
+  previous=dict(con.execute('SELECT root_id,body FROM root_inventory WHERE host=?',(host,)))
+  current={root['root_id'] for root in roots}
+  con.executemany('DELETE FROM root_inventory WHERE host=? AND root_id=?',
+                  ((host,root_id) for root_id in previous.keys()-current))
+  # Older host-wide rows have no installation attribution. Retain them only
+  # while coverage is incomplete and no named inventory can supersede them.
+  if any(root['status']=='named' for root in roots) or all(
+      root['status']=='missing' and root.get('workers_complete',True) for root in roots):
+   con.execute('DELETE FROM key_inventory WHERE host=?',(host,))
+  observed=[]
+  for position,root in enumerate(roots,1):
+   root_id,status=root['root_id'],root['status']
+   workers_complete=root.get('workers_complete',status!='root_unavailable')
+   entries={}
+   if status!='named' and not (status=='missing' and workers_complete):
+    for at,info in json.loads(previous.get(root_id,'[]')):
+     if status!='missing' or not info['id'].startswith('named:'):
+      entries[info['id'],info['name']]=at,info
+   if status in ('named','missing'):
+    root_keys=by_root.get(root_id,[])
+    for key in root_keys:
+     entries[key['id'],key['name']]=now,key
+    observed.extend(root_keys)
+   con.execute('INSERT OR REPLACE INTO root_inventory VALUES(?,?,?,?,?,?,?)',
+               (host,root_id,position,now,status,workers_complete,json.dumps(list(entries.values()))))
+  return observed
+
  def record(self,snapshot):
   now=snapshot['sampled_at']
   with self.connect() as con:
@@ -352,12 +421,8 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
     state,reason=health(row,now);row=dict(row,health=state,health_reason=reason)
     con.execute('INSERT OR REPLACE INTO current VALUES(?,?)',(row['id'],json.dumps(row)))
     con.execute('INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?,?)',(row['id'],now,state,row.get('last_response'),row.get('last_tool'),len(row.get('gpu',[]))))
-   if 'provider_keys' in snapshot and not snapshot.get('errors'):
-    con.execute('DELETE FROM key_inventory WHERE host=?',(snapshot['host'],))
-   for key in snapshot.get('provider_keys',[]):
-    con.execute('INSERT OR REPLACE INTO key_inventory VALUES(?,?,?,?,?)',(snapshot['host'],key['id'],key['name'],now,json.dumps(key)))
    policies={}
-   for key in snapshot.get('provider_keys',[]):
+   for key in self.record_inventory(con,snapshot):
     policies.setdefault(key['id'],set()).add(key.get('enabled'))
    current_models={(row.get('id'),row.get('family'),row.get('model')) for row in observed_rows}
    con.executemany('INSERT OR IGNORE INTO key_attempts VALUES(?,?,?,?,?,?,?,?)',
@@ -388,7 +453,9 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    rows=[json.loads(x[0]) for x in con.execute('SELECT body FROM current')]
    hosts=[{'host':h,'sampled_at':at,'error':error,'stale':now-at>300} for h,at,error in con.execute('SELECT * FROM hosts')]
    profiles={h:(at,json.loads(body)) for h,at,body in con.execute('SELECT * FROM profiles')}
-   inventory=list(con.execute('SELECT host,key_id,name,at,body FROM key_inventory'))
+   inventory=[(host,None,at,True,json.loads(body))
+              for host,at,body in con.execute('SELECT host,at,body FROM key_inventory ORDER BY host,key_id,name')]
+   root_inventory=list(con.execute('SELECT * FROM root_inventory ORDER BY host,position'))
    key_responses=dict(con.execute('SELECT key_id,MAX(response) FROM key_samples GROUP BY key_id'))
    key_samples=list(con.execute('SELECT key_id,at,status FROM key_samples WHERE at>=? ORDER BY at',(now-5400,)))
    attempts=self.key_attempts(con,now)
@@ -397,6 +464,22 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
     samples.setdefault(worker,[]).append((at,state,response,tool,gpus))
   counts={k:0 for k in ORDER};providers={}
   failed_hosts={h['host'] for h in hosts if h['error']=='collection_failed'}
+  coverage=[]
+  covered_roots={}
+  scoped_hosts=set()
+  for host,root_id,position,at,status,workers_complete,body in root_inventory:
+   stale=host in failed_hosts or not 0<=now-at<=HOST_FRESH_SECONDS
+   coverage.append(dict(host=host,root=position,status=status,stale=stale,workers_complete=bool(workers_complete)))
+   if not stale and status!='root_unavailable':covered_roots[host,root_id]=at
+   scoped_hosts.add(host)
+   fresh=not stale and status in ('named','missing')
+   inventory.extend((host,position,inventory_at,fresh and inventory_at==at,info)
+                    for inventory_at,info in json.loads(body))
+  for host in hosts:
+   if host['host'] not in scoped_hosts:
+    coverage.append(dict(host=host['host'],root=None,status='collection_failed' if host['host'] in failed_hosts else 'unknown',
+                         stale=host['stale'] or host['host'] in failed_hosts,workers_complete=None))
+  coverage.sort(key=lambda root:(root['host'],root['root'] or 0))
   for row in rows:
    row.pop('job_progress_samples',None)
    row.pop('foreground_command',None)
@@ -435,37 +518,54 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    if row.get('error',{}).get('category') and row['state'] in ('blocked','retrying'):
     p['last_error']=row['error']
   keys={}
-  for host,ident,name,at,body in inventory:
-   info=json.loads(body)
-   k=keys.setdefault(ident,{'id':ident,'names':set(),'labels':set(),'endpoint':info['endpoint'],'hosts':set(),'families':set(),'policy':set(),'sampled_at':0})
-   k['policy'].add(info.get('enabled'))
-   k['names'].add(name)
+  fresh_keys=set()
+  named={}
+  for host,position,at,fresh,info in inventory:
+   if position is None and host in scoped_hosts:fresh=False
+   ident=info['id']
+   k=keys.setdefault(ident,{'id':ident,'names':set(),'labels':set(),'endpoint':info.get('endpoint'),'hosts':set(),'families':set(),'policy':set(),'sampled_at':0})
+   if ident.startswith('named:'):
+    named.setdefault(ident,[]).append((host,position,fresh,info))
+   if fresh:
+    k['policy'].add(info.get('enabled'))
+    fresh_keys.add(ident)
+   k['names'].add(info['name'])
    canonical=canonical_key_name(info.get('label'))
    if canonical:k['labels'].add(canonical)
    k['hosts'].add(host);k['families'].add(info['family']);k['sampled_at']=max(k['sampled_at'],at)
+  observed_rows=[row for row in rows if row['host'] not in scoped_hosts or
+                 covered_roots.get((row['host'],row.get('root_id')))==row['sampled_at']]
   # Installation profiles may supply an authorized backup missing from a worker's legacy key inventory.
-  for row in rows:
+  for row in observed_rows:
    if row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=300:continue
+   if row.get('provider_inventory_status') not in (None,'missing'):continue
    ident=row.get('provider_key_id')
    if ident and len(ident)==64 and row['host'] not in failed_hosts:
     key=keys.setdefault(ident,{'id':ident,'names':set(),'labels':set(),'endpoint':None,'hosts':set(),
                               'families':set(),'policy':set(),'sampled_at':0})
     key['hosts'].add(row['host']);key['families'].add(row['family'])
+    fresh_keys.add(ident)
     if key['endpoint'] is None:key['sampled_at']=max(key['sampled_at'],row['sampled_at'])
    for ident in row.get('gemini_enabled',[]):
     if ident in keys:
      keys[ident]['hosts'].add(row['host'])
      keys[ident]['policy'].add(True)
+     fresh_keys.add(ident)
   for ident,k in keys.items():
    flags=k.pop('policy')
    enabled=True if True in flags else False if False in flags else None
-   k.update(key_observation(ident,rows,now,enabled));k['names']=sorted(k['names']);k['labels']=sorted(k['labels']);k['hosts']=sorted(k['hosts']);k['families']=sorted(k['families']);k['history']=[None]*18
-   k['enabled']=enabled
-   k['recent_successes'],k['recent_attempts'],k['history_counts'],k['latest_outcome']=route_activity(now,attempts.get(ident,()))
+   k['labels']=sorted(k['labels'])
    k['display_name']=k['labels'][0] if len(k['labels'])==1 else None
    k['name_status']='named' if len(k['labels'])==1 else 'conflict' if k['labels'] else 'missing'
+   k['enabled']=enabled
+   if ident in named:k.update(named_inventory_summary(named[ident]))
+   k.update(key_observation(ident,observed_rows,now,k['enabled']));k['names']=sorted(k['names']);k['hosts']=sorted(k['hosts']);k['families']=sorted(k['families']);k['history']=[None]*18
+   k['recent_successes'],k['recent_attempts'],k['history_counts'],k['latest_outcome']=route_activity(now,attempts.get(ident,()))
    k['last_response']=max(k['last_response'] or 0,key_responses.get(ident) or 0) or None
-   if now-k['sampled_at']>300:k['status']='unknown'
+   if ident in named:
+    if k['status']=='unknown' and k['available'] and k['last_response'] and 0<=now-k['last_response']<=600:
+     k['status']='working'
+   elif ident not in fresh_keys or now-k['sampled_at']>300:k['status']='unknown'
    elif k['status']=='unknown' and k['last_response'] and 0<=now-k['last_response']<=600:k['status']='working'
   priority={'unknown':0,'disabled':0,'untried':0,'attempting':1,'interrupted':1,'last_success':1,'working':2,'mixed':3,'errors':4}
   for ident,at,status in key_samples:
@@ -474,9 +574,16 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    if 0<=index<18:
     old=keys[ident]['history'][index]
     if old is None or priority[status]>priority[old]:keys[ident]['history'][index]=status
-  key_rows=sorted(keys.values(),key=lambda k:({'errors':0,'mixed':1,'interrupted':2,'working':3,'last_success':4,'attempting':4,'untried':5,'unknown':6,'disabled':7}[k['status']],k['endpoint'] or '',k['names']))
+  def key_order(key):
+   if key['id'] in named:
+    group=0 if key['enabled'] is True else 2 if key['enabled'] is False else 1
+    order=key['order'] if key['order'] is not None else float('inf')
+    return (0,key['families'][0],group,order,key['display_name'])
+   status_order={'errors':0,'mixed':1,'interrupted':2,'working':3,'last_success':4,'attempting':4,'untried':5,'unknown':6,'disabled':7}
+   return (1,status_order[key['status']],key['endpoint'] or '',key['names'])
+  key_rows=sorted(keys.values(),key=key_order)
   rows.sort(key=lambda r:(not r['needs_attention'],ORDER[r['health']],r.get('problem') or '',r['id']))
-  return {'now':now,'active_total':len(rows)-counts['intentional'],'need_attention':counts['needs_attention'],'attention_threshold_seconds':ATTENTION_SECONDS,'counts':counts,'hosts':hosts,'workers':rows,'providers':list(providers.values()),'families':family_summary(rows,now),'provider_keys':key_rows,'key_identity_unknown':sum(not r.get('provider_key_id') and r['health']!='intentional' for r in rows),'history_start':min((v[0][0] for v in samples.values() if v),default=None)}
+  return {'now':now,'active_total':len(rows)-counts['intentional'],'need_attention':counts['needs_attention'],'attention_threshold_seconds':ATTENTION_SECONDS,'counts':counts,'hosts':hosts,'workers':rows,'providers':list(providers.values()),'families':family_summary(rows,now),'provider_keys':key_rows,'provider_inventory':coverage,'key_identity_unknown':sum(not r.get('provider_key_id') and r['health']!='intentional' for r in rows),'history_start':min((v[0][0] for v in samples.values() if v),default=None)}
 
 
 def fetch_public(handle):
