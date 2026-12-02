@@ -88,6 +88,13 @@ def run_once(command, env):
     return json.loads(cli.stdout)
 
 
+def render_snapshot(snapshot):
+    page = subprocess.run(['node', 'tests/test_fleet_ui.js', '--snapshot'],
+                          input=json.dumps(snapshot), cwd=REPO, capture_output=True,
+                          check=True, text=True, timeout=15)
+    return json.loads(page.stdout)
+
+
 @pytest.mark.parametrize('order', [
     ('UK_Ikun', 'HAPI', '4Router'),
     ('4Router', 'UK_Ikun', 'HAPI'),
@@ -160,10 +167,7 @@ def test_providers_env_once_and_renderer(tmp_path, order):
     assert keys['named:claude:MissingKey']['available'] is False
     assert keys['named:codex:HAPI']['endpoint'] == 'codex.example'
 
-    page = subprocess.run(['node', 'tests/test_fleet_ui.js', '--snapshot'],
-                          input=json.dumps(snapshot), cwd=REPO, capture_output=True,
-                          check=True, text=True, timeout=15)
-    rendered = json.loads(page.stdout)
+    rendered = render_snapshot(snapshot)
     gemini = [route for route in rendered['routes'] if route['id'].startswith('named:gemini:')]
     assert [route['name'] for route in gemini] == [
         *(name.replace('_', ' ') for name in order), 'RightCode a', 'RightCode b',
@@ -171,8 +175,7 @@ def test_providers_env_once_and_renderer(tmp_path, order):
     assert [route['now'] for route in gemini[-2:]] == ['Disabled', 'Disabled']
     assert next(route for route in gemini if route['name'] == '4Router')['workers'] == 0
     assert rendered['activeWorkers'] == 3
-    assert 'fleet-a.example' in rendered['coverage']
-    assert 'unavailable' in rendered['coverage'].lower()
+    assert rendered['hasProviderCoverage'] is False
 
     # A per-root read error and a failed whole host leave earlier rows visible.
     named_file.write_bytes(b'\xffdummy-api-key')
@@ -185,6 +188,7 @@ def test_providers_env_once_and_renderer(tmp_path, order):
     assert stale['named:gemini:UK_Ikun']['stale'] is True
     assert stale['named:gemini:RightCode_a']['enabled'] is None
     assert {worker['id'] for worker in failed['workers']} == {worker['id'] for worker in workers.values()}
+    assert render_snapshot(failed)['hasProviderCoverage'] is False
 
 
 def test_once_keeps_separate_agent_data_roots_on_the_same_host(tmp_path):

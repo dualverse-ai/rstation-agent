@@ -5,6 +5,8 @@ let timer;
 const context={document:{getElementById:id=>elements[id]??=new El(id),createElement:tag=>new El(tag),documentElement:new El('html')},localStorage:{getItem:()=>null,setItem(){}},setInterval(){},setTimeout(callback,delay){timer={callback,delay};},clearTimeout(){timer=undefined;},fetch:()=>new Promise(()=>{}),Date:class extends Date{static now(){return now*1000;}}};
 const renderSnapshot=process.argv[2]==='--snapshot';
 const appPath=(renderSnapshot?process.argv[3]:process.argv[2])||'dashboard/app.js';
+const hasProviderCoverage=()=>Object.hasOwn(elements,'provider-coverage');
+assert.doesNotMatch(fs.readFileSync(require('node:path').join(__dirname,'../dashboard/index.html'),'utf8'),/\bid=["']provider-coverage["']/);
 vm.createContext(context);vm.runInContext(fs.readFileSync(appPath,'utf8'),context);
 function render(){vm.runInContext('snapshot=data;render()',context);}
 if(renderSnapshot){
@@ -20,7 +22,7 @@ if(renderSnapshot){
   now:row.children[6].children[0].textContent,
   text:row.text
  }));
- fs.writeFileSync(1,JSON.stringify({routes,coverage:elements['provider-coverage'].text,activeWorkers:elements.workers.children.length})+'\n');
+ fs.writeFileSync(1,JSON.stringify({routes,hasProviderCoverage:hasProviderCoverage(),activeWorkers:elements.workers.children.length})+'\n');
  process.exit(0);
 }
 const workers=[];for(const family of ['gemini','claude','codex'])for(const [i,health]of ['working','transient_error','needs_attention','intentional'].entries())workers.push({id:family+i,health,state:i===1?'blocked':i===3?'paused':'running',health_reason:'Reason '+i,needs_attention:i===2,attention_known:true,attention_due_at:i===2?100000:100001,host:'test-host-6',family,model:family,worker:family+i,run:'run',problem:'test',last_response:i===2?78400:78401,error:{category:'infra_transient'}});
@@ -186,10 +188,8 @@ context.data.workers[0].provider_key_id='named:gemini:prior_route';
 vm.runInContext('selected="named-worker";detail()',context);
 assert.match(elements.detail.text,/Launch provider · prior route/);
 context.data.workers[0].provider_key_id='named:gemini:UK_Ikun';
-assert.match(elements['provider-coverage'].text,/installation 1 · Named inventory available/);
-assert.match(elements['provider-coverage'].text,/installation 2 · Named inventory unavailable \(providers.env missing\)/);
-assert.match(elements['provider-coverage'].text,/installation 3 · Named inventory unavailable \(providers.env unreadable\) · stale coverage/);
-assert.match(elements['provider-coverage'].text,/installation 4 · Installation unavailable · worker collection incomplete/);
+assert.equal(hasProviderCoverage(),false);
+assert.match(elements.banner.text,/Collection needs attention: worker-b · incomplete/);
 namedRoutes.find(route=>route.id==='named:gemini:4Router').order=0;
 namedRoutes.find(route=>route.id==='named:gemini:UK_Ikun').order=2;
 namedRoutes.push(namedKey('Incomplete',null,0,null,{available:false,status:'unknown'}));
@@ -197,10 +197,11 @@ render();
 assert.deepEqual(renderedRouteNames().slice(0,6),['4Router','HAPI','UK Ikun','Incomplete','RightCode b','RightCode a']);
 assert.match(keyRow('named:gemini:Incomplete').text,/Configuration unavailable/);
 vm.runInContext('ageUnavailableSnapshot();render()',context);
-assert.match(elements['provider-coverage'].text,/installation 1 · Named inventory available · stale coverage/);
+assert.equal(hasProviderCoverage(),false);
+assert.deepEqual(context.data.provider_inventory.map(entry=>entry.stale),[false,false,true,false]);
 assert.match(keyRow('named:gemini:4Router').text,/Inventory stale/);
 assert.equal(elements.workers.children.length,1);
-console.log('Named route ordering, idle and disabled entries, and mixed inventory coverage render.');
+console.log('Named route ordering, idle and disabled entries, and route-level coverage render.');
 
 async function verifyRouteExpiry(){
  const serverNow=20125.125;

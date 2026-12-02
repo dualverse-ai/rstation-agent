@@ -78,25 +78,6 @@ function compareRoutes(a,b,legacyPriority){
  }
  return legacyPriority(a)-legacyPriority(b)||routeEndpoint(a).localeCompare(routeEndpoint(b))||a.id.localeCompare(b.id);
 }
-const inventoryLabels={
- named:'Named inventory available',
- missing:'Named inventory unavailable (providers.env missing)',
- read_error:'Named inventory unavailable (providers.env unreadable)',
- root_unavailable:'Installation unavailable',
- collection_failed:'Host collection failed',
- unknown:'Named inventory unavailable'
-};
-function renderInventoryCoverage(){
- const coverage=snapshot.provider_inventory||[];
- const text=$('provider-coverage');
- text.hidden=coverage.length===0;
- text.textContent=coverage.map(entry=>{
-  const place=entry.host+(entry.root===null||entry.root===undefined?'':' · installation '+entry.root);
-  const condition=inventoryLabels[entry.status]||inventoryLabels.unknown;
-  const workerCoverage=entry.workers_complete===false?' · worker collection incomplete':'';
-  return place+' · '+condition+(entry.stale?' · stale coverage':'')+workerCoverage;
- }).join(' | ');
-}
 // Success-rate shading from the page theme: --bad at 0%, --warn at 50%, --good at 100%.
 function rateColor(rate){
  const r=Math.max(0,Math.min(1,rate));
@@ -153,7 +134,6 @@ function render(){if(!snapshot)return;
  $('retired-title').textContent='Retired workers ('+retired.length+')';
  $('retired-panel').hidden=!$('show-paused').checked;
 $('key-count').textContent=(snapshot.provider_keys||[]).length+' routes'+(snapshot.key_identity_unknown?' · '+snapshot.key_identity_unknown+' worker connections unidentified':'');
-renderInventoryCoverage();
 const keyRows=[];
 routeNowCells.length=0;
 const renderedKeys=new Set();
@@ -252,7 +232,6 @@ function ageUnavailableSnapshot(){
   else {w.health='transient_error';w.health_reason='Dashboard connection unavailable';}
   w.needs_attention=w.health==='needs_attention';
  }
- for(const entry of snapshot.provider_inventory||[])entry.stale=true;
  for(const k of snapshot.provider_keys||[]){
   k.status='unknown';
   if(namedRoute(k.id))k.stale=true;
