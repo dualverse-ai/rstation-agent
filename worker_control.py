@@ -502,6 +502,26 @@ def archive_legacy_receipt(folder, receipt):
     sync_directory(folder)
 
 
+def add_legacy_restart_digest(run, name, worker, state, request):
+    if worker['kind'] != 'gemini' or not request['spec']['restart'] or 'pool_sha256' in request:
+        return False
+    # Old wrappers require the envelope field before offering a checkpoint.
+    # The current controller validates worker and session identity separately.
+    try:
+        pool = providers.for_worker(run, name, 'gemini')
+    except (OSError, ValueError):
+        saved = (state.get('providers') or {}).get('pool_sha256')
+        if not digest(saved):
+            return False
+        request['pool_sha256'] = saved
+    else:
+        request['pool_sha256'] = fingerprint([
+            {field.lower(): getattr(provider, field.lower()) for field in providers.PROVIDER_FIELDS}
+            for provider in pool
+        ])
+    return True
+
+
 def queue_request(run, name, *, expected_revision, model=None, provider_route=None,
                   change_route=False, restart=False, environment=None, request_id=None):
     run = Path(run)
@@ -532,8 +552,12 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
             if any(record['spec'] != spec for record in matches):
                 raise ValueError('Request ID already has different settings.')
             if matches:
+                if matches[0] is previous and add_legacy_restart_digest(run, name, base['worker'], state, previous):
+                    write(folder, REQUEST, previous)
                 return matches[0]
         elif (previous or receipt or {}).get('spec') == spec:
+            if previous and add_legacy_restart_digest(run, name, base['worker'], state, previous):
+                write(folder, REQUEST, previous)
             return previous or receipt
         if previous:
             raise ValueError('Another worker change is pending.')
@@ -552,6 +576,7 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
         request = dict(id=request_id or str(uuid.uuid4()), spec=spec, created_at=time.time(),
                        session_id=state['token'], process_group=state.get('pid') or state.get('last_process_group'), expected_block=state.get('blocked_reason'), workspace=dict(path=str(work), device=stat.st_dev, inode=stat.st_ino),
                        base_sha256=fingerprint(base), status='pending')
+        add_legacy_restart_digest(run, name, base['worker'], state, request)
         if receipt and ('id' not in receipt or 'pool_sha256' in receipt):
             # The controller replaces the latest receipt when this request finishes.
             archive_legacy_receipt(folder, receipt)
