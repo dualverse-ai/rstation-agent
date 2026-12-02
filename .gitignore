@@ -32,3 +32,5 @@ node_modules/
 
 # Local display names keyed by opaque provider identity.
 .provider-labels.json
+
+/site.local.json

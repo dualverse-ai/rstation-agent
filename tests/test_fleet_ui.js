@@ -1,10 +1,11 @@
 const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
-class El{constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.value='';this.checked=false;this.open=false;}append(...xs){this.children.push(...xs);}replaceChildren(...xs){this.children=xs;}addEventListener(){}setAttribute(){}get text(){return String(this.textContent??'')+this.children.map(c=>c.text??c).join(' ');}}
+class El{constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.style={};this.value='';this.checked=false;this.open=false;}append(...xs){this.children.push(...xs);}replaceChildren(...xs){this.children=xs;}addEventListener(){}setAttribute(){}get text(){return String(this.textContent??'')+this.children.map(c=>c.text??c).join(' ');}}
 const elements={};let now=100000;
 const context={document:{getElementById:id=>elements[id]??=new El(id),createElement:tag=>new El(tag),documentElement:new El('html')},localStorage:{getItem:()=>null,setItem(){}},setInterval(){},fetch:()=>new Promise(()=>{}),Date:class extends Date{static now(){return now*1000;}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[2]||'dashboard/app.js','utf8'),context);
 const workers=[];for(const family of ['gemini','claude','codex'])for(const [i,health]of ['working','transient_error','needs_attention','intentional'].entries())workers.push({id:family+i,health,state:i===1?'blocked':i===3?'paused':'running',health_reason:'Reason '+i,needs_attention:i===2,attention_known:true,attention_due_at:i===2?100000:100001,host:'test-host-6',family,model:family,worker:family+i,run:'run',problem:'test',last_response:i===2?78400:78401,error:{category:'infra_transient'}});
-context.data={now,hosts:[{host:'test-host-6'}],workers,provider_keys:[],families:['gemini','claude','codex'].map(family=>({family,status:'responding',last_response:99999}))};
+const workerSnapshot={now,hosts:[{host:'test-host-6'}],workers,provider_keys:[],families:['gemini','claude','codex'].map(family=>({family,status:'responding',last_response:99999}))};
+context.data=workerSnapshot;
 function render(){vm.runInContext('snapshot=data;render()',context);}
 function verify(expectedActive,expectedRetired){
  const rows=elements.workers.children;assert.equal(rows.length,expectedActive);
@@ -23,8 +24,67 @@ elements.filter.value='';vm.runInContext('ageUnavailableSnapshot();render()',con
 assert.equal(workers.filter(w=>w.needs_attention).length,9);
 assert.equal(workers.filter(w=>w.health==='intentional').length,3);
 assert.equal(workers.find(w=>w.id==='gemini1').state,'blocked');
+const model='gemini-4-neon-xhigh';
+const key={names:['Gemini backup 1'],families:['gemini'],endpoint:'relay.example',models:[model],hosts:['worker-b'],errors:[],history:[]};
+context.data={now,hosts:[{host:'worker-b'}],workers:Array.from({length:13},(_,i)=>({
+ id:'fallback'+i,worker:'fallback'+i,run:'run',host:'worker-b',family:'gemini',model,health:'working',state:'running',
+ sampled_at:now,provider_key_id:'fallback'
+})),provider_keys:[
+ {...key,id:'primary',names:['Gemini primary'],status:'mixed',history_counts:[[1,2]],last_response:now-660,workers:0,errors:[model+' HTTP 524']},
+ {...key,id:'fallback',display_name:'fixture_backup_gemini_rstation',status:'working',workers:13,history_counts:[[3,3],[3,6],[0,3],[2,3],[0,0],[2,2]]},
+ {...key,id:'uk',endpoint:'https://relay-a.example',status:'mixed',recent_attempts:6,recent_successes:3},
+ {...key,id:'best',endpoint:'https://relay-b.example',status:'errors',recent_attempts:3,recent_successes:0},
+ {...key,id:'unused',names:['Gemini primary'],status:'untried',recent_attempts:0,recent_successes:0},
+ {...key,id:'disabled',names:['Gemini primary'],status:'errors',enabled:false,history_counts:[[0,8]],errors:['HTTP 524']}
+]};
+render();
+const [group]=elements.keys.children;
+const primary=elements.keys.children.find(tr=>tr.dataset.route==='primary');
+assert.match(group.text,/All 13 workers running · 13 workers on fixture_backup_gemini_rstation/);
+assert.equal(group.children[0].colSpan,6);
+assert.match(primary.text,/Mixed results/);
+assert.match(primary.text,/HTTP 524/);
+const keyRow=id=>elements.keys.children.find(tr=>tr.dataset.route===id);
+const strip=id=>keyRow(id).children[5].children[0];
+for(const {id} of context.data.provider_keys){
+ assert.equal(strip(id).className,'key-history');
+ assert.equal(strip(id).children.length,18);
+}
+const boxes=strip('fallback').children;
+const good='color-mix(in oklab, var(--good) 100%, var(--warn))',half='color-mix(in oklab, var(--warn) 100%, var(--bad))',
+      bad='color-mix(in oklab, var(--warn) 0%, var(--bad))',twoThirds='color-mix(in oklab, var(--good) 33%, var(--warn))';
+for(const [i,shade,label] of [[0,good,'3 of 3 turns ok'],[1,half,'3 of 6 turns ok'],[2,bad,'0 of 3 turns ok'],
+                          [3,twoThirds,'2 of 3 turns ok'],[4,null,'no turns'],[5,null,'2 of 2 turns ok'],
+                          [17,null,'no turns']]){
+ assert.equal(boxes[i].className,'cell');
+ assert.equal(boxes[i].style.backgroundColor,shade===null?undefined:shade);
+ assert.ok(shade===null||!/hsl|rgb|#/.test(shade),'box colours come from theme variables');
+ assert.equal(boxes[i].title,new Date((Math.floor(now/300)-17+i)*300000).toLocaleString()+' · '+label);
+}
+for(const id of ['unused','disabled']){
+ assert.ok(strip(id).children.every(box=>box.style.backgroundColor===undefined));
+}
+assert.equal(elements.keys.children.filter(tr=>tr.dataset.route==='uk').length,1);
+assert.match(keyRow('disabled').text,/HTTP 524/);
+context.data.workers[0].state='retrying';
+render();
+assert.match(elements.keys.children[0].text,/12 of 13 workers running · 13 workers on fixture_backup_gemini_rstation/);
+for(const [minutes,tone] of [[15,'degraded'],[60,'degraded'],[61,'down'],[null,null]]){
+ context.data.workers[0].retry_overdue_minutes=minutes;
+ render();
+ const health=elements.workers.children[0].children[0];
+ if(tone){
+  const badge=health.children[2].children[0];
+  assert.equal(badge.text,'retry overdue '+minutes+' min');
+  assert.equal(badge.className,'badge '+tone);
+ }else{
+  assert.doesNotMatch(health.text,/retry overdue/);
+ }
+}
 console.log('Row colors, all-family counts, filtering, retired separation and failed-refresh boundary reconcile.');
 const target=workers[0];
+context.data=workerSnapshot;
+render();
 Object.assign(target,{gemini_exhausted:true,gemini_enabled:['fixture-primary','fixture-backup','fixture-router'],gemini_model_observations:{gemini:Object.fromEntries(['fixture-primary','fixture-backup','fixture-router'].map((id,i)=>[id,{status:'errors',at:99990+i,http_status:503}]))},gpu:[],history:[],observed_hours:1,stalled_hours:0,gpu_hours:0,disk_bytes:null});
 vm.runInContext('selected="gemini0";detail()',context);
 const dialog=elements.detail;

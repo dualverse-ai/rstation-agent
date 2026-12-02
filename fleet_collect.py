@@ -122,11 +122,27 @@ def configured_pool(env,family):
  return pool
 
 
-def profile_environment(root):
+def validate_profile_env_paths(paths):
+ if not isinstance(paths,list) or any(
+  not isinstance(path,str) or not path.strip() or '\0' in path for path in paths
+ ):
+  raise ValueError('Expected a list of nonempty profile environment paths')
+ return tuple(paths)
+
+
+def profile_environment(root,paths=None):
  """Read literal rStation-purpose assignments; never execute or source shell code."""
+ if paths is None:paths=('.env','.internal/provider.env')
+ return read_profile_environment(
+  Path(root)/(Path(path).expanduser() if path=='~' or path.startswith('~/') else Path(path))
+  for path in paths
+ )
+
+
+def read_profile_environment(paths):
  import shlex
  result={}
- for path in (Path(root)/'.env',Path(root)/'.internal/provider.env'):
+ for path in paths:
   try:
    if path.stat().st_size>1024*1024:continue
    lines=path.read_text().splitlines()
@@ -823,13 +839,22 @@ def rotation_observation(rotation):
  return result
 
 
-def collect(roots,host):
+def collect(roots,host,profile_env_paths=None):
  now=time.time();rows=[];failures=[];inventory={};host_enabled=set()
  for root in roots:
-  root=Path(root);data=root/'agent_data';profile_env=profile_environment(root)
-  allowed=read(root/'gemini-routing.json').get('enabled')
+  root=Path(root);data=root/'agent_data';profile_env=profile_environment(root,profile_env_paths)
+  policy=read(root/'gemini-routing.json')
+  allowed=policy.get('enabled')
   if isinstance(allowed,list):host_enabled.update(k for k in allowed if isinstance(k,str) and re.fullmatch('[0-9a-f]{64}',k))
   key_labels=read(root/'.provider-labels.json').get('labels',{})
+  if policy.get('include_installation_profile') and isinstance(allowed,list):
+   for i,route in enumerate(configured_pool(read_profile_environment((root/'.env',)),'gemini')):
+    key=key_metadata(route['api_key'],route['base_url'],'gemini',i,'installation routing profile')
+    if not key or key['id'] not in allowed:continue
+    key['enabled']=True
+    canonical=canonical_key_name(key_labels.get(key['id'])) if isinstance(key_labels,dict) else None
+    if canonical:key['label']=canonical
+    inventory[(key['id'],key['name'])]=key
   if not data.is_dir():failures.append('missing_root');continue
   for config_path in sorted(data.glob('*/run.json')):
    run=config_path.parent;config=read(config_path);ctl=read(run/'controller.json')
@@ -861,6 +886,10 @@ def collect(roots,host):
     if paused:status='paused'
     elif stopped:status='stopped'
     ctl_live=alive(ctl.get('pid'),ctl.get('token'));native_live=alive(state.get('pid'),state.get('pid_token'))
+    retry_at=number(state.get('next'))
+    retry_overdue_minutes=None
+    if status=='retrying' and not native_live and retry_at and now-retry_at>900:
+     retry_overdue_minutes=int((now-retry_at)//60)
     if not ctl_live and not native_live and status not in ('paused','blocked'):status='stopped'
     kind=worker.get('kind')
     eligible=kind!='gemini' or native_live and not paused and not stopped
@@ -881,9 +910,12 @@ def collect(roots,host):
          'family':worker.get('kind') if worker.get('kind') in ('codex','claude','gemini') else 'unknown',
          'route':(state['route_index']+1) if type(state.get('route_index'))==int else None,
          'state':status,'controller_alive':ctl_live,'process_alive':native_live,'foreground_job':bool(progress_samples),'owned_job':job_live,
+         'blocked_reason':label(state.get('blocked_reason')),
+         'retry_overdue_minutes':retry_overdue_minutes,
          'job_progress_samples':progress_samples,
          'native_provider_retry':native_provider_retry(runtime,state,worker.get('kind'),now),
          'last_response':number(state.get('last_response')),'last_tool':number(state.get('last_tool_completed')),
+         'last_error_at':stamp(state.get('last_error_at')) or stamp(state.get('last_failure_at')),
          'last_success':number(state.get('last_success')),'started_at':number(state.get('started')),
          'context_tokens':number(config.get('gemini_context_tokens')) if worker.get('kind')=='gemini' else None,
          'gpu':sorted(set(held)),'disk_bytes':number(state.get('workspace_bytes')),
@@ -915,6 +947,16 @@ def collect(roots,host):
  return {'host':host,'sampled_at':now,'workers':rows,'errors':failures,'provider_keys':list(inventory.values())}
 
 
+def profile_env_paths_argument(value):
+ try:return validate_profile_env_paths(json.loads(value))
+ except (ValueError,RecursionError):
+  raise argparse.ArgumentTypeError('expected a JSON array of nonempty paths') from None
+
+
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--host',required=True);p.add_argument('root',nargs='+');a=p.parse_args()
- print(json.dumps(collect(a.root,a.host),separators=(',',':')))
+ p=argparse.ArgumentParser()
+ p.add_argument('--host',required=True)
+ p.add_argument('--profile-env-paths',type=profile_env_paths_argument)
+ p.add_argument('root',nargs='+')
+ a=p.parse_args()
+ print(json.dumps(collect(a.root,a.host,a.profile_env_paths),separators=(',',':')))

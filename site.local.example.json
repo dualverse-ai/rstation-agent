@@ -1,0 +1,10 @@
+{
+  "stream_relay_hosts": ["relay-a.example"],
+  "failed_claim_hosts": ["relay-b.example"],
+  "private_identifiers": ["provider-relay.example", "example_gemini_key"],
+  "profile_env_paths": [".env", "~/bin/installation-profile.env"],
+  "retained_paths": {
+    "launcher_root": "/path/to/launcher",
+    "output": "/path/to/retained-environment.json"
+  }
+}

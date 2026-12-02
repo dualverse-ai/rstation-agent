@@ -16,10 +16,15 @@ import urllib.request
 from urllib.parse import urlsplit,quote
 
 from fleet_collect import label,number,stamp,canonical_key_name
+from site_config import load_site_config
 ROOT=Path(__file__).resolve().parent
 ATTENTION_SECONDS=6*3600
 HOST_FRESH_SECONDS=300
 COMMAND_FREEZE_SECONDS=3600
+KEY_WINDOW_SECONDS=3600
+KEY_RETENTION_SECONDS=24*3600
+KEY_SLICE_SECONDS=300
+KEY_HISTORY_SLICES=18
 ORDER={'needs_attention':0,'transient_error':1,'working':2,'intentional':3}
 
 
@@ -230,6 +235,60 @@ def key_observation(key_id,rows,now,enabled=None):
          'models':sorted(models),'model_status':model_status}
 
 
+def provider_attempts(rows,now):
+ """Yield timestamped outcomes as observed, with their provider attribution."""
+ for row in rows:
+  if row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=HOST_FRESH_SECONDS:
+   continue
+  worker,family,model,key=(row.get(field) for field in ('id','family','model','provider_key_id'))
+  started=number(row.get('gemini_attempt_started')) or number(row.get('started_at'))
+  progress={at for field in ('last_response','last_tool') if (at:=number(row.get(field))) and
+            started and started<=at<=now and now-at<=KEY_RETENTION_SECONDS}
+  if key and model:
+   for at in sorted(progress):
+    yield key,family,model,worker,dict(status='working',at=at)
+  observations=row.get('gemini_model_observations',{})
+  for observed_model,items in observations.items():
+   for ident,item in items.items():
+    at=number(item.get('at'))
+    if ident in row.get('gemini_enabled',[]) and at and 0<=now-at<=KEY_RETENTION_SECONDS:
+     # A Gemini summary can describe the same progress as the native clocks.
+     if ident==key and observed_model==model and item['status']=='working' and progress and number(item.get('attempted_at'))==started:
+      continue
+     yield ident,family,observed_model,worker,item
+  if not key or not model:
+   continue
+  retry=row.get('native_provider_retry') or {}
+  retry_at=number(retry.get('at'))
+  error=row.get('error') or {}
+  if not retry_at and row.get('state') in ('retrying','blocked','paused','stopped'):
+   if error.get('http_status') or error.get('category')=='provider_unavailable':
+    summary=observations.get(model,{}).get(key,{})
+    if summary.get('status')!='errors' or number(summary.get('attempted_at'))!=started:
+     error_at=number(row.get('last_error_at'))
+     retry,retry_at=error,error_at or (started if not progress else None)
+  if retry_at and started and started<=retry_at<=now and now-retry_at<=KEY_RETENTION_SECONDS:
+   yield key,family,model,worker,dict(status='errors',at=retry_at,http_status=retry.get('http_status'))
+
+
+def route_activity(now,history):
+ """Count each persisted turn once, even after a route switch."""
+ first_slice=int(now//KEY_SLICE_SECONDS)-KEY_HISTORY_SLICES+1
+ events={(worker,item['at'],item['status']) for _,_,_,worker,item in history
+         if first_slice*KEY_SLICE_SECONDS<=item['at']<=now and item['status'] in ('working','errors')}
+ counts=[[0,0] for _ in range(KEY_HISTORY_SLICES)]
+ recent_successes=recent_attempts=0
+ for _,at,status in events:
+  ok=status=='working'
+  bucket=counts[int(at//KEY_SLICE_SECONDS)-first_slice]
+  bucket[0]+=ok
+  bucket[1]+=1
+  if now-at<=KEY_WINDOW_SECONDS:
+   recent_successes+=ok
+   recent_attempts+=1
+ return recent_successes,recent_attempts,counts
+
+
 class Store:
  def __init__(self,path):
   self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -241,7 +300,9 @@ CREATE TABLE IF NOT EXISTS hosts(host TEXT PRIMARY KEY,at REAL,error TEXT);
 CREATE TABLE IF NOT EXISTS profiles(handle TEXT PRIMARY KEY,at REAL,body TEXT);
 CREATE TABLE IF NOT EXISTS key_inventory(host TEXT,key_id TEXT,name TEXT,at REAL,body TEXT,PRIMARY KEY(host,key_id,name));
 CREATE TABLE IF NOT EXISTS key_samples(host TEXT,key_id TEXT,at REAL,status TEXT,response REAL,PRIMARY KEY(host,key_id,at));
+CREATE TABLE IF NOT EXISTS key_attempts(key_id TEXT,family TEXT,model TEXT,worker TEXT,at REAL,status TEXT,attempted_at REAL,http_status INTEGER,PRIMARY KEY(key_id,family,model,worker,at,status));
 CREATE INDEX IF NOT EXISTS key_samples_at ON key_samples(at);
+CREATE INDEX IF NOT EXISTS key_attempts_at ON key_attempts(at);
 CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
 ''')
  @contextmanager
@@ -255,6 +316,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
   with self.connect() as con:
    host_before=con.execute('SELECT at,error FROM hosts WHERE host=?',(snapshot['host'],)).fetchone()
    con.execute('INSERT OR REPLACE INTO hosts VALUES(?,?,?)',(snapshot['host'],now,';'.join(snapshot.get('errors',[])) or None))
+   observed_rows=[]
    for row in snapshot['workers']:
     previous=con.execute('SELECT body FROM current WHERE worker=?',(row['id'],)).fetchone()
     previous=json.loads(previous[0]) if previous else {}
@@ -267,6 +329,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
     if isinstance(retry,dict) and isinstance(old_retry,dict) and retry.get('id')==old_retry.get('id'):
      # Unrelated transcript writes cannot refresh an already observed retry.
      retry['at']=min(retry['at'],old_retry['at'])
+    observed_rows.append(row.copy())
     first=previous.get('first_observed_at')
     if first is None:
      first=con.execute('SELECT MIN(at) FROM samples WHERE worker=?',(row['id'],)).fetchone()[0]
@@ -284,12 +347,25 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    policies={}
    for key in snapshot.get('provider_keys',[]):
     policies.setdefault(key['id'],set()).add(key.get('enabled'))
+   current_models={(row.get('id'),row.get('family'),row.get('model')) for row in observed_rows}
+   con.executemany('INSERT OR IGNORE INTO key_attempts VALUES(?,?,?,?,?,?,?,?)',
+                   ((ident,family,model,worker,item['at'],item['status'],item.get('attempted_at'),item.get('http_status'))
+                    for ident,family,model,worker,item in provider_attempts(observed_rows,now)
+                    if (worker,family,model) in current_models))
+   con.execute('DELETE FROM key_attempts WHERE at<?',(now-KEY_RETENTION_SECONDS,))
    for ident,flags in policies.items():
     enabled=True if True in flags else False if False in flags else None
     observation=key_observation(ident,snapshot['workers'],now,enabled)
     con.execute('INSERT OR REPLACE INTO key_samples VALUES(?,?,?,?,?)',(snapshot['host'],ident,now,observation['status'],observation['last_response']))
    con.execute('DELETE FROM key_samples WHERE at<?',(now-8*86400,))
    con.execute('DELETE FROM samples WHERE at<?',(now-8*86400,))
+ def key_attempts(self,con,now):
+  attempts={}
+  for ident,family,model,worker,at,status,attempted_at,code in con.execute(
+      'SELECT * FROM key_attempts WHERE at BETWEEN ? AND ?',(now-KEY_RETENTION_SECONDS,now)):
+   item=dict(at=at,status=status,attempted_at=attempted_at,http_status=code)
+   attempts.setdefault(ident,[]).append((ident,family,model,worker,item))
+  return attempts
  def failed(self,host):
   with self.connect() as con:con.execute('INSERT INTO hosts VALUES(?,?,?) ON CONFLICT(host) DO UPDATE SET error=excluded.error',(host,0,'collection_failed'))
  def profile(self,handle,data):
@@ -303,6 +379,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    inventory=list(con.execute('SELECT host,key_id,name,at,body FROM key_inventory'))
    key_responses=dict(con.execute('SELECT key_id,MAX(response) FROM key_samples GROUP BY key_id'))
    key_samples=list(con.execute('SELECT key_id,at,status FROM key_samples WHERE at>=? ORDER BY at',(now-5400,)))
+   attempts=self.key_attempts(con,now)
    samples={}
    for worker,at,state,response,tool,gpus in con.execute('SELECT * FROM samples WHERE at>=? ORDER BY at',(now-7*86400,)):
     samples.setdefault(worker,[]).append((at,state,response,tool,gpus))
@@ -357,6 +434,12 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
   # Installation profiles may supply an authorized backup missing from a worker's legacy key inventory.
   for row in rows:
    if row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=300:continue
+   ident=row.get('provider_key_id')
+   if ident and len(ident)==64 and row['host'] not in failed_hosts:
+    key=keys.setdefault(ident,{'id':ident,'names':set(),'labels':set(),'endpoint':None,'hosts':set(),
+                              'families':set(),'policy':set(),'sampled_at':0})
+    key['hosts'].add(row['host']);key['families'].add(row['family'])
+    if key['endpoint'] is None:key['sampled_at']=max(key['sampled_at'],row['sampled_at'])
    for ident in row.get('gemini_enabled',[]):
     if ident in keys:
      keys[ident]['hosts'].add(row['host'])
@@ -365,6 +448,8 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    flags=k.pop('policy')
    enabled=True if True in flags else False if False in flags else None
    k.update(key_observation(ident,rows,now,enabled));k['names']=sorted(k['names']);k['labels']=sorted(k['labels']);k['hosts']=sorted(k['hosts']);k['families']=sorted(k['families']);k['history']=[None]*18
+   k['enabled']=enabled
+   k['recent_successes'],k['recent_attempts'],k['history_counts']=route_activity(now,attempts.get(ident,()))
    k['display_name']=k['labels'][0] if len(k['labels'])==1 else None
    k['name_status']='named' if len(k['labels'])==1 else 'conflict' if k['labels'] else 'missing'
    k['last_response']=max(k['last_response'] or 0,key_responses.get(ident) or 0) or None
@@ -377,7 +462,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    if 0<=index<18:
     old=keys[ident]['history'][index]
     if old is None or priority[status]>priority[old]:keys[ident]['history'][index]=status
-  key_rows=sorted(keys.values(),key=lambda k:({'errors':0,'mixed':1,'interrupted':2,'working':3,'last_success':4,'attempting':4,'untried':5,'unknown':6,'disabled':7}[k['status']],k['endpoint'],k['names']))
+  key_rows=sorted(keys.values(),key=lambda k:({'errors':0,'mixed':1,'interrupted':2,'working':3,'last_success':4,'attempting':4,'untried':5,'unknown':6,'disabled':7}[k['status']],k['endpoint'] or '',k['names']))
   rows.sort(key=lambda r:(not r['needs_attention'],ORDER[r['health']],r.get('problem') or '',r['id']))
   return {'now':now,'active_total':len(rows)-counts['intentional'],'need_attention':counts['needs_attention'],'attention_threshold_seconds':ATTENTION_SECONDS,'counts':counts,'hosts':hosts,'workers':rows,'providers':list(providers.values()),'families':family_summary(rows,now),'provider_keys':key_rows,'key_identity_unknown':sum(not r.get('provider_key_id') and r['health']!='intentional' for r in rows),'history_start':min((v[0][0] for v in samples.values() if v),default=None)}
 
@@ -401,10 +486,13 @@ def fetch_public(handle):
  return result
 
 
-def collect_host(host,roots,script):
+def collect_host(host,roots,script,profile_env_paths=None):
  if not isinstance(host,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}',host):
   raise ValueError('Invalid SSH host alias')
- command=shlex.join(['python3','-','--host',host,*roots])
+ args=['python3','-','--host',host]
+ if profile_env_paths is not None:
+  args.extend(['--profile-env-paths',json.dumps(profile_env_paths)])
+ command=shlex.join([*args,*roots])
  proc=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=15',host,command],input=script,capture_output=True,timeout=55)
  if proc.returncode or len(proc.stdout)>8*1024*1024:raise ValueError('Host collection failed')
  value=json.loads(proc.stdout)
@@ -416,8 +504,9 @@ class Collector:
  def __init__(self,store,config):self.store=store;self.config=config;self.stop=threading.Event();self.profile_checked={}
  def tick(self):
   script=(ROOT/'fleet_collect.py').read_bytes();hosts=self.config['hosts']
+  profile_env_paths=load_site_config().profile_env_paths
   with ThreadPoolExecutor(max_workers=len(hosts) or 1) as executor:
-   futures={h:executor.submit(collect_host,h,roots,script) for h,roots in hosts.items()}
+   futures={h:executor.submit(collect_host,h,roots,script,profile_env_paths) for h,roots in hosts.items()}
    for host,future in futures.items():
     try:
      data=future.result()

@@ -71,3 +71,8 @@ Add `--gpus 0,1` when starting a group to share those local GPUs. Each researche
 
 - [Configuration and troubleshooting](docs/usage.md): model selection, helper credentials, logs and invite-only problems.
 - [Development](docs/development.md): tests and bundled runtime provenance.
+
+## Local site file
+
+Git ignores `site.local.json` beside the code. Use `site.local.example.json` to record relay hostnames and list provider endpoint domains and key or group names under `private_identifiers` for the publication guard. The launcher reads deployment settings from its environment, and Agent Pool gets its SSH destinations from the dashboard config's `hosts` mapping.
+Set `profile_env_paths` in the dashboard's local site file to choose which files Agent Pool reads on each collector host, in order, with later files overriding earlier ones.

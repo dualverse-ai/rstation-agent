@@ -35,6 +35,50 @@ def test_collector_exports_no_credentials_or_conversation(tmp_path):
  assert w['error']['http_status']==429
 
 
+def test_collector_blocked_reason_survives_store(tmp_path):
+ root=tmp_path/'kit';run=root/'agent_data/run'
+ states={
+  'model_refusal':{'status':'blocked','blocked_reason':'model_refusal'},
+  'identity_conflict':{'status':'blocked','blocked_reason':'session_identity_conflict'},
+  'unblocked':{'status':'running'},
+  'empty':{'status':'running','blocked_reason':''},
+  'invalid_type':{'status':'running','blocked_reason':7},
+  'free_text':{'status':'blocked','blocked_reason':'private diagnostic text'},
+ }
+ for name,state in states.items():
+  rt=run/name/'.runtime';rt.mkdir(parents=True)
+  (rt/'state.json').write_text(json.dumps(state))
+ (run/'run.json').write_text(json.dumps({'workers':[{'name':name,'kind':'codex'} for name in states]}))
+ expected={'model_refusal':'model_refusal','identity_conflict':'session_identity_conflict',
+           'unblocked':None,'empty':None,'invalid_type':None,'free_text':None}
+ snapshot=collect([str(root)],'worker-a')
+ assert {w['worker']:w['blocked_reason'] for w in snapshot['workers']}==expected
+ store=Store(tmp_path/'db');store.record(snapshot)
+ assert {w['worker']:w['blocked_reason'] for w in store.view()['workers']}==expected
+
+
+@pytest.mark.parametrize('status,age,native_live,expected',[
+ ('retrying',1261,False,21),('retrying',1261,True,None),
+ ('running',1261,False,None),('retrying',899,False,None),
+ ('retrying',900,False,None),('retrying',901,False,15),
+ ('retrying',-1,False,None),('retrying',None,False,None),
+])
+def test_retry_overdue_minutes(tmp_path,monkeypatch,status,age,native_live,expected):
+ import fleet_collect as f
+ now=20000
+ monkeypatch.setattr(f.time,'time',lambda:now)
+ monkeypatch.setattr(f,'alive',lambda pid,token:pid==100 or (pid==101 and native_live))
+ root=tmp_path/'kit';run=root/'agent_data/run';rt=run/'codex_1/.runtime';rt.mkdir(parents=True)
+ (run/'run.json').write_text(json.dumps({'workers':[{'name':'codex_1','kind':'codex'}]}))
+ (run/'controller.json').write_text(json.dumps({'pid':100,'token':'controller'}))
+ state={'status':status,'pid':101,'pid_token':'worker','next':now-age if age is not None else 0}
+ (rt/'state.json').write_text(json.dumps(state))
+ snapshot=collect([str(root)],'worker-a')
+ assert snapshot['workers'][0]['retry_overdue_minutes']==expected
+ store=Store(tmp_path/'db');store.record(snapshot)
+ assert store.view(now)['workers'][0]['retry_overdue_minutes']==expected
+
+
 def test_stale_rows_history_gaps_and_coverage(tmp_path):
  store=Store(tmp_path/'db')
  for at in (19000,19120,19900):store.record({'host':'test-host-4','sampled_at':at,'workers':[row(sampled_at=at,last_response=1)]})
@@ -91,6 +135,49 @@ def test_unknown_history_does_not_become_outage(tmp_path):
  store=Store(tmp_path/'db');store.record({'host':'test-host-4','sampled_at':20000,'workers':[row(last_response=None)]})
  w=store.view(20000)['workers'][0]
  assert w['history'][-1]=='degraded' and w['stalled_hours']==0
+
+
+@pytest.mark.parametrize('legacy_current',[False,True])
+def test_missing_response_keeps_same_worker_clock(tmp_path,legacy_current):
+ from fleet_dashboard import ATTENTION_SECONDS
+ db=tmp_path/'db';store=Store(db)
+ first=100000;now=first+6*86400;reply=now-60
+ def record(at,*workers):
+  store.record({'host':'worker-a','sampled_at':at,'workers':[dict(w,sampled_at=at) for w in workers]})
+ worker=row(family='codex',worker='codex_1',last_response=None)
+ other=row(id='other-installation',family='codex',worker='codex_1',last_response=None)
+ record(first,worker)
+ w=store.view(first)['workers'][0]
+ assert w['attention_since']==first and not w['needs_attention']
+ record(reply,dict(worker,last_response=reply))
+ missing=dict(worker,started_at=now-30)
+ missing.pop('last_response')
+ if legacy_current:
+  # An older dashboard wrote an incomplete latest row but kept real response history.
+  with store.connect() as con:
+   con.execute('UPDATE current SET body=? WHERE worker=?',
+               (json.dumps(dict(missing,sampled_at=now,first_observed_at=first)),worker['id']))
+   con.execute('INSERT INTO samples VALUES(?,?,?,?,?,?)',(worker['id'],now,'needs_attention',None,None,0))
+  w=Store(db).view(now)['workers'][0]
+  assert w['attention_since']==first and w['needs_attention']
+ store=Store(db)
+ record(now+120,missing,other)
+ stored={w['id']:w for w in store.view(now+120)['workers']}
+ expected=first if legacy_current else reply
+ assert stored[worker['id']]['attention_since']==expected
+ assert stored[worker['id']]['needs_attention']==legacy_current
+ assert stored[other['id']]['attention_since']==now+120
+ assert stored[other['id']].get('last_real_response') is None
+ with store.connect() as con:
+  assert con.execute('SELECT response FROM samples WHERE worker=? AND at=?',
+                     (worker['id'],now+120)).fetchone()==(None if legacy_current else reply,)
+ due=max(now+120,expected+ATTENTION_SECONDS)
+ record(due,missing)
+ w=next(w for w in store.view(due)['workers'] if w['id']==worker['id'])
+ assert w['needs_attention'] and w['attention_since']==expected
+ record(due+1,dict(worker,last_response=due+1))
+ w=next(w for w in store.view(due+1)['workers'] if w['id']==worker['id'])
+ assert w['health']=='working' and w['attention_since']==due+1
 
 
 def test_profile_fetch_does_not_block_host_tick(tmp_path,monkeypatch):
@@ -192,6 +279,107 @@ def test_key_history_preserves_success_after_switch_and_has_gaps(tmp_path):
  assert store.view(20421)['provider_keys'][0]['status']=='unknown'
 
 
+def test_gemini_attempt_history_keeps_success_before_524(tmp_path):
+ now=500000
+ model='gemini-4-neon-xhigh'
+ key={'id':'fixture_primary','name':'Gemini primary','endpoint':'https://relay.example','family':'gemini','enabled':True}
+ store=Store(tmp_path/'db')
+ def record(sampled_at,observations):
+  worker=row(model=model,sampled_at=sampled_at,provider_key_id='fallback',
+             last_response=None,gemini_enabled=['fixture_primary','fallback'],
+             gemini_model_observations=observations)
+  store.record(dict(host='worker-a',sampled_at=sampled_at,workers=[worker],provider_keys=[key]))
+ ok=dict(at=now-660,attempted_at=now-800,status='working',http_status=None)
+ failed=dict(at=now-30,attempted_at=now-120,status='errors',http_status=524)
+ record(now-600,{model:{'fixture_primary':ok}})
+ reports={model:{'fixture_primary':failed},
+          'gemini-4-carbon':{'fixture_primary':dict(failed,at=now-3*86400)},
+          'gemini-4-neon':{'fixture_primary':dict(failed,http_status=429)}}
+ record(now-20,reports)
+ record(now,reports)
+ key=Store(tmp_path/'db').view(now)['provider_keys'][0]
+ assert key['status']=='errors' and key['last_response']==now-660
+ assert (key['recent_successes'],key['recent_attempts'])==(1,2)
+ assert model+' HTTP 524' in key['errors']
+ assert key['model_status'][model]['status']=='errors'
+
+
+def test_gemini_current_model_failures_and_time_limits():
+ from fleet_dashboard import key_observation
+ now=500000
+ model='gemini-4-neon-xhigh'
+ def worker(id,age,status='errors',model_name=model,worker_model=model):
+  outcome=dict(status=status,at=now-age,attempted_at=now-age-80,http_status=524 if status=='errors' else None)
+  return row(id=id,model=worker_model,sampled_at=now,provider_key_id='fallback',
+             gemini_enabled=['fixture_primary','fallback'],gemini_model_observations={model_name:{'fixture_primary':outcome}})
+ def observation(*workers):
+  return key_observation('fixture_primary',workers,now,True)
+ assert observation(worker('recent',30))['status']=='errors'
+ assert observation(worker('old',3*86400))['errors']==[model+' HTTP 524']
+ assert observation(worker('old',3*86400),worker('unused',30,model_name='gemini-4-carbon'))['status']=='errors'
+ assert observation(worker('last ok',10800,'working'),worker('later failure',3700))['status']=='errors'
+ assert observation(worker('last ok',10799,'working'),worker('later failure',3700))['status']=='errors'
+ healthy=observation(*(worker(str(i),100+i,'working') for i in range(4)),worker('recent',30))
+ assert healthy['status']=='errors'
+
+
+def test_route_turns_count_long_launch_progress_and_short_failures(tmp_path):
+ store=Store(tmp_path/'db')
+ key={'id':'fixture_backup','name':'Gemini primary','endpoint':'https://relay-b.example','family':'gemini','enabled':True}
+ launch=15000
+ def record(at,*workers):
+  store.record(dict(host='worker-a',sampled_at=at,provider_keys=[key],
+                    workers=[dict(w,sampled_at=at) for w in workers]))
+ def long_reply(reply,tool=None):
+  return row(provider_key_id='fixture_backup',gemini_enabled=['fixture_backup'],gemini_attempt_started=launch,
+             started_at=launch,last_response=reply,last_tool=tool,gemini_model_observations={
+              'carbon':{'fixture_backup':dict(at=19901,attempted_at=launch,status='working')}})
+ def failed(at):
+  return row(id='short',provider_key_id='fixture_backup',started_at=at,last_response=None,
+             state='retrying',error={'category':'provider_unavailable','http_status':524})
+ record(15305,long_reply(15300))
+ record(19910,long_reply(19901,19901),failed(19905))
+ record(19940,long_reply(19920,19930),failed(19935))
+ record(19970,long_reply(19950,19930),failed(19935))
+ record(20000,long_reply(19990,19930),failed(19935))
+ record(20110,long_reply(20100,19930),failed(20105))
+ result=Store(tmp_path/'db').view(20110)['provider_keys'][0]
+ assert (result['recent_successes'],result['recent_attempts'])==(6,9)
+ expected=[[0,0] for _ in range(18)]
+ expected[1]=[1,1]
+ expected[-2:]=[[5,7],[1,2]]
+ assert result['history_counts']==expected
+ assert Store(tmp_path/'db').view(23706)['provider_keys'][0]['recent_attempts']==0
+
+
+def test_installation_profile_inventories_gemini_uk_and_api_best(tmp_path,monkeypatch):
+ import fleet_collect as f
+ key='fixture-shared-key'
+ uk='https://relay-a.example'
+ best='https://relay-b.example'
+ env={'RSTATION_WORKER_GEMINI_API_KEY':key,'RSTATION_WORKER_GEMINI_BASE_URL':best}
+ profile={**env,'RSTATION_WORKER_GEMINI_BACKUP_API_KEY':key,
+          'RSTATION_WORKER_GEMINI_BACKUP_BASE_URL':uk}
+ allowed=[f.key_metadata(key,url,'gemini',i,'fixture')['id'] for i,url in enumerate((uk,best))]
+ assert allowed[0]!=allowed[1]
+ (tmp_path/'.env').write_text('\n'.join(f'{name}={value}' for name,value in profile.items()))
+ monkeypatch.setattr(f,'process_provider_environment',lambda pid,token:env if pid==123 else {})
+ run=tmp_path/'agent_data'/'run';runtime=run/'gemini_1'/'.runtime'
+ runtime.mkdir(parents=True)
+ (run/'run.json').write_text(json.dumps({'workers':[{'name':'gemini_1','kind':'gemini','model':'carbon'}]}))
+ (run/'controller.json').write_text(json.dumps({'pid':123}))
+ (runtime/'state.json').write_text(json.dumps({'status':'running','gemini_rotation':{
+  'version':1,'enabled':allowed,'key':allowed[0]}}))
+ (tmp_path/'gemini-routing.json').write_text(json.dumps({'enabled':allowed,'include_installation_profile':True}))
+ snapshot=f.collect([tmp_path],'worker-b')
+ assert snapshot['workers'][0]['provider_key_id']==allowed[0]
+ assert {k['endpoint'] for k in snapshot['provider_keys']}=={uk,best}
+ store=Store(tmp_path/'db')
+ store.record(snapshot)
+ result={k['endpoint']:k for k in store.view(snapshot['sampled_at'])['provider_keys']}
+ assert result[uk]['workers']==1 and result[best]['workers']==0
+
+
 def test_concurrent_key_inventory_writes(tmp_path):
  store=Store(tmp_path/'db');errors=[]
  def write(host):
@@ -211,7 +399,7 @@ def test_concurrent_key_inventory_writes(tmp_path):
 @pytest.fixture(autouse=True)
 def no_live_profile_reads_in_tests(monkeypatch):
  import fleet_collect as f
- monkeypatch.setattr(f,'profile_environment',lambda root:{})
+ monkeypatch.setattr(f,'profile_environment',lambda *args:{})
 
 
 def test_unreadable_process_profile_needs_matching_saved_fingerprint(tmp_path,monkeypatch):
@@ -280,7 +468,7 @@ def test_conflicting_canonical_names_do_not_pick_arbitrary_alias(tmp_path):
 
 def test_numeric_provider_prefix_is_a_valid_canonical_name():
  from fleet_collect import canonical_key_name
- assert canonical_key_name('4router_gemini_council')=='4router_gemini_council'
+ assert canonical_key_name('9relay_gemini_example')=='9relay_gemini_example'
 
 
 @pytest.mark.parametrize('family',['codex','claude','gemini'])
@@ -348,7 +536,7 @@ def test_corrected_inventory_removes_old_generic_identity_without_erasing_histor
  ('example_cc逆向_rStation','example_cc逆向_rstation'),
  ('example_Claude Code-稳定_rStation_2','example_claude_code_稳定_rstation_2'),
  ('sample_gemini_expensive_personal','sample_gemini_expensive_personal'),
- ('4router_gemini_council','4router_gemini_council'),
+ ('9relay_gemini_example','9relay_gemini_example'),
 ])
 def test_actual_token_group_names_normalize_and_survive_store(tmp_path,raw,expected):
  from fleet_collect import canonical_key_name
