@@ -1,6 +1,8 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -123,31 +125,44 @@ def test_claude_resume_flags_and_error_semantics(tmp_path):
     assert not ResearchManager.completed(Session())
 
 def test_resume_budget_and_provider_rotation(tmp_path,monkeypatch):
+    import recovery
+    from providers import RETRY_FIRST_SECONDS, path_for
+
     c=cfg(tmp_path);e=env(tmp_path,"codex")
-    e.update(RSTATION_WORKER_CODEX_BACKUP_API_KEY="backup",RSTATION_WORKER_CODEX_BACKUP_BASE_URL="http://127.0.0.1:2")
-    m=ResearchManager(tmp_path,c,e)
-    monkeypatch.setattr(m,"_probe_primary",lambda worker:False)
+    run = tmp_path / 'roster'
+    path_for(run).write_text('CODEX_PROVIDERS=primary,backup\n'
+                             'CODEX_primary_API_KEY=fixture-primary\n'
+                             'CODEX_primary_BASE_URL=http://127.0.0.1:1\n'
+                             'CODEX_backup_API_KEY=fixture-backup\n'
+                             'CODEX_backup_BASE_URL=http://127.0.0.1:2\n')
+    now = [100000.]
+    monkeypatch.setattr(recovery.time, 'time', lambda: now[0])
+    m=ResearchManager(run,c,e)
     name="codex_1";s=m.states[name]
     try:
-        s.update(token="existing",spawn=1,resumes=14,launches=1)
+        s.update(token="existing",spawn=1,resumes=14,launches=1,launch_route_id='primary')
         assert m._next_cli_job_launch(name,m._load_cli_job_state(name)) is None
         assert s["token"]=="existing" and s["resumes"]==0
-        assert s["next"]>time.time()
+        assert s["next"]>now[0]
+        assert s['route_current'] == 'backup'
+        assert m._next_cli_job_launch(name,m._load_cli_job_state(name)) is None
+        now[0] = s['next']
+        decision = m._next_cli_job_launch(name,m._load_cli_job_state(name))
+        assert decision.is_resume and decision.resume_token == 'existing'
+        claimed = m._claim_cli_job_launch(name, 'launch_000002', decision)
+        spec = m._build_cli_job_launch_spec(name, 'launch_000002', decision, claimed)
+        assert spec.env['CODEX_API_KEY'] == 'fixture-backup'
         # A positively invalidated session is the separate fresh-context case.
         s["session_unavailable"]=True
         m._schedule_cli_job_fresh_attempt(name,None,CliJobFailure("session_unavailable",False,"gone"))
-        assert s["token"] is None and s["route_offset"]==1
-        s.update(next=0)
+        assert s["token"] is None and s['route_current'] == 'backup'
+        now[0] += RETRY_FIRST_SECONDS
         d=m._next_cli_job_launch(name,m._load_cli_job_state(name))
         claimed=m._claim_cli_job_launch(name,"launch_test",d)
         spec=m._build_cli_job_launch_spec(name,"launch_test",d,claimed)
-        assert spec.env["CODEX_API_KEY"]=="backup"
+        assert not d.is_resume
+        assert spec.env["CODEX_API_KEY"]=="fixture-primary"
         assert "CONTINUATION.md" in spec.prompt and "interrupted" in spec.prompt
-        for count in [0,1,2,3,4]:
-            s["route_offset"]=0
-            d=CliJobLaunchDecision("resume",1,count,"existing",count)
-            spec=m._build_cli_job_launch_spec(name,"launch_test",d,s)
-            assert spec.env["CODEX_API_KEY"]==("test-codex" if count//2%2==0 else "backup")
     finally:m.close()
 
 def test_claude_dedicated_backup_routes():
@@ -164,6 +179,31 @@ def test_unselected_provider_credentials_are_not_used_for_claude():
     with pytest.raises(ValueError, match='CLAUDE_API_KEY'):
         routes('claude', {'CODEX_API_KEY':'test-key', 'CODEX_BASE_URL':'http://codex.example',
                          'ANTHROPIC_AUTH_TOKEN':'other-profile'})
+
+
+@pytest.mark.parametrize('kind', ['codex', 'claude'])
+def test_legacy_only_worker_credentials_are_rejected(tmp_path, monkeypatch, kind):
+    import main
+    from providers import path_for
+
+    config = cfg(tmp_path, kind)
+    run = tmp_path / 'roster'
+    environment = {
+        'CODEX_API_KEY': 'fixture-legacy', 'CODEX_BASE_URL': 'https://legacy.example',
+        'CODEX_ADVANCED_API_KEY': 'fixture-legacy', 'CODEX_ADVANCED_BASE_URL': 'https://legacy.example',
+        'ANTHROPIC_AUTH_TOKEN': 'fixture-legacy', 'ANTHROPIC_API_KEY': 'fixture-legacy',
+        'ANTHROPIC_BASE_URL': 'https://legacy.example', 'CLAUDE_CODE_API_KEY': 'fixture-legacy',
+        'CLAUDE_CODE_BASE_URL': 'https://legacy.example',
+    }
+    monkeypatch.setattr(main, 'check_machine', lambda *_: None)
+    provider_file = path_for(run)
+    with pytest.raises(ValueError, match=r'No provider file.*providers\.env'):
+        main.preflight(config, environment, run)
+    family = kind.upper()
+    provider_file.write_text(f'{family}_PROVIDERS=fixture\n'
+                             f'{family}_fixture_API_KEY=fixture-named\n'
+                             f'{family}_fixture_BASE_URL=https://named.example\n')
+    main.preflight(config, environment, run)
 
 
 def test_prompts_open_closed_and_proxy(tmp_path):
@@ -247,13 +287,15 @@ def test_proxy_real_http_post_and_connect():
         assert seen==[("/test",b"data"),("/tunnel",b"x")]
     finally:server.shutdown();server.server_close()
 
-def test_private_paths_ignored():
-    repo=ROOT
-    private_paths=[ROOT/p for p in [".env",".env.local",".venv/bin/python","agent_data/secret","auth.json",".claude/session","worker.log"]]
+def test_private_paths_ignored(tmp_path):
+    repo = tmp_path
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    shutil.copyfile(ROOT / ".gitignore", repo / ".gitignore")
+    private_paths=[repo/p for p in [".env",".env.local",".venv/bin/python","agent_data/secret","auth.json",".claude/session","worker.log","providers.env","site.local.json"]]
     result=subprocess.run(["git","check-ignore","--no-index"]+list(map(str,private_paths)),cwd=repo,capture_output=True,text=True)
     assert result.returncode==0
     assert set(result.stdout.splitlines())==set(map(str,private_paths))
-    source=subprocess.run(["git","check-ignore","--no-index",str(ROOT/"main.py")],cwd=repo,capture_output=True,text=True)
+    source=subprocess.run(["git","check-ignore","--no-index",str(repo/"main.py")],cwd=repo,capture_output=True,text=True)
     assert source.returncode==1
 
 def test_connect_failure_closes_tunnel_without_plaintext_error():
@@ -289,7 +331,22 @@ def test_native_requires_explicit_isolated_mode(monkeypatch):
     monkeypatch.setattr(common,"fetch_guide",lambda *a:"# rStation\n**Isolated research setting: external web access is disabled.**")
     with pytest.raises(ValueError,match="isolated"):common.problem_info("http://localhost","p")
 
-def test_gpu_helper_cli_options(tmp_path):
+@pytest.fixture
+def installed_launcher(tmp_path):
+    launcher = tmp_path / "launcher"
+    launcher.mkdir()
+    for source in [ROOT / "agents", *ROOT.glob("*.py")]:
+        shutil.copy2(source, launcher)
+    for folder in ("prompts", "skills", "vendor"):
+        shutil.copytree(ROOT / folder, launcher / folder, ignore=shutil.ignore_patterns("__pycache__"))
+    python = launcher / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    return launcher
+
+
+def test_gpu_helper_cli_options(tmp_path, monkeypatch, installed_launcher):
+    monkeypatch.setattr("main.ROOT", installed_launcher)
     c=cfg(tmp_path);c["workers"][0]["gpus"]=[0];save(tmp_path/"run.json",c);prepare_workspaces(tmp_path,c)
     result=subprocess.run([str(tmp_path/"codex_1/gpu-run"),"--count","1","--timeout","2","--",sys.executable,"-c","print('gpu-cli-ok')"],capture_output=True,text=True,timeout=10)
     assert result.returncode==0,result.stderr
@@ -416,8 +473,14 @@ def test_claude_bare_avoids_project_instructions(tmp_path):
     assert "--bare" in result.command
     assert "--fork-session" not in result.command
 
-def test_four_worker_tmux_start_stop_resume(tmp_path):
+def test_four_worker_tmux_start_stop_resume(tmp_path, installed_launcher):
     import http.server
+    from conftest import write_mock_providers
+
+    tmux = [shutil.which("tmux"), "-f", "/dev/null", "-S", str(tmp_path / "tmux.sock")]
+    tmux_shim = tmp_path / "tmux"
+    tmux_shim.write_text("#!/bin/sh\nexec " + shlex.join(tmux) + ' "$@"\n')
+    tmux_shim.chmod(0o755)
     class API(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             data={"category":"open_ended","status":"open"}
@@ -462,9 +525,13 @@ else:
  print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}),flush=True)
  print(json.dumps({"type":"result","result":"Hello","session_id":"integration-session","is_error":False}),flush=True)
 ''')
-    e["RSTATION_AGENT_DATA"]=str(tmp_path/"data")
+    data = tmp_path / "data"
+    data.mkdir()
+    write_mock_providers(data / "providers.env", e)
+    e["RSTATION_AGENT_DATA"] = str(data)
+    e["PATH"] = str(tmp_path) + os.pathsep + e["PATH"]
     name="integration_"+str(os.getpid())
-    cli=[str(ROOT/"agents")]
+    cli=[str(installed_launcher/"agents")]
     run=tmp_path/"data"/name
     try:
         r=subprocess.run(cli+["start","test_problem","--codex","2","--claude","2","--gemini","0","--no-council","--no-coder","--name",name,"--url",f"http://127.0.0.1:{server.server_port}"],env=e,capture_output=True,text=True,timeout=45)
@@ -475,7 +542,7 @@ else:
             if all(s.get("last_response") for s in states):break
             time.sleep(.2)
         assert all(s.get("last_response") for s in states)
-        panes=subprocess.check_output(["tmux","list-panes","-t","rs-"+name],text=True).splitlines()
+        panes=subprocess.check_output([*tmux,"list-panes","-t","rs-"+name],text=True).splitlines()
         assert len(panes)==4
         r=subprocess.run(cli+["status",name,"--json"],env=e,capture_output=True,text=True,timeout=10)
         rows=json.loads(r.stdout)[0]["workers"];assert len(rows)==4 and all(w["last_response"] for w in rows)
@@ -507,7 +574,7 @@ else:
         assert all(s.get("launches",0)>=2 for s in states)
     finally:
         if (run/"run.json").exists():subprocess.run(cli+["stop",name],env=e,capture_output=True,timeout=45)
-        subprocess.run(["tmux","kill-session","-t","rs-"+name],capture_output=True)
+        subprocess.run([*tmux,"kill-server"],capture_output=True)
         server.shutdown();server.server_close()
 
 @pytest.mark.parametrize("kind",["codex","claude"])
@@ -550,7 +617,7 @@ def test_confirmed_missing_session_allows_fresh_context(tmp_path,kind,message):
         assert m.states[name]["token"] is None
     finally:m.close()
 
-def test_two_gpu_experiments_same_worker_never_exceed_limit(tmp_path):
+def test_two_gpu_experiments_same_worker_never_exceed_limit(tmp_path, installed_launcher):
     c=cfg(tmp_path);c["workers"][0]["gpus"]=[0,1];save(tmp_path/"run.json",c)
     runtime=tmp_path/"codex_1/.runtime";runtime.mkdir(parents=True)
     log=tmp_path/"intervals"
@@ -559,7 +626,7 @@ def test_two_gpu_experiments_same_worker_never_exceed_limit(tmp_path):
     helpers=[]
     try:
         for _ in range(2):
-            helpers.append(subprocess.Popen([str(ROOT/"agents"),"_gpu",str(tmp_path),"codex_1","--"]+command,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True))
+            helpers.append(subprocess.Popen([str(installed_launcher/"agents"),"_gpu",str(tmp_path),"codex_1","--"]+command,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True))
         for helper in helpers:
             _,err=helper.communicate(timeout=20);assert helper.returncode==0,err
         running=0;peak=0
@@ -714,7 +781,10 @@ def test_dedicated_worker_routes_do_not_inherit_station(kind,role):
 @pytest.mark.parametrize("kind", ["codex", "claude"])
 @pytest.mark.parametrize("legacy", ["default", "missing", "null"])
 @pytest.mark.parametrize("route_index", [0, 1])
-def test_default_direct_model_keeps_research_proxy_on_resume(tmp_path, kind, legacy, route_index):
+def test_default_direct_model_keeps_research_proxy_on_resume(tmp_path, monkeypatch, kind, legacy, route_index):
+    monkeypatch.setattr(Router, '__enter__', lambda self: self)
+    monkeypatch.setattr(Router, '__exit__', lambda *args: None)
+    monkeypatch.setattr(Router, 'url', 'http://127.0.0.1:49153', raising=False)
     c=cfg(tmp_path,kind);e=env(tmp_path,kind)
     if legacy=="missing":c.pop("model_api_proxy")
     elif legacy=="null":c["model_api_proxy"]=None
@@ -722,15 +792,18 @@ def test_default_direct_model_keeps_research_proxy_on_resume(tmp_path, kind, leg
     role="RSTATION_WORKER_"+kind.upper()
     e.update(HTTPS_PROXY="http://inherited.example:49152",ALL_PROXY="http://inherited.example:49153")
     e.update({role+"_BASE_URL":"https://model.example/v1",
-              role+"_HTTPS_PROXY":"http://profile.example:49152",
               role+"_BACKUP_API_KEY":"test-backup",
-              role+"_BACKUP_BASE_URL":"https://backup.example/v1",
-              role+"_BACKUP_HTTPS_PROXY":"http://backup-proxy.example:49152"})
+              role+"_BACKUP_BASE_URL":"https://backup.example/v1"})
+    # The model legs have no explicit proxy in the named provider file.
+    # Legacy process-wide proxy variables must still be ignored.
     m=ResearchManager(tmp_path,c,e,probe=True);name=kind+"_1"
     try:
-        d=CliJobLaunchDecision("resume",1,0,"existing",route_index*2)
-        spec=m._build_cli_job_launch_spec(name,"launch_test",d,m.states[name])
+        pool=m.provider_pool(name)
+        d=CliJobLaunchDecision("resume",1,0,"existing")
+        spec=m._build_cli_job_launch_spec(name,"launch_test",d,{'route_launch': (pool, pool[route_index])})
         router=m.routers[name]
+        key_var = "CODEX_API_KEY" if kind == "codex" else "ANTHROPIC_API_KEY"
+        assert spec.env[key_var] == pool[route_index].api_key
         assert spec.env["HTTPS_PROXY"]==router.url
         assert router.upstream("model.example") is None
         assert router.upstream("backup.example") is None

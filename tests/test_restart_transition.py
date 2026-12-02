@@ -51,6 +51,8 @@ def test_stop_selected_native_when_busy_controller_delays_pause(tmp_path, monkey
     monkeypatch.setattr(gpu, 'stop_group', stop)
     monkeypatch.setattr(gpu, 'reap_orphan_gpu_jobs', lambda *a,**k: None)
     monkeypatch.setattr(rt.HostTransition, '_read_only', lambda *a: None)
+    monkeypatch.setattr(rt.HostTransition, '_check_successor_startup', lambda *a: None)
+    monkeypatch.setattr(rt, 'native_running', lambda pid, token: pid == 200 and selected_alive[0])
     times=iter([0,41,42]);monkeypatch.setattr(rt.time,'monotonic',lambda:next(times))
     host=rt.HostTransition()
     host.stop_predecessor(dict(id='operation',workspace=str(old),run=str(old.parent),worker='codex_1',unix_user=pwd.getpwuid(os.getuid()).pw_name))

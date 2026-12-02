@@ -58,6 +58,12 @@ def test_real_child_tools_recovery_and_preservation(tmp_path, monkeypatch, mode)
         w.next_check = 0
         result = w.check(p.pid)
         if mode in {'stdin', 'self_poll'}:
+            def blocked_tool():
+                w.next_check = 0
+                return w.check(p.pid)
+
+            if result is None:
+                result = wait_for(blocked_tool)
             assert result['action'] == 'terminate_blocked_tool'
             assert result['pid'] != p.pid
             assert p.poll() is None
@@ -162,6 +168,7 @@ def test_supervisor_wait_and_permission_uncertainty_are_preserved(monkeypatch):
 def test_claude_completed_without_replay_resumes_with_queue_intact(tmp_path, monkeypatch):
     import live_watchdog as mod
     import live_cli
+    from messages import Messages
     monkeypatch.setattr(mod, 'group_has_work', lambda *args: False)
     monkeypatch.setattr(live_cli, 'group_has_work', lambda *args: False)
     script = tmp_path/'native.py'
@@ -171,25 +178,29 @@ def test_claude_completed_without_replay_resumes_with_queue_intact(tmp_path, mon
     args = SimpleNamespace(workspace=str(tmp_path), kind='claude', model='test',
                            prompt='Continue.', conversation='saved')
     args.command = [sys.executable, str(script), '--model', 'test', 'Continue.']
+    mailbox = Messages(tmp_path)
+    acknowledged = mailbox.add('Previously acknowledged instruction')
+    mailbox.mark([acknowledged], 'received', native_session='saved')
     cli = LiveCLI(args)
-    cli.messages.add('Pending supervisor instruction')
-    cli.messages.add('Later operator instruction')
+    pending = cli.messages.add('Pending supervisor instruction')
+    later = []
     original = cli.watchdog.check
     def elapsed_quiet_period(*args, **kwargs):
         cli.watchdog.next_check = 0
         if kwargs.get('missing_replay'):
+            if not later:
+                later.append(cli.messages.add('Later operator instruction'))
             cli.watchdog.last_activity -= 61
         return original(*args, **kwargs)
     monkeypatch.setattr(cli.watchdog, 'check', elapsed_quiet_period)
     with pytest.raises(RuntimeError, match='Native CLI stalled'):
         cli.run()
-    # Initial delivery batches the pending messages; neither has a native receipt.
-    assert [m['status'] for m in cli.messages.list()] == ['sent', 'sent']
-    cli.messages.recover()
-    assert [m['status'] for m in cli.messages.list()] == ['queued', 'queued']
+    assert [m['status'] for m in cli.messages.list()] == ['delivered', 'sent', 'queued']
     assert cli.child.poll() is not None
-    cli.messages.recover()
-    assert [m['status'] for m in cli.messages.list()] == ['queued', 'queued']
+    resumed = LiveCLI(args)
+    assert resumed.native_session == 'saved'
+    assert [m['id'] for m in resumed.messages.pending(native_session='saved')] == [pending, *later]
+    assert [m['status'] for m in resumed.messages.list()] == ['delivered', 'queued', 'queued']
 
 
 @pytest.mark.parametrize('protection', ['activity', 'descendant', 'experiment', 'permission', 'none'])

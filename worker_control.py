@@ -11,7 +11,9 @@ from pathlib import Path
 import time
 import uuid
 
-from common import alive, lock, pid_token, read, save
+import providers
+
+from common import ROOT, alive, lock, pid_token, read, save
 from fresh_approval import (approved, canonical_uuid, digest, fields, identifier, integer,
                             read_record, valid_request, valid_workspace)
 
@@ -33,6 +35,13 @@ def base_settings(config, name):
 
 def effective_worker(worker, state):
     return {**worker, **state.get('worker_control', {}).get('settings', {})}
+
+
+def snapshot(config, name, state):
+    base = base_settings(config, name)
+    return dict(base_sha256=fingerprint(base), model=effective_worker(base['worker'], state)['model'],
+                control_revision=state.get('worker_control', {}).get('revision', 0),
+                session_id=state.get('token'))
 
 
 def runtime(run, name):
@@ -107,16 +116,31 @@ def fresh_receipt(request_id):
 
 def fresh_process_absent(folder, state, old_group=None):
     """Treat an occupied PID with a different token as ambiguous too."""
-    from live_watchdog import group_has_work
+    from live_watchdog import descendants, group_has_work
     native = read(folder / 'live_input.json', {})
-    if any(pid and pid_token(pid) for pid in (state.get('pid'), native.get('pid'))):
+    pids = {state.get('pid'), native.get('pid')} - {None, 0}
+    if any(pid_token(pid) or descendants(pid) for pid in pids):
         return False
-    groups = {state.get('pid'), state.get('last_process_group'), old_group} - {None, 0}
+    groups = pids | ({state.get('last_process_group'), old_group} - {None, 0})
     return not any(group_has_work(group, set()) for group in groups)
 
 
+def launch_process_absent(manager, name, state):
+    """Discard the stream's tool cache once the recorded launch has exited."""
+    session = manager.active_sessions.get(name)
+    if session is not None and session.process.poll() is None:
+        return False
+    try:
+        absent = fresh_process_absent(manager.run / name / '.runtime', state)
+    except (OSError, ValueError, TypeError):
+        return False
+    if not absent:
+        return False
+    manager.pending_tools.pop(name, None)
+    return True
+
+
 def queue_fresh(run, name, *, expected_revision, expected_session, request_id, environment=None):
-    from provider_control import operator_pool, require_provider_current, snapshot
     require_uuid(request_id)
     if not integer(expected_revision, maximum=2**63-2) or not identifier(expected_session):
         raise ValueError('Supply the saved session ID and a nonnegative expected revision from worker status.')
@@ -125,9 +149,9 @@ def queue_fresh(run, name, *, expected_revision, expected_session, request_id, e
     spec = dict(action='fresh', expected_revision=expected_revision, expected_session=expected_session)
     with control_lock(folder):
         previous = read_request(folder)
-        directory = (environment or {}).get('RSTATION_FRESH_APPROVAL_DIR')
-        approval = approved(request_id, directory=directory) if directory is not None else approved(request_id)
-        receipt = read_receipt(folder, request_id) if approval and approval['request']['workspace'] == workspace_identity(folder) else None
+        receipt = read_receipt(folder, request_id)
+        if receipt and (receipt['worker'] != name or receipt['workspace'] != workspace_identity(folder)):
+            receipt = None
         for existing in (receipt, previous):
             if existing and existing['id'] == request_id:
                 if existing['spec'] != spec:
@@ -145,23 +169,17 @@ def queue_fresh(run, name, *, expected_revision, expected_session, request_id, e
             raise ValueError('Worker session or revision changed; read worker status again.')
         if not fresh_process_absent(folder, state):
             raise ValueError('Wait for the saved wrapper, native CLI and their process group to exit.')
-        require_provider_current(run, name, state)
-        pool = operator_pool(run, name, state, os.environ if environment is None else environment)
-        pool_hash = fingerprint(pool)
-        if identity['pool_sha256'] != pool_hash:
-            raise ValueError('Run with the current controller provider configuration.')
-        route = identity['pin']
-        if route is None:
-            route = state.get('route_index', (worker.get('route_seed', 0) + state.get('route_offset', 0)) % len(pool)) + 1
-        if not 1 <= route <= len(pool):
-            raise ValueError('The saved route is outside the current provider pool.')
+        pool = providers.for_worker(run, name, worker['kind'])
+        route = state.get('launch_route_id') or (pool[0].name if pool else None)
+        if route not in {provider.name for provider in pool}:
+            raise ValueError('The saved provider is unavailable.')
         request = dict(id=request_id, spec=spec, worker=name, status='pending',
                        workspace=workspace_identity(folder), identity=identity,
                        route=route, previous_launch=state.get('launches', 0),
                        process_group=state.get('pid') or state.get('last_process_group'),
                        expected_block=state.get('blocked_reason'))
-        if not valid_request(request) or (approval and approval['request'] != request):
-            raise ValueError('Invalid proposal or request UUID already approved for different settings.')
+        if not valid_request(request):
+            raise ValueError('Invalid fresh conversation request.')
         durable_write(folder, 'worker-control-request.json', request)
         return request
 
@@ -203,18 +221,21 @@ def finish_fresh(folder, request, **fields):
 
 
 def process_fresh(manager, name, folder, request):
-    from provider_control import provider_update_pending, snapshot
     approval = approved(request['id'])
     if approval is None:
-        return  # Proposal stays pending until an operator independently approves it.
-    if approval['request'] != request or request['worker'] != name or request['workspace'] != workspace_identity(folder):
+        return
+    if approval['request'] != request:
         reject_malformed(folder, 'Fresh proposal differs from the operator approval.')
+        return
+    if request['worker'] != name or request['workspace'] != workspace_identity(folder):
+        reject_malformed(folder, 'Fresh request belongs to another workspace.')
         return
     if read_receipt(folder, request['id']):
         finish_fresh(folder, request)
         return
     state = manager.states[name]
-    if fresh_state_approval(folder, state, record=approval):
+    fresh = fresh_state_record(folder, state)
+    if fresh and fresh['request'] == request:
         sync_directory(folder)
         finish_fresh(folder, request, status='applied', revision=state['worker_control']['revision'])
         return
@@ -223,14 +244,15 @@ def process_fresh(manager, name, folder, request):
     if (name in manager.active_sessions or not fresh_process_absent(folder, state, request.get('process_group'))):
         return
     current = read(manager.run / 'run.json', {})
+    worker = manager.worker(name)
+    route = request['route']
+    available = {provider.name for provider in manager.provider_pool(name)}
     if (request['identity'] != snapshot(current, name, state) or
             request['identity'] != snapshot(manager.config, name, state) or
-            request['workspace'] != workspace_identity(folder) or
-            request['identity']['pool_sha256'] != fingerprint(manager.provider_pool(name)) or
-            request['route'] > len(manager.provider_pool(name)) or
+            request['workspace'] != workspace_identity(folder) or route not in available or
             request['previous_launch'] != state.get('launches', 0) or
             request['expected_block'] != state.get('blocked_reason') or
-            (folder / 'session-adoption.json').exists() or provider_update_pending(manager.run, name, state)):
+            (folder / 'session-adoption.json').exists()):
         finish_fresh(folder, request, status='rejected', reason='Worker, session, configuration or routes changed.')
         return
 
@@ -239,7 +261,10 @@ def process_fresh(manager, name, folder, request):
         evidence = read_record(folder / archive)
     except (OSError, ValueError, RecursionError):
         evidence = None
-    if not isinstance(evidence, dict) or evidence.get('request') != request or evidence.get('state') != state:
+    # Keep the original pre-commit snapshot when a controller restarts after
+    # writing the archive but before committing the new conversation state.
+    if (not isinstance(evidence, dict) or evidence.get('request') != request
+            or not isinstance(evidence.get('state'), dict)):
         launch = state.get('launches', 0)
         durable_write(folder, archive, dict(request=request, state=state, archived_at=time.time(),
             previous_transcript=f'launch_{launch:06d}/transcript.jsonl' if launch else None,
@@ -248,18 +273,24 @@ def process_fresh(manager, name, folder, request):
     control = state.get('worker_control', {})
     updated['worker_control'] = dict(revision=request['spec']['expected_revision'] + 1,
         request_id=request['id'], session_id=None, settings=control.get('settings', {}),
-        provider_route=request['identity']['pin'], pool_sha256=request['identity']['pool_sha256'],
         base_sha256=request['identity']['base_sha256'])
-    updated['fresh_session'] = dict(id=request['id'], native_id=approval['native_id'], route=request['route'],
+    native_id = approval['native_id']
+    if native_id == request['spec']['expected_session']:
+        finish_fresh(folder, request, status='rejected', reason='Request ID matches the saved session.')
+        return
+    updated['fresh_session'] = dict(id=request['id'], native_id=native_id, route=request['route'], request=request,
         previous_session_id=request['spec']['expected_session'], workspace=request['workspace'], phase='ready')
-    seed = manager.worker(name).get('route_seed', 0)
+    if worker['kind'] == 'gemini':
+        updated['fresh_session'].update(backend='gemini')
+        for key in ('gemini_rotation', 'gemini_outage', 'gemini_recovery_route', 'gemini_failed_claim_repair',
+                    'response_step', 'response_text', 'response_before_step'):
+            updated.pop(key, None)
     updated.update(token=None, pid=None, resumes=0, next=0, route_count=0,
-                   route_offset=request['route'] - 1 - seed, status='continuing')
+                   status='continuing')
     for key in ('pid_token', 'last_process_group', 'blocked_reason', 'worker_control_hold', 'session_adoption',
                 'session_unavailable', 'session_failure_streak', 'session_recovery', 'claude_compaction',
                 'provider_interrupt', 'kill_after', 'api_retries', 'last_error', 'last_failure_category'):
         updated.pop(key, None)
-    updated['providers'].pop('session_id', None)
     write(folder, 'state.json', updated)
     manager.states[name] = updated
     manager._endpoint_resume_counts[name] = 0
@@ -272,20 +303,29 @@ def fresh_start_failed(state, category=None):
     if fresh.get('phase') != 'started':
         return False
     fresh['phase'] = 'unconfirmed'
-    state.update(status='blocked', blocked_reason='model_refusal' if category == 'model_refusal' else 'fresh_session_unconfirmed',
+    hold = category == 'model_refusal' or (fresh.get('backend') == 'gemini' and category == 'session_identity_conflict')
+    state.update(status='blocked', blocked_reason=category if hold else 'fresh_session_unconfirmed',
                  next=0, last_failure_category=category or 'fresh_session_unconfirmed')
     return True
 
 
 def bind_fresh_session(state, launch, event):
     fresh = state.get('fresh_session', {})
+    if fresh.get('backend') == 'gemini':
+        from gemini_failover import conversation_ids
+        sid = event.get('conversation_id')
+        if (fresh.get('phase') != 'started' or fresh['launch'] != launch or event.get('event') != 'init'
+                or not canonical_uuid(sid) or sid == fresh['previous_session_id'] or conversation_ids(event) != {sid}):
+            return False
+        fresh.update(phase='bound', native_id=sid)
+        state['token'] = state['worker_control']['session_id'] = sid
+        state.setdefault('gemini_rotation', {})['session'] = sid
+        return True
     if (fresh.get('phase') == 'started' and fresh['launch'] == launch and
             event.get('type') == 'system' and event.get('subtype') == 'init' and
             event.get('session_id') == fresh['native_id']):
         fresh['phase'] = 'bound'
         state['token'] = state['worker_control']['session_id'] = fresh['native_id']
-        if state['providers'].get('revision'):
-            state['providers']['session_id'] = fresh['native_id']
         return True
     return False
 
@@ -296,21 +336,74 @@ def recover_fresh_session(folder, state):
         return
     from station.workers.job_manager import CliJobManager
     path = folder / fresh['launch'] / 'transcript.jsonl'
+    if fresh.get('backend') == 'gemini':
+        from gemini_failover import conversation_ids
+        init, identities = None, set()
+        try:
+            with path.open() as transcript:
+                for line in transcript:
+                    if not line.endswith('\n'):
+                        break
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    identities.update(conversation_ids(event))
+                    if len(identities) > 1 or event.get('type') == 'rstation.native_identity_conflict':
+                        fresh_start_failed(state, 'session_identity_conflict')
+                        return
+                    if init is None and event.get('event') == 'init':
+                        init = event
+        except FileNotFoundError:
+            pass
+        if init and identities == conversation_ids(init) and bind_fresh_session(state, fresh['launch'], init):
+            return
+        fresh_start_failed(state)
+        return
     for event in CliJobManager._read_transcript_events(str(path)):
         if isinstance(event, dict) and bind_fresh_session(state, fresh['launch'], event):
             return
     fresh_start_failed(state)
 
 
-def fresh_state_approval(folder, state, *, record=None):
+def prior_session_only(folder, state):
+    fresh = state.get('fresh_session', {})
+    if (fresh.get('backend') != 'gemini' or fresh.get('phase') != 'unconfirmed'
+            or not fresh_state_record(folder, state)):
+        return False
+    path = folder / fresh['launch'] / 'transcript.jsonl'
+    try:
+        with path.open('rb') as transcript:
+            line = transcript.readline(65536)
+            if not line.endswith(b'\n') or transcript.read(1):
+                return False
+        event = json.loads(line)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (isinstance(event, dict) and event.get('event') == 'init'
+            and event.get('conversation_id') == fresh['previous_session_id']
+            and not event.keys() & {'type', 'step_update', 'result'})
+
+
+def fresh_state_record(folder, state):
     fresh = state.get('fresh_session')
     if not isinstance(fresh, dict) or not canonical_uuid(fresh.get('id')):
         return None
-    record = approved(fresh['id']) if record is None else record
-    if not record:
+    request = fresh.get('request')
+    gemini = fresh.get('backend') == 'gemini'
+    phase = fresh.get('phase')
+    sid = fresh.get('native_id')
+    record = approved(fresh['id'])
+    if not record or (request is not None and record['request'] != request):
         return None
     request = record['request']
-    phase = fresh.get('phase')
+    if gemini:
+        if phase == 'bound':
+            if not canonical_uuid(sid) or sid == request['spec']['expected_session']:
+                return None
+            record['native_id'] = sid
     if (request['id'] != fresh['id'] or request['worker'] != folder.parent.name or
             request['workspace'] != fresh.get('workspace') or request['workspace'] != workspace_identity(folder) or
             record['native_id'] != fresh.get('native_id') or request['route'] != fresh.get('route') or
@@ -334,10 +427,12 @@ def fresh_state_approval(folder, state, *, record=None):
             control.get('session_id') is not None or control.get('request_id') != request['id'] or
             control.get('revision') != request['spec']['expected_revision'] + 1 or
             (phase == 'started' and launch != f'launch_{count:06d}') or
-            any(control.get(key) != request['identity'][key] for key in ('base_sha256', 'pool_sha256')) or
-            control.get('provider_route') != request['identity']['pin']):
+            control.get('base_sha256') != request['identity']['base_sha256']):
         return None
     return record
+
+
+fresh_state_approval = fresh_state_record
 
 
 def validate_fresh_wrapper(workspace, request_id, model, command, kind, conversation):
@@ -345,13 +440,25 @@ def validate_fresh_wrapper(workspace, request_id, model, command, kind, conversa
     folder = work / '.runtime'
     with control_lock(folder):
         state = read(folder / 'state.json', {})
-        approval = fresh_state_approval(folder, state)
+        approval = fresh_state_record(folder, state)
+        fresh = state.get('fresh_session', {})
+        config = read(work.parent / 'run.json', {})
+        if kind == 'gemini':
+            from antigravity import model_selector
+            flags = {arg.partition('=')[0] for arg in command[1:]}
+            native_ok = (fresh.get('backend') == 'gemini' and base_settings(config, work.name)['worker']['kind'] == kind
+                         and not flags & {'--conversation', '--session-id', '--resume', '--continue', '-r', '-c'})
+            native_model = model_selector(model)
+        else:
+            native_ok = (kind == 'claude' and fresh.get('backend') != 'gemini' and '--resume' not in command
+                         and '--continue' not in command and approval and command.count('--session-id') == 1
+                         and command[-2:] == ['--session-id', approval['native_id']])
+            native_model = model
         if (not approval or approval['request']['id'] != request_id or state['fresh_session']['phase'] != 'started' or
-                kind != 'claude' or conversation or '--resume' in command or '--continue' in command or
-                command.count('--session-id') != 1 or command[-2:] != ['--session-id', approval['native_id']] or
-                command.count('--model') != 1 or command[command.index('--model') + 1:][:1] != [model] or
+                conversation or not native_ok or command.count('--model') != 1 or
+                command[command.index('--model') + 1:][:1] != [native_model] or
                 model != approval['request']['identity']['model'] or
-                fingerprint(base_settings(read(work.parent / 'run.json', {}), work.name)) != approval['request']['identity']['base_sha256'] or
+                fingerprint(base_settings(config, work.name)) != approval['request']['identity']['base_sha256'] or
                 state.get('pid') != os.getpid() or not alive(state['pid'], state.get('pid_token')) or
                 (folder / 'PAUSE').exists() or (work.parent / 'STOP').exists()):
             raise RuntimeError('Fresh conversation launch is no longer authorized.')
@@ -399,8 +506,10 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
                   change_route=False, restart=False, environment=None, request_id=None):
     run = Path(run)
     folder = runtime(run, name)
-    if not restart and model is None and not change_route:
-        raise ValueError('Select a model, provider route, or restart.')
+    if change_route or provider_route is not None:
+        raise ValueError('Set provider order in providers.env.')
+    if not restart and model is None:
+        raise ValueError('Select a model or restart.')
     if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 200 or any(c.isspace() for c in model)):
         raise ValueError('Use a nonempty model identifier without whitespace.')
     if type(expected_revision) is not int or expected_revision < 0:
@@ -411,8 +520,6 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
         config = read(run / 'run.json', {})
         state = read(folder / 'state.json', {})
         base = base_settings(config, name)
-        if base['worker']['kind'] == 'gemini' and provider_route is not None:
-            raise ValueError('Gemini automatically selects among enabled providers. Use auto.')
         control = state.get('worker_control', {})
         spec = dict(expected_revision=expected_revision, model=model, provider_route=provider_route,
                     change_route=change_route, restart=restart)
@@ -434,24 +541,18 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
             raise ValueError('Worker settings changed; read status and use its current revision.')
         if not state.get('token') or state.get('session_unavailable'):
             raise ValueError('A usable saved session is required; this command never starts a new conversation.')
-        if (state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed')
-                and not cancelled_control(run, name, base['worker']['kind'], state)):
+        if state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed'):
             raise ValueError('Resolve the existing worker block before requesting a settings change.')
         if any(state.get(key, {}).get('failure_category') in ('model_refusal', 'session_unavailable')
-               for key in ('session_adoption', 'worker_control', 'worker_control_hold')):
-
+                             for key in ('session_adoption', 'worker_control', 'worker_control_hold')):
             raise ValueError('Resolve the existing refusal or missing-session condition first.')
         if (folder / 'session-adoption.json').exists():
             raise ValueError('Finish the pending session adoption first.')
-        from provider_control import operator_pool
-        pool = operator_pool(run,name,state,os.environ if environment is None else environment)
-        if change_route and provider_route is not None and (type(provider_route) is not int or not 1 <= provider_route <= len(pool)):
-            raise ValueError('Provider route must be a one-based configured index, or auto.')
         work = folder.parent.resolve(strict=True); stat = work.stat()
         request = dict(id=request_id or str(uuid.uuid4()), spec=spec, created_at=time.time(),
                        session_id=state['token'], process_group=state.get('pid') or state.get('last_process_group'), expected_block=state.get('blocked_reason'), workspace=dict(path=str(work), device=stat.st_dev, inode=stat.st_ino),
-                       base_sha256=fingerprint(base), pool_sha256=fingerprint(pool), status='pending')
-        if receipt and 'id' not in receipt:
+                       base_sha256=fingerprint(base), status='pending')
+        if receipt and ('id' not in receipt or 'pool_sha256' in receipt):
             # The controller replaces the latest receipt when this request finishes.
             archive_legacy_receipt(folder, receipt)
         write(folder, 'worker-control-request.json', request)
@@ -466,8 +567,12 @@ def valid_timestamp(value):
 
 
 def valid_settings_request(value):
+    if isinstance(value, dict) and 'pool_sha256' in value:
+        if not digest(value['pool_sha256']):
+            return False
+        value = {key: item for key, item in value.items() if key != 'pool_sha256'}
     if not fields(value, 'id', 'spec', 'created_at', 'session_id', 'process_group', 'expected_block',
-                  'workspace', 'base_sha256', 'pool_sha256', 'status'):
+                  'workspace', 'base_sha256', 'status'):
         return False
     spec = value['spec']
     return (fields(spec, 'expected_revision', 'model', 'provider_route', 'change_route', 'restart') and
@@ -478,7 +583,7 @@ def valid_settings_request(value):
             (spec['change_route'] or spec['provider_route'] is None) and
             valid_timestamp(value['created_at']) and
             identifier(value['session_id']) and valid_workspace(value['workspace']) and
-            digest(value['base_sha256']) and digest(value['pool_sha256']) and
+            digest(value['base_sha256']) and
             (value['process_group'] is None or integer(value['process_group'], 1, 2**31-1)) and
             (value['expected_block'] is None or identifier(value['expected_block'])))
 
@@ -508,7 +613,8 @@ def reject_malformed(folder, reason):
 
 def checkpoint_requested(work):
     request = read_request(Path(work) / '.runtime')
-    return request if request and request['spec'].get('action') != 'fresh' else None
+    return request if request and request['spec'].get('action') != 'fresh' and any(
+        (request['spec']['model'] is not None, request['spec']['restart'])) else None
 
 
 def offer_checkpoint(cli):
@@ -524,11 +630,12 @@ def offer_checkpoint(cli):
 
 
 def has_jobs(work):
+    from gpu import registered_jobs
     from live_watchdog import group_has_work
     config = read(work.parent / 'run.json', {})
     ledger_path = config.get('gpu_coord_file')
     ledger = read(Path(ledger_path), {}) if ledger_path else {}
-    for job in (read(p, {}) for p in (work / '.runtime/gpu-jobs').glob('*.json')):
+    for job in registered_jobs(work):
         if (alive(job.get('pid'), job.get('token')) or
                 alive(job.get('helper_pid'), job.get('helper_token'))): return True
         if job.get('pid') and group_has_work(job['pid'], set()): return True
@@ -541,15 +648,6 @@ def _reject(folder, request, reason):
     write(folder, 'worker-control-receipt.json', {**request, 'status': 'rejected', 'reason': reason, 'finished_at': time.time()})
     (folder / 'worker-control-request.json').unlink(missing_ok=True)
     (folder / 'worker-control-ready.json').unlink(missing_ok=True)
-
-
-def cancelled_control(run, name, kind, state):
-    if kind != 'gemini' or state.get('blocked_reason') != 'gemini_unclassified_failure':
-        return False
-    from types import SimpleNamespace
-    from gemini_failover import checkpoint_cancellation
-    return checkpoint_cancellation(SimpleNamespace(run=run, states={name: state}, active_sessions={}),
-                                   name, require_idle=False)
 
 
 def _process_requests(manager):
@@ -569,9 +667,16 @@ def _process_requests(manager):
                 process_fresh(manager, name, folder, request)
                 continue
             state = manager.states[name]; control = state.get('worker_control', {})
-            cancelled = cancelled_control(manager.run, name, original['kind'], state)
-            if ((state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed')
-                    and not cancelled) or
+            try:
+                previous = read_control_receipt(folder)
+            except ValueError:
+                previous = None
+            if previous and 'pool_sha256' in previous and previous.get('id') != request['id']:
+                archive_legacy_receipt(folder, previous)
+            if request['spec']['model'] is None and not request['spec']['restart'] and control.get('request_id') != request['id']:
+                _reject(folder, request, 'Legacy provider route superseded by providers.env.')
+                continue
+            if (state.get('blocked_reason') not in (None, 'worker_control_failed', 'session_adoption_failed') or
                     any(state.get(key, {}).get('failure_category') in ('model_refusal', 'session_unavailable')
                         for key in ('session_adoption', 'worker_control', 'worker_control_hold'))):
                 reject_malformed(folder, 'Resolve the existing worker block before requesting a settings change.')
@@ -583,27 +688,16 @@ def _process_requests(manager):
                 (folder / 'worker-control-ready.json').unlink(missing_ok=True)
                 continue
             current = read(manager.run / 'run.json', {})
-            pool = manager.provider_pool(name)
             work = folder.parent.resolve(); stat = work.stat()
             if (control.get('revision', 0) != request['spec']['expected_revision'] or
                     state.get('token') != request['session_id'] or state.get('session_unavailable') or
-                    (state.get('blocked_reason') != request.get('expected_block')
-                     and not (cancelled and request.get('expected_block') is None))
-                    or (cancelled and request.get('process_group') != state.get('last_process_group'))
+                    state.get('blocked_reason') != request.get('expected_block')
                     or (folder / 'session-adoption.json').exists() or
                     request['base_sha256'] != fingerprint(base_settings(current, name)) or
                     request['base_sha256'] != fingerprint(base_settings(manager.config, name)) or
-                    request['pool_sha256'] != fingerprint(pool) or
                     request['workspace'] != dict(path=str(work), device=stat.st_dev, inode=stat.st_ino)):
-                _reject(folder, request, 'Worker, session, configuration or configured routes changed.')
+                _reject(folder, request, 'Worker, session or configuration changed.')
                 continue
-            route = request['spec']['provider_route']
-            if route is not None and (original['kind'] == 'gemini' or route > len(pool)):
-                _reject(folder, request, 'Provider route is unavailable for this worker.')
-                continue
-            if cancelled:
-                from gemini_failover import checkpoint_cancellation
-                if not checkpoint_cancellation(manager, name): continue
             from live_watchdog import group_has_work
             group = state.get('pid') or state.get('last_process_group') or request.get('process_group')
             if group and not alive(state.get('pid'), state.get('pid_token')) and group_has_work(group, set()): continue
@@ -617,38 +711,23 @@ def _process_requests(manager):
                         not alive(ready.get('pid'), ready.get('token'))): continue
             # Reuse the guarded process/journal check for this worker alone.
             from controller_guard import reclaim_idle_clis
-            if not reclaim_idle_clis(manager.run, {'workers': [original]}): continue
+            if not reclaim_idle_clis(manager.run, {**manager.config, 'workers': [original]},
+                                     preserve_registered_jobs=True): continue
             if session is not None:
                 session.process.wait(timeout=5)
                 manager._close_cli_job_session_handles(session)
                 manager.active_sessions.pop(name, None)
-            if original['kind'] == 'gemini' and not cancelled:
-                from gemini_failover import checkpoint_cancellation
-                cancelled = checkpoint_cancellation(manager, name)
             updated = copy.deepcopy(state)
             settings = dict(control.get('settings', {}))
             if request['spec']['model'] is not None: settings['model'] = request['spec']['model']
-            route = control.get('provider_route')
-            if request['spec']['change_route']: route = request['spec']['provider_route']
             updated['worker_control'] = dict(revision=control.get('revision', 0) + 1,
                 request_id=request['id'], session_id=request['session_id'], settings=settings,
-                provider_route=route, pool_sha256=request['pool_sha256'], base_sha256=request['base_sha256'])
+                base_sha256=request['base_sha256'])
             updated.update(token=request['session_id'], pid=None, resumes=0, next=0,
                            status='paused' if (folder / 'PAUSE').exists() else 'continuing')
             updated.pop('gemini_recovery_route', None)
             updated.pop('blocked_reason', None)
             updated.pop('worker_control_hold', None)
-            if cancelled:
-                from antigravity import STREAM_CANCELLED
-                from gemini_failover import observe
-                rotation = updated['gemini_rotation']
-                observe(rotation, 'interrupted', time.time())
-                rotation.update(cancelled_retry_sid=state['token'], scheduled_launch=state['launches'],
-                                await_idle=True)
-                updated['last_error'] = STREAM_CANCELLED
-            # This explicit control request supersedes the target's prior route pin only.
-            if request['spec']['change_route'] and 'session_adoption' in updated:
-                updated['session_adoption'].pop('provider_route', None)
             manager.states[name] = updated
             manager.persist(name)  # Atomic commit; request remains replayable until receipt is written.
             manager._endpoint_resume_counts[name] = 0
@@ -677,15 +756,13 @@ def process_requests(manager):
 
 
 def guard_launch(manager, name):
-    from provider_control import guard_session
     folder = manager.run / name / '.runtime'
     state = manager.states[name]
     approval = None
     if 'fresh_session' in state:
-        approval = fresh_state_approval(folder, state)
+        approval = fresh_state_record(folder, state)
         if not approval:
             return False
-    guard_session(manager,name)
     state = manager.states[name]
     if not manager.probe and manager.worker(name)['kind'] == 'gemini':
         from gemini_failover import guard
@@ -698,11 +775,7 @@ def guard_launch(manager, name):
         return False
     request = read_request(folder)
     if request:
-        if request['spec'].get('action') != 'fresh':
-            return False
-        pending = approved(request['id'])
-        if pending and pending['request'] == request:
-            return False
+        return False
     state = manager.states[name]; control = state.get('worker_control')
     if not control: return True
     if state.get('blocked_reason'): return False
@@ -718,17 +791,16 @@ def guard_launch(manager, name):
     original = next(w for w in manager.config['workers'] if w['name'] == name)
     valid = (state.get('token') == control['session_id'] and not state.get('session_unavailable') and
              control['base_sha256'] == fingerprint(base_settings(manager.config, name)) and
-             control['base_sha256'] == fingerprint(base_settings(read(manager.run / 'run.json', {}), name)) and
-             control['pool_sha256'] == fingerprint(manager.provider_pool(name)))
+             control['base_sha256'] == fingerprint(base_settings(read(manager.run / 'run.json', {}), name)))
     if not valid:
-        state.update(token=control['session_id'], status='blocked', blocked_reason='worker_control_conflict')
+        if state.get('token') != control['session_id']:
+            state.update(status='blocked', blocked_reason='session_identity_conflict')
+            manager.persist(name)
+            manager._publish_recovery_alert(name)
+            return False
+        state.pop('worker_control', None)
         manager.persist(name)
-    return valid
-
-
-def selected_route(state, default):
-    route = state.get('worker_control', {}).get('provider_route')
-    return default if route is None else route - 1
+    return True
 
 
 def handle_failure(manager, name, failure):
@@ -738,35 +810,27 @@ def handle_failure(manager, name, failure):
         manager.persist(name)
         return True
     control = state.get('worker_control')
-    if not control:
-        from provider_control import failure_control
-        control = failure_control(manager,name)
     request = checkpoint_requested(manager.run / name)
     watchdog = failure.category == 'claude_watchdog_resume'
-    if not control and not request and not watchdog: return False
-    session_id = control['session_id'] if control else request['session_id'] if request else state.get('token')
-    if (watchdog and session_id and session_id == state.get('token') == failure.resume_token
-            and not state.get('session_unavailable') and not state.get('blocked_reason')
-            and not state.get('worker_control_hold') and not failure.resume_budget_exhausted):
+    if not control and not request and not watchdog:
+        return False
+    sid = control['session_id'] if control else request['session_id'] if request else state.get('token')
+    if watchdog and sid and sid == state.get('token') == failure.resume_token and not (
+            state.get('session_unavailable') or state.get('blocked_reason')
+            or state.get('worker_control_hold') or failure.resume_budget_exhausted):
         state.update(status='retrying', pid=None, resumes=failure.resume_count,
                      next=failure.next_resume_timestamp or time.time() + 10)
         state['retry_total'] = state.get('retry_total', 0) + 1
         manager.persist(name)
-        manager.log(name, 'Claude watchdog stopped an idle CLI; retrying the saved conversation after backoff.')
         return True
-    state['token'] = session_id
+    if failure.category in ('provider_unavailable', 'gateway_timeout'):
+        return False
     state.pop('session_unavailable', None)
-    outage = failure.category == 'provider_unavailable' or (
-        failure.category == 'resume_limit_exceeded' and control and control.get('provider_retry'))
-    if outage:
-        if control: control['provider_retry'] = True
-        state.update(status='retrying', pid=None, next=time.time() + 60, resumes=0)
-    else:
-        state.update(status='blocked', pid=None, next=0,
-                     blocked_reason='model_refusal' if failure.category == 'model_refusal' else 'worker_control_failed')
-        # A failure before application must also outlive rejection/removal of the request.
-        state['worker_control_hold'] = dict(session_id=session_id, failure_category=failure.category)
-        if control: control['failure_category'] = failure.category
+    reason = 'model_refusal' if failure.category == 'model_refusal' else 'worker_control_failed'
+    state.update(token=sid, status='blocked', pid=None, next=0, blocked_reason=reason,
+                 worker_control_hold=dict(session_id=sid, failure_category=failure.category))
+    if control:
+        control['failure_category'] = failure.category
     manager.persist(name)
     return True
 
@@ -774,42 +838,35 @@ def handle_failure(manager, name, failure):
 def preflight_resume(run, config, environment, preflight):
     """Validate effective models without rewriting an applied override's base."""
     effective = copy.deepcopy(config)
-    controlled = set()
     for index, worker in enumerate(effective['workers']):
         state = read(Path(run) / worker['name'] / '.runtime/state.json', {})
         effective['workers'][index] = effective_worker(worker, state)
-        if state.get('worker_control'): controlled.add(worker['name'])
-    preflight(effective, environment)
-    for raw, checked in zip(config['workers'], effective['workers']):
-        if raw['name'] not in controlled and 'route_seed' in checked:
-            raw['route_seed'] = checked['route_seed']
+    preflight(effective, environment, run)
 
 
 def cli(argv):
     from main import run_dir
     from common import safe_environment
+    from startup_environment import runtime as startup_runtime
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('run'); p.add_argument('worker'); p.add_argument('action', choices=('status', 'update', 'restart', 'fresh'))
     p.add_argument('--expect-revision', type=int)
-    p.add_argument('--model'); p.add_argument('--provider-route', help='One-based configured route, or auto.')
+    p.add_argument('--model')
     p.add_argument('--expect-session', help='Current native session ID, required for fresh.')
     p.add_argument('--request-id', help='Request UUID, required for fresh.')
     a = p.parse_args(argv); run = run_dir(a.run)
     if a.action == 'status': result = status(run, a.worker)
     elif a.action == 'fresh':
-        if a.model is not None or a.provider_route is not None:
+        if a.model is not None:
             p.error('fresh preserves the configured model and provider.')
-        from controller_guard import code_revision
         controller = read(run / 'controller.json', {})
-        if (controller.get('code_revision') != code_revision() or
-                not alive(controller.get('pid'), controller.get('token'))):
-            raise ValueError('Fresh requires the running controller to load this launcher revision.')
+        if not alive(controller.get('pid'), controller.get('token')):
+            raise ValueError('Fresh requires a running controller.')
         result = queue_fresh(run, a.worker, expected_revision=a.expect_revision, expected_session=a.expect_session,
-                             environment=safe_environment(), request_id=a.request_id)
+                             environment=os.environ, request_id=a.request_id)
     else:
         if a.expect_revision is None: raise ValueError('Read worker status and supply --expect-revision.')
-        route = None if a.provider_route in (None, 'auto') else int(a.provider_route)
         result = queue_request(run, a.worker, expected_revision=a.expect_revision, model=a.model,
-            provider_route=route, change_route=a.provider_route is not None, restart=a.action == 'restart',
-            environment=safe_environment(), request_id=a.request_id)
+            restart=a.action == 'restart',
+            environment=lambda: startup_runtime(run, safe_environment), request_id=a.request_id)
     print(json.dumps(result, indent=2))

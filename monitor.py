@@ -4,7 +4,7 @@ from datetime import datetime,timezone
 import json
 from pathlib import Path
 import time
-from common import read, alive, NAME
+from common import read, alive, NAME, storage_budget
 
 def snapshot(run):
     config=read(run/"run.json")
@@ -21,7 +21,7 @@ def snapshot(run):
         row={"worker":worker["name"],"model":worker["model"],"state":state.get("status","not started") if active else "stopped",
              "process_alive":live,"provider_route":state.get("route_index",0)+1,"retries":state.get("retry_total",0),
              "launches":state.get("launches",0),"workspace_gb":round(state.get("workspace_bytes",0)/1e9,3),
-             "storage_budget_gb":config["storage_gb"],"gpu_reservations":[]}
+             "storage_budget_gb":storage_budget(config,worker),"gpu_reservations":[]}
         for field in ("last_response","last_tool_completed","last_stream_event","last_success"):
             value=state.get(field)
             row[field]=datetime.fromtimestamp(value,timezone.utc).isoformat() if value else None

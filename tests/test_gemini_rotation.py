@@ -12,12 +12,17 @@ STREAM_RESET_ERROR = (
 )
 
 
+from providers import Provider
+
+
 class Manager:
     probe=False
     def __init__(self):
         self.config={'live_input': True}
         self.active_sessions={}
-        self.routes=[{'base_url':'https://'+h,'api_key':h} for h in ('a','b','c')]
+        self.pending_tools={}
+        self.run=Path(".")
+        self.routes=[Provider(h, h, 'https://'+h) for h in ('a','b','c')]
         self.states={'w':{'token':'saved','launches':1,
                           'worker_control':{'session_id':'saved','provider_route':2}}}
     def worker(self,name):return {'kind':'gemini','model':'carbon'}
@@ -27,7 +32,7 @@ class Manager:
 
 def test_same_session_all_routes_cooldown_and_recovery(tmp_path,monkeypatch):
     monkeypatch.setattr(g,'ROOT',tmp_path)
-    m=Manager();s=m.states['w'];ids=[g.key_id(r) for r in m.routes]
+    m=Manager();s=m.states['w'];ids=[r.name for r in m.routes]
     p=tmp_path/'log'
     p.write_text(json.dumps({'event':'result','result':{'status':'ERROR','error':'Error 503, temporarily unavailable'}}))
     session=SimpleNamespace(transcript_path=p)
@@ -53,8 +58,13 @@ def test_same_session_all_routes_cooldown_and_recovery(tmp_path,monkeypatch):
 def test_policy_and_refusal(tmp_path,monkeypatch):
     monkeypatch.setattr(g,'ROOT',tmp_path)
     m=Manager()
-    (tmp_path/'gemini-routing.json').write_text(json.dumps({'enabled':[g.key_id(m.routes[1])]}))
-    assert g.eligible(m,'w')==m.routes[1:2]
+    from providers import for_worker
+    run = tmp_path / 'run'
+    (run / 'w').mkdir(parents=True)
+    (tmp_path / 'providers.env').write_text(
+        'GEMINI_PROVIDERS=a,b,c\nGEMINI_b_API_KEY=test\nGEMINI_b_BASE_URL=https://b\n')
+    (run / 'w/providers.env').write_text('GEMINI_PROVIDERS=b\n')
+    assert for_worker(run, 'w', 'gemini') == [Provider('b', 'test', 'https://b')]
     p=tmp_path/'log';p.write_text(json.dumps({'event':'result','result':{'error':'safety refusal'}}))
     g.schedule(m,'w',SimpleNamespace(transcript_path=p),SimpleNamespace(category='infra_transient'))
     assert m.states['w']['blocked_reason']=='model_refusal'
@@ -543,8 +553,8 @@ def test_legacy_invalid_tool_result_rearms_exact_launch_once(tmp_path,mismatch):
         assert state['blocked_reason']==('session_identity_conflict' if mismatch == 'sid' else 'gemini_unclassified_failure')
         assert 'observations' not in rot
         return
-    assert rot['next_key']==g.key_id(m.routes[1 if mismatch == 'none' else 0])
-    assert rot['observations'][g.key_id(m.routes[0])]['http_status']==400
+    assert rot['next_key']==m.routes[1 if mismatch == 'none' else 0].name
+    assert rot['observations'][m.routes[0].name]['http_status']==400
     assert state['status']=='retrying' and state['token']=='saved'
     assert g.guard(m,'w') and state['retry_total']==1
 
@@ -568,8 +578,8 @@ def test_model_unavailable_is_a_route_failure_only(tmp_path,http,message,categor
     assert g.schedule(m,'w',SimpleNamespace(transcript_path=path),SimpleNamespace(category=category,resume_token='saved'))
     rot=state['gemini_rotation']
     if outcome in ('rotate', 'retry'):
-        assert rot['next_key']==g.key_id(m.routes[1 if outcome == 'rotate' else 0])
-        assert rot['observations'][g.key_id(m.routes[0])]['http_status']==http
+        assert rot['next_key']==m.routes[1 if outcome == 'rotate' else 0].name
+        assert rot['observations'][m.routes[0].name]['http_status']==http
         assert state['token']=='saved' and rot['model']=='carbon'
     else:
         assert state['blocked_reason']==outcome and 'observations' not in rot

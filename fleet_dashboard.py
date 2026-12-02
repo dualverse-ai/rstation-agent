@@ -1,4 +1,4 @@
-"""Private read-only rStation researcher dashboard; no worker control endpoints."""
+"""Private rStation researcher dashboard with optional provider settings."""
 import argparse
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -194,9 +194,13 @@ def gemini_key_evidence(key_id,rows,now):
 
 def key_observation(key_id,rows,now,enabled=None):
  selected=[r for r in rows if r.get('provider_key_id')==key_id and not r.get('intentional_stop') and 0<=now-r.get('sampled_at',0)<=300]
- responses=[r['last_response'] for r in selected if r.get('started_at') and r.get('last_response') and r['started_at']<=r['last_response']<=now]
+ responses=[r['last_response'] for r in selected if r.get('started_at') and r.get('last_response') and
+            r['started_at']<=r['last_response']<=now and r['last_response']>r.get('provider_evidence_after',0)]
  latest=max(responses,default=None)
- failing=[r for r in selected if r.get('started_at') and (r.get('last_response') or 0)<r['started_at'] and r.get('state') in ('retrying','blocked','paused','stopped') and (r.get('error',{}).get('http_status') or r.get('error',{}).get('category')=='provider_unavailable')]
+ failing=[r for r in selected if r.get('started_at') and (r.get('last_response') or 0)<r['started_at'] and
+          (r.get('last_error_at') or r['started_at'])>r.get('provider_evidence_after',0) and
+          r.get('state') in ('retrying','blocked','paused','stopped') and
+          (r.get('error',{}).get('http_status') or r.get('error',{}).get('category')=='provider_unavailable')]
  recent=latest is not None and now-latest<=600
  status='mixed' if recent and failing else 'working' if recent else 'errors' if failing else 'unknown'
  errors=sorted({str(r.get('error',{}).get('http_status') or 'provider unavailable') for r in failing})
@@ -248,8 +252,9 @@ def provider_attempts(rows,now):
   started=number(row.get('started_at'))
   if legacy:
    started=number(row.get('gemini_attempt_started')) or started
+  after=row.get('provider_evidence_after',0)
   progress={at for field in ('last_response','last_tool') if (at:=number(row.get(field))) and
-            started and started<=at<=now and now-at<=KEY_RETENTION_SECONDS}
+            started and started<=at<=now and at>after and now-at<=KEY_RETENTION_SECONDS}
   if key and model:
    for at in sorted(progress):
     yield key,family,model,worker,dict(status='working',at=at)
@@ -273,7 +278,7 @@ def provider_attempts(rows,now):
     if summary.get('status')!='errors' or number(summary.get('attempted_at'))!=started:
      error_at=number(row.get('last_error_at'))
      retry,retry_at=error,error_at or (started if not progress else None)
-  if retry_at and started and started<=retry_at<=now and now-retry_at<=KEY_RETENTION_SECONDS:
+  if retry_at and started and started<=retry_at<=now and retry_at>after and now-retry_at<=KEY_RETENTION_SECONDS:
    yield key,family,model,worker,dict(status='errors',at=retry_at,http_status=retry.get('http_status'))
 
 
@@ -326,6 +331,18 @@ def named_inventory_summary(entries):
      'order':order,'endpoint':preferred.get('endpoint'),
      'display_name':preferred['name'],'name_status':'named',
  }
+
+
+def gemini_inventory_order(inventory):
+ """Use the fullest configured Gemini pool ahead of restricted account pools."""
+ pools={}
+ for host,position,_,fresh,info in inventory:
+  if fresh and info['id'].startswith('named:gemini:') and type(info.get('order')) is int:
+   pools.setdefault((host,position),[]).append((info['order'],info['id']))
+ width=max(map(len,pools.values()),default=0)
+ fullest={tuple(ident for _,ident in sorted(pool)) for pool in pools.values() if len(pool)==width}
+ # Keep the existing per-route ranks when equally wide pools disagree.
+ return {ident:rank for rank,ident in enumerate(fullest.pop())} if len(fullest)==1 else {}
 
 
 class Store:
@@ -406,6 +423,14 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
      job_before={}
     row=with_job_progress(row,job_before,now)
     row=with_gemini_incidents(row,previous,now)
+    if (previous.get('provider_inventory_status') not in (None,'missing') and
+        row.get('provider_inventory_status') not in (None,'missing') and
+        row.get('started_at')==previous.get('started_at')):
+     if row.get('provider_key_id')!=previous.get('provider_key_id'):
+      # A live switch keeps the native launch and its last progress clocks.
+      row['provider_evidence_after']=previous['sampled_at']
+     elif 'provider_evidence_after' in previous:
+      row['provider_evidence_after']=previous['provider_evidence_after']
     retry=row.get('native_provider_retry');old_retry=previous.get('native_provider_retry')
     if isinstance(retry,dict) and isinstance(old_retry,dict) and retry.get('id')==old_retry.get('id'):
      # Unrelated transcript writes cannot refresh an already observed retry.
@@ -432,7 +457,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    con.execute('DELETE FROM key_attempts WHERE at<?',(now-KEY_RETENTION_SECONDS,))
    for ident,flags in policies.items():
     enabled=True if True in flags else False if False in flags else None
-    observation=key_observation(ident,snapshot['workers'],now,enabled)
+    observation=key_observation(ident,observed_rows,now,enabled)
     con.execute('INSERT OR REPLACE INTO key_samples VALUES(?,?,?,?,?)',(snapshot['host'],ident,now,observation['status'],observation['last_response']))
    con.execute('DELETE FROM key_samples WHERE at<?',(now-8*86400,))
    con.execute('DELETE FROM samples WHERE at<?',(now-8*86400,))
@@ -520,6 +545,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
   keys={}
   fresh_keys=set()
   named={}
+  gemini_order=gemini_inventory_order(entry for entry in inventory if entry[1] is not None or entry[0] not in scoped_hosts)
   for host,position,at,fresh,info in inventory:
    if position is None and host in scoped_hosts:fresh=False
    ident=info['id']
@@ -559,6 +585,8 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    k['name_status']='named' if len(k['labels'])==1 else 'conflict' if k['labels'] else 'missing'
    k['enabled']=enabled
    if ident in named:k.update(named_inventory_summary(named[ident]))
+   if gemini_order and ident.startswith('named:gemini:') and k['order'] is not None:
+    k['order']=gemini_order.get(ident,len(gemini_order)+k['order'])
    k.update(key_observation(ident,observed_rows,now,k['enabled']));k['names']=sorted(k['names']);k['hosts']=sorted(k['hosts']);k['families']=sorted(k['families']);k['history']=[None]*18
    k['recent_successes'],k['recent_attempts'],k['history_counts'],k['latest_outcome']=route_activity(now,attempts.get(ident,()))
    k['last_response']=max(k['last_response'] or 0,key_responses.get(ident) or 0) or None
@@ -582,6 +610,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    status_order={'errors':0,'mixed':1,'interrupted':2,'working':3,'last_success':4,'attempting':4,'untried':5,'unknown':6,'disabled':7}
    return (1,status_order[key['status']],key['endpoint'] or '',key['names'])
   key_rows=sorted(keys.values(),key=key_order)
+  for row in rows:row.pop('provider_evidence_after',None)
   rows.sort(key=lambda r:(not r['needs_attention'],ORDER[r['health']],r.get('problem') or '',r['id']))
   return {'now':now,'active_total':len(rows)-counts['intentional'],'need_attention':counts['needs_attention'],'attention_threshold_seconds':ATTENTION_SECONDS,'counts':counts,'hosts':hosts,'workers':rows,'providers':list(providers.values()),'families':family_summary(rows,now),'provider_keys':key_rows,'provider_inventory':coverage,'key_identity_unknown':sum(not r.get('provider_key_id') and r['health']!='intentional' for r in rows),'history_start':min((v[0][0] for v in samples.values() if v),default=None)}
 
@@ -659,25 +688,101 @@ class Collector:
    self.tick();self.stop.wait(120)
 
 
-def handler(store,gpu_pool_url=None):
+def handler(store,gpu_pool_url=None,provider_editor=None):
+ assets={
+  '/':('index.html','text/html'),'/app.js':('app.js','text/javascript'),
+  '/provider-editor.js':('provider-editor.js','text/javascript'),
+  '/style.css':('style.css','text/css'),'/icon.svg':('icon.svg','image/svg+xml'),
+  '/favicon.ico':('favicon.ico','image/x-icon'),
+ }
+ editor_route='/api/providers'
+
  class Handler(BaseHTTPRequestHandler):
   def log_message(self,*args):pass
+
+  def respond(self,body,mime,status=200):
+   self.send_response(status);self.send_header('Content-Type',mime+'; charset=utf-8');self.send_header('Content-Length',str(len(body)))
+   self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff')
+   self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+   self.end_headers();self.wfile.write(body)
+
+  def json_response(self,value,status=200):
+   self.respond(json.dumps(value).encode(),'application/json',status)
+
+  def editor_host(self):
+   hosts=self.headers.get_all('Host',[])
+   if len(hosts)!=1 or self.client_address[0]!='127.0.0.1':return None
+   host=hosts[0]
+   if re.fullmatch(r'(?:localhost|127\.0\.0\.1)(?::[1-9][0-9]{0,4})?',host):
+    return host
+   return None
+
+  def editor_request_allowed(self):
+   host=self.editor_host()
+   if not host:return False
+   origins=self.headers.get_all('Origin',[])
+   if origins and origins!=[f'http://{host}']:return False
+   has_fetch_metadata=any(name.lower().startswith('sec-fetch-') for name in self.headers)
+   if has_fetch_metadata:
+    if self.headers.get_all('Sec-Fetch-Site')!=['same-origin']:return False
+    if self.command=='POST' and not origins:return False
+   return True
+
+  def editor_forbidden(self):
+   self.json_response({'error':'Provider settings require a same-origin request from this dashboard.'},403)
+
+  def editor_response(self,operation,*args):
+   try:
+    value=operation(*args)
+   except ValueError:
+    self.json_response({'error':'The provider edit is invalid.'},400)
+    return
+   except Exception:
+    # Adapter exceptions may contain command output or submitted keys.
+    self.json_response({'error':'Provider settings could not be processed.'},500)
+    return
+   self.json_response(value)
+
   def do_GET(self):
    host=self.headers.get('Host','').split(':')[0]
    if host not in ('127.0.0.1','localhost'):self.send_error(403);return
    route=urlsplit(self.path).path
-   if route=='/api/snapshot':
+   if route==editor_route:
+    if provider_editor is None:self.send_error(404);return
+    if not self.editor_request_allowed():self.editor_forbidden();return
+    self.editor_response(provider_editor.list)
+   elif route=='/api/snapshot':
     snapshot=store.view()
     if gpu_pool_url:snapshot['gpu_pool_url']=gpu_pool_url
-    body=json.dumps(snapshot).encode();mime='application/json'
-   elif route in ('/','/app.js','/style.css','/icon.svg','/favicon.ico'):
-    filename={'/':'index.html','/app.js':'app.js','/style.css':'style.css','/icon.svg':'icon.svg','/favicon.ico':'favicon.ico'}[route]
-    body=(ROOT/'dashboard'/filename).read_bytes();mime={'/':'text/html','/app.js':'text/javascript','/style.css':'text/css','/icon.svg':'image/svg+xml','/favicon.ico':'image/x-icon'}[route]
+    self.json_response(snapshot)
+   elif route in assets:
+    filename,mime=assets[route]
+    body=(ROOT/'dashboard'/filename).read_bytes()
+    if route=='/' and provider_editor is not None and self.editor_host():
+     body=body.replace(b'id="open-provider-editor" hidden',b'id="open-provider-editor"')
+     body=body.replace(b'id="dashboard-access">Read-only',b'id="dashboard-access">Read-only except Edit providers')
+    self.respond(body,mime)
    else:self.send_error(404);return
-   self.send_response(200);self.send_header('Content-Type',mime+'; charset=utf-8');self.send_header('Content-Length',str(len(body)))
-   self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff')
-   self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
-   self.end_headers();self.wfile.write(body)
+
+  def do_POST(self):
+   if self.path!=editor_route or provider_editor is None:self.send_error(404);return
+   if not self.editor_request_allowed():self.editor_forbidden();return
+   if len(self.headers.get_all('Content-Type',[]))!=1 or self.headers.get_content_type()!='application/json':
+    self.send_error(415);return
+   lengths=self.headers.get_all('Content-Length',[])
+   if self.headers.get('Transfer-Encoding') is not None or len(lengths)!=1 or not re.fullmatch(r'[0-9]{1,9}',lengths[0]):
+    self.send_error(400);return
+   size=int(lengths[0])
+   if size>256*1024:self.send_error(413);return
+   try:
+    self.connection.settimeout(10)
+    body=self.rfile.read(size)
+    if len(body)!=size:raise ValueError
+    payload=json.loads(body.decode('utf-8'))
+    if not isinstance(payload,dict):raise ValueError
+   except (ValueError,TimeoutError,RecursionError):
+    self.json_response({'error':'Expected a JSON object.'},400);return
+   self.editor_response(provider_editor.edit,payload)
  return Handler
 
 
@@ -693,7 +798,12 @@ def main():
   if (not parsed or parsed.scheme not in ('http','https') or
       parsed.hostname not in ('localhost','127.0.0.1','::1') or parsed.username is not None):
    p.error('GPU pool URL must be a loopback HTTP(S) URL without credentials.')
- server=ThreadingHTTPServer(('127.0.0.1',port),handler(store,gpu_pool_url))
+ provider_editor=None
+ editor_config=config.get('provider_editor')
+ if isinstance(editor_config,dict) and editor_config.get('targets'):
+  from fleet_provider_editor import FleetEditor
+  provider_editor=FleetEditor(editor_config['targets'])
+ server=ThreadingHTTPServer(('127.0.0.1',port),handler(store,gpu_pool_url,provider_editor))
  print(f'Dashboard listening on port {server.server_port}.',flush=True)
  thread=threading.Thread(target=collector.run,daemon=True);thread.start();threading.Thread(target=collector.profiles_run,daemon=True).start()
  try:server.serve_forever()

@@ -19,6 +19,10 @@ from worker_control import queue_request, process_requests, status, offer_checkp
 SID = 'saved-native-session'
 
 
+def prefer_backup(run, kind):
+    (run / 'providers.env').write_text(f'{kind.upper()}_PROVIDERS=backup,primary\n')
+
+
 def setup(tmp_path, kind='codex', count=1):
     c = cfg(tmp_path, kind)
     original = c['workers'][0]
@@ -44,7 +48,8 @@ def test_model_route_resume_actual_cli_and_controller_restart(tmp_path,kind):
     binary.write_text('#!'+sys.executable+'\n'+'''import json,sys,os,pathlib
 p=pathlib.Path.cwd(); (p/'actual.json').write_text(json.dumps({'argv':sys.argv,'base':os.environ.get('CODEX_BASE_URL') or os.environ.get('ANTHROPIC_BASE_URL')}))
 '''+(f"print(json.dumps({{'type':'thread.started','thread_id':{sid!r}}}));print(json.dumps({{'type':'turn.completed'}}))\n" if kind=='codex' else f"print(json.dumps({{'type':'system','subtype':'init','session_id':{sid!r}}}));print(json.dumps({{'type':'result','subtype':'success','session_id':{sid!r},'is_error':False,'result':'Hello'}}))\n"))
-    req=queue_request(tmp_path,name,expected_revision=0,model='new-model',provider_route=2,change_route=True,environment=e)
+    prefer_backup(tmp_path, kind)
+    req=queue_request(tmp_path,name,expected_revision=0,model='new-model',environment=e)
     process_requests(m)
     assert m.states[name]['worker_control']['revision']==1
     assert (tmp_path/'run.json').read_bytes()==original
@@ -207,14 +212,13 @@ def test_implicit_retry_cannot_return_old_receipt_with_different_request_pending
         manager.close()
 
 
-@pytest.mark.parametrize('change',['sid','model','pool','revision'])
+@pytest.mark.parametrize('change',['sid','model','revision'])
 def test_conflicts_rejected_without_launch_or_settings_change(tmp_path,change):
     c,e,m=setup(tmp_path)
     queue(tmp_path,e,model='new-model')
     if change=='sid':m.states['codex_1']['token']='other'
     if change=='model':
         changed=copy.deepcopy(c);changed['workers'][0]['model']='changed';save(tmp_path/'run.json',changed)
-    if change=='pool':m.route_lists['codex'][0]['api_key']='other'
     if change=='revision':m.states['codex_1']['worker_control']={'revision':5}
     try:
         process_requests(m)
@@ -277,16 +281,19 @@ def test_active_worker_requires_own_checkpoint_then_guarded_reclaim(tmp_path):
 
 @pytest.mark.parametrize('category',['provider_unavailable','session_unavailable','model_refusal','infra_transient'])
 def test_failure_retains_exact_session_and_blocks_nontransient(tmp_path,category):
-    c,e,m=setup(tmp_path);queue(tmp_path,e,provider_route=2,change_route=True);process_requests(m)
+    c,e,m=setup(tmp_path);prefer_backup(tmp_path, 'codex');queue(tmp_path,e,restart=True);process_requests(m)
     s=m.states['codex_1'];sid=s['token']
     f=CliJobFailure(category,category=='provider_unavailable','test')
-    assert handle_failure(m,'codex_1',f)
+    if category == 'provider_unavailable':
+        m._schedule_cli_job_resume('codex_1', None, f)
+    else:
+        assert handle_failure(m,'codex_1',f)
     assert s['token']==sid
     assert s['status']==('retrying' if category=='provider_unavailable' else 'blocked')
     m.persist('codex_1');m.close();m=ResearchManager(tmp_path,c,e)
     try:
         assert m.states['codex_1']['token']==sid
-        assert m.states['codex_1']['worker_control']['provider_route']==2
+        assert m.provider_pool('codex_1')[0].name == 'backup'
     finally:m.close()
 
 
@@ -298,7 +305,7 @@ def test_sibling_change_does_not_invalidate_target(tmp_path):
 
 
 def test_no_credentials_in_request_receipt_or_saved_settings(tmp_path):
-    c,e,m=setup(tmp_path);queue(tmp_path,e,provider_route=2,change_route=True);process_requests(m)
+    c,e,m=setup(tmp_path);prefer_backup(tmp_path, 'codex');queue(tmp_path,e,restart=True);process_requests(m)
     serial=''.join(p.read_text() for p in (tmp_path/'codex_1/.runtime').rglob('*.json'))
     assert 'backup-secret' not in serial and 'test-codex' not in serial and '127.0.0.1' not in serial
     m.close()
@@ -337,9 +344,9 @@ def test_gemini_model_change_preserves_native_store_context_and_notices(tmp_path
     notices=(work/'.runtime/operator_messages.json').read_bytes()
     m=ResearchManager(tmp_path,c,e)
     try:
-        with pytest.raises(ValueError,match='automatically selects'):
+        with pytest.raises(ValueError,match='Set provider order'):
             queue_request(tmp_path,'gemini_1',expected_revision=0,model='gemini-4-carbon',provider_route=2,change_route=True,environment=e)
-        queue_request(tmp_path,'gemini_1',expected_revision=0,model='gemini-4-carbon',provider_route=None,change_route=True,environment=e)
+        queue_request(tmp_path,'gemini_1',expected_revision=0,model='gemini-4-carbon',environment=e)
         process_requests(m)
         decision=CliJobLaunchDecision('resume',4,1,FRESH)
         claimed=m._claim_cli_job_launch('gemini_1','launch_000009',decision)
@@ -355,13 +362,16 @@ def test_gemini_model_change_preserves_native_store_context_and_notices(tmp_path
     finally:m.close()
 
 
-def test_changed_pool_after_application_blocks_without_fresh_session(tmp_path):
+def test_changed_pool_after_application_preserves_saved_session(tmp_path):
     c,e,m=setup(tmp_path);queue(tmp_path,e,restart=True);process_requests(m)
-    sid=m.states['codex_1']['token'];m.route_lists['codex'].reverse()
-    assert not m.launch_cli_job('codex_1')
-    assert m.states['codex_1']['token']==sid
-    assert m.states['codex_1']['blocked_reason']=='worker_control_conflict'
-    m.close()
+    sid=m.states['codex_1']['token'];prefer_backup(tmp_path, 'codex')
+    try:
+        assert m.launch_cli_job('codex_1')
+        assert m.states['codex_1']['launch_route_id'] == 'backup'
+        assert m.states['codex_1']['launch_resume_token'] == sid
+        assert not m.states['codex_1'].get('blocked_reason')
+    finally:
+        m.close()
 
 
 def test_local_exec_failure_keeps_change_and_exact_sid(tmp_path,monkeypatch):
@@ -379,7 +389,8 @@ def test_local_exec_failure_keeps_change_and_exact_sid(tmp_path,monkeypatch):
 def test_explicit_route_repair_after_failure_and_refusal_stays_blocked(tmp_path):
     c,e,m=setup(tmp_path);queue(tmp_path,e,restart=True);process_requests(m)
     handle_failure(m,'codex_1',CliJobFailure('infra_transient',False,'400'))
-    queue_request(tmp_path,'codex_1',expected_revision=1,provider_route=2,change_route=True,environment=e)
+    prefer_backup(tmp_path, 'codex')
+    queue_request(tmp_path,'codex_1',expected_revision=1,restart=True,environment=e)
     process_requests(m)
     assert not m.states['codex_1'].get('blocked_reason')
     handle_failure(m,'codex_1',CliJobFailure('model_refusal',False,'refusal'))
@@ -449,14 +460,14 @@ for line in sys.stdin:
 def test_supported_group_resume_uses_effective_model_without_invalidating_base(tmp_path,monkeypatch):
     import main as app
     import capabilities
-    c,e,m=setup(tmp_path);queue(tmp_path,e,model='new-model',provider_route=2,change_route=True);process_requests(m);m.close()
+    c,e,m=setup(tmp_path);prefer_backup(tmp_path, 'codex');queue(tmp_path,e,model='new-model');process_requests(m);m.close()
     observed=[]
     monkeypatch.setattr(app,'run_dir',lambda name:tmp_path)
     monkeypatch.setattr(app,'problem_info',lambda *a,**k:{'category':c['category']})
-    monkeypatch.setattr(app,'safe_environment',lambda:e)
-    def preflight(config,environment):
+    monkeypatch.setattr(app.startup_environment,'runtime',lambda run, fallback:e)
+    def preflight(config,environment,run):
         assert config['workers'][0]['model']=='new-model'
-        config['workers'][0]['route_seed']=1
+        assert run == tmp_path
     monkeypatch.setattr(app,'preflight',preflight)
     monkeypatch.setattr(app,'prepare_workspaces',lambda *a:None)
     monkeypatch.setattr(app,'start_controller',lambda run,config,env,keep:observed.append(copy.deepcopy(config)))
@@ -564,9 +575,8 @@ def test_operator_queue_serializes_with_native_failure_state_change(tmp_path,mon
     c,e,m=setup(tmp_path)
     entered=threading.Event();release=threading.Event();errors=[]
     m.states['codex_1']['session_unavailable']=True
-    def pause(name):entered.set();assert release.wait(5)
-    monkeypatch.setattr(m,'_record_primary_failure',pause)
-    monkeypatch.setattr(m,'_maybe_recover_session',lambda *args:False)
+    def pause(*args):entered.set();assert release.wait(5);return False
+    monkeypatch.setattr(m,'_maybe_recover_session',pause)
     def fail():
         try:m._schedule_cli_job_fresh_attempt('codex_1',None,CliJobFailure('session_unavailable',False,'missing'))
         except Exception as exc:errors.append(exc)

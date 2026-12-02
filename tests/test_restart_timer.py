@@ -300,6 +300,7 @@ def test_successor_process_launch_is_idempotent_and_rollback_stops_it(tmp_path, 
     script = root / 'main.py'
     script.write_text('''import os,json,pathlib,sys,time,subprocess,signal
 r=pathlib.Path(sys.argv[2]); w=r/'codex_1'/'.runtime';w.mkdir(parents=True,exist_ok=True)
+if '--check-startup' in sys.argv:sys.exit(0)
 def token(pid):return pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[19]
 p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'],start_new_session=True)
 (r/'controller.json').write_text(json.dumps({'pid':os.getpid(),'token':token(os.getpid())}))

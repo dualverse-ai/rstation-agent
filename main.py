@@ -16,9 +16,11 @@ import time
 import traceback
 from monitor import show_status, show_logs
 from common import ROOT, NAME, save, read, lock, alive, pid_token, url, problem_info, safe_environment
-from recovery import ResearchManager, routes, executable
+from recovery import ResearchManager, executable
+import providers
 from subagents import check_cli_version
 from antigravity import NEON_XHIGH
+import startup_environment
 
 def positive(value):
     value=float(value)
@@ -44,8 +46,9 @@ def run_dir(name):
 def build_config(args, info):
     if not NAME.fullmatch(args.problem):raise ValueError("Invalid problem name.")
     if min(args.codex,args.claude,args.gemini)<0 or args.codex+args.claude+args.gemini<1:raise ValueError("Select at least one worker; counts must be nonnegative.")
-    if args.gemini and args.subagents:raise ValueError("Antigravity workers currently run without subagents.")
     if args.subagents<0:raise ValueError("--subagents must be nonnegative.")
+    if args.gemini and not (args.codex or args.claude) and args.subagents:
+        raise ValueError("Antigravity workers currently run without subagents.")
     if args.gpu_per_agent<1:raise ValueError("--gpu-per-agent must be positive.")
     if args.disable_web and args.research_proxy:raise ValueError("--research-proxy cannot be used with --disable-web.")
     name=args.name or args.problem+"_"+datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -86,15 +89,15 @@ def build_config(args, info):
     return config
 
 def check_machine(config,env):
-    if not shutil.which("tmux"):raise ValueError("Install tmux before starting workers.")
+    runtime_path=env.get("PATH",os.defpath)
+    if not shutil.which("tmux",path=runtime_path):raise ValueError("Install tmux before starting workers.")
     for kind in {w["kind"] for w in config["workers"]}:
-        routes(kind,env)
         binary,path=executable(kind,env)
-        if config.get("subagents",0):check_cli_version(kind,binary,dict(env,PATH=path))
+        if kind != "gemini" and config.get("subagents",0):check_cli_version(kind,binary,dict(env,PATH=path))
     pool=sorted({g for w in config["workers"] for g in w["gpus"]})
     if pool:
         try:
-            result=subprocess.run(["nvidia-smi","--query-gpu=index","--format=csv,noheader"],capture_output=True,text=True,check=True,timeout=15)
+            result=subprocess.run(["nvidia-smi","--query-gpu=index","--format=csv,noheader"],env={"PATH":runtime_path},capture_output=True,text=True,check=True,timeout=15)
             available={int(v.strip()) for v in result.stdout.splitlines()}
         except (OSError,ValueError,subprocess.SubprocessError):
             raise ValueError("Cannot inspect GPUs with nvidia-smi.") from None
@@ -109,43 +112,21 @@ def check_machine(config,env):
         elif not os.access(coord.parent,os.W_OK):
             raise ValueError("Cannot create the shared GPU coordination file.")
 
-def preflight(config,env):
+def preflight(config,env,run):
+    """Machine checks, and every worker's family has at least one provider in providers.env.
+
+    Providers are not called here: a provider that does not answer is handled by the
+    worker's own failover at launch, the same as any later outage.
+    """
     check_machine(config,env)
-    for kind in dict.fromkeys(w["kind"] for w in config["workers"]):
-        template=next(w for w in config["workers"] if w["kind"]==kind)
-        pool=routes(kind,env)
-        if kind == 'gemini':
-            from gemini_failover import filter_routes
-            pool = filter_routes(pool, expand=True)
-        for index in range(len(pool)):
-            print(f"Checking {kind} / {template['model']} through provider {index+1}/{len(pool)}...",flush=True)
-            with tempfile.TemporaryDirectory(prefix="rstation-agent-probe-") as tmp:
-                worker={**template,"route_seed":index,"gpus":[]}
-                probe_config={**config,"workers":[worker],"idle_seconds":60}
-                manager=ResearchManager(tmp,probe_config,env,probe=True)
-                if kind == 'gemini':
-                    manager._provider_pools = {worker['name']: [pool[index]]}
-                success=False
-                try:
-                    manager.launch_cli_job(worker["name"])
-                    deadline=time.monotonic()+90
-                    while manager.active_sessions and time.monotonic()<deadline:
-                        manager.poll_cli_jobs();time.sleep(.1)
-                    s=manager.states[worker["name"]]
-                    if s.get("status")=="probe_ok":
-                        directory=Path(tmp)/worker["name"]/".runtime/launch_000001"
-                        transcript=(directory/"transcript.jsonl").read_text()
-                        success="Hello" in transcript
-                finally:manager.close()
-            if success:
-                for w in config["workers"]:
-                    if w["kind"]==kind:w["route_seed"]=index
-                break
-            print(f"{kind} provider {index+1} did not pass the greeting check.",flush=True)
-        else:raise ValueError(f"No healthy {kind} route. Check the {kind.upper()} credentials, endpoint and model access in .env or your shell environment, then try again; no research workers were launched.")
+    for worker in config["workers"]:
+        kind = worker["kind"]
+        if not providers.for_worker(run, worker["name"], kind):
+            raise ValueError(f"No {kind} provider for {worker['name']} in providers.env: add {kind.upper()}_PROVIDERS=<name> "
+                             f"with {kind.upper()}_<name>_API_KEY and _BASE_URL; no research workers were launched.")
 
 def prepare_workspaces(run,config):
-    from common import initial_prompt
+    from common import researcher_instructions
     for worker in config["workers"]:
         work=run/worker["name"]
         (work/".runtime").mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -155,7 +136,7 @@ def prepare_workspaces(run,config):
         # Stable helper wrapper: settings live outside the agent workspace.
         helper="#!/usr/bin/env bash\nexec "+shlex.join([str(ROOT/".venv/bin/python"),str(ROOT/"main.py"),"_gpu",str(run),worker["name"]])+' "$@"\n'
         (work/"gpu-run").write_text(helper);(work/"gpu-run").chmod(0o755)
-        (work/"RESEARCH_INSTRUCTIONS.md").write_text(initial_prompt(config,worker,work))
+        (work/"RESEARCH_INSTRUCTIONS.md").write_text(researcher_instructions(config,worker,work))
         from pool import prepare
         prepare(run,config,worker)
         from council import prepare_worker
@@ -179,6 +160,7 @@ def tmux_views(run,config):
     subprocess.run(["tmux","set-option","-t",target,"pane-border-status","top"],check=True)
 
 def start_controller(run,config,env,keep_experiments=False):
+    startup_environment.require_runtime_account(run)
     info=read(run/"controller.json",{})
     if alive(info.get("pid"),info.get("token")):raise ValueError("This run is already active. Use attach or status.")
     stopped=run/"STOP"
@@ -214,12 +196,20 @@ def controller(run,keep_experiments=False, *, upgrade_witness_fd=None, upgrade_r
         revision=code_revision()
         if upgrade_witness_fd is not None and revision != upgrade_revision:
             raise ValueError("Controller startup revision differs from the authorized release.")
-        while not reclaim_idle_clis(run,config):
+        from recovery import legacy_gemini_session
+        while True:
+            adopted = {worker['name']: session for worker in config['workers']
+                       if (session := legacy_gemini_session(run, worker)) is not None}
+            reclaim = {**config, 'workers': [worker for worker in config['workers']
+                                            if worker['name'] not in adopted]}
+            if reclaim_idle_clis(run, reclaim, preserve_registered_jobs=keep_experiments and upgrade_witness_fd is None):
+                break
             if (run/"STOP").exists():return
             time.sleep(2)
         for w in config["workers"]:
-            reap_orphan_gpu_jobs(run,w["name"],stop_all=not keep_experiments)
-        manager=ResearchManager(run,config,dict(os.environ))
+            if w['name'] not in adopted:
+                reap_orphan_gpu_jobs(run,w["name"],stop_all=not keep_experiments)
+        manager=ResearchManager(run,config,dict(os.environ),adopted=adopted)
         stopping=False
         last_supervisor_check=0
         last_watchdog_check=0
@@ -229,10 +219,10 @@ def controller(run,keep_experiments=False, *, upgrade_witness_fd=None, upgrade_r
             stop_reason="signal:"+str(sig)
             stopping=True
         for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):signal.signal(sig,halt)
+        save(run/"controller.json",{"pid":os.getpid(),"token":pid_token(os.getpid()),"status":"running","code_revision":revision})
         if upgrade_witness_fd is not None:
             import fcntl
             fcntl.flock(upgrade_witness_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        save(run/"controller.json",{"pid":os.getpid(),"token":pid_token(os.getpid()),"status":"running","code_revision":revision})
         try:
             while not stopping and not (run/"STOP").exists():
                 save(run/"controller.json",{"pid":os.getpid(),"token":pid_token(os.getpid()),"status":"running","heartbeat":time.time(),"code_revision":revision})
@@ -267,7 +257,8 @@ def controller(run,keep_experiments=False, *, upgrade_witness_fd=None, upgrade_r
                         manager.log('supervisor',f'Local mailbox delivery unavailable ({type(exc).__name__}); retrying in 30 seconds.')
                 for w in config["workers"]:
                     name=w["name"]
-                    reap_orphan_gpu_jobs(run,name)
+                    if name not in adopted or manager.active_sessions.get(name) is not adopted[name]:
+                        reap_orphan_gpu_jobs(run,name)
                     if (run/name/".runtime/PAUSE").exists():
                         if manager.states[name].get("status")!="paused":manager.pause_worker(name)
                         continue
@@ -313,8 +304,17 @@ def stop(run):
     print("Stopped. Workspace and accounts are preserved.")
 
 def parser():
-    p=argparse.ArgumentParser(description="Launch and manage rStation researchers.")
+    p=argparse.ArgumentParser(description="Private continuous rStation research workers.")
     sub=p.add_subparsers(dest="command",required=True)
+    sub.add_parser("providers",help="List or edit providers.env without restarting workers.",
+                   description="Keys and order live in $RSTATION_AGENT_DATA/providers.env "
+                               "(default <launcher>/agent_data/providers.env). Example:\n"
+                               "  GEMINI_PROVIDERS=primary,backup\n"
+                               "  GEMINI_primary_API_KEY=...\n"
+                               "  GEMINI_primary_BASE_URL=https://gemini.example.com\n"
+                               "Order is cheapest first. `providers refresh` lists names and order; "
+                               "running relays use file edits on the next model request.",
+                   formatter_class=argparse.RawDescriptionHelpFormatter)
     s=sub.add_parser("start",help="Start a new research group.")
     s.add_argument("problem");s.add_argument("--url",default="https://rstation.ai")
     s.add_argument("--name");s.add_argument("--codex",type=int,default=1);s.add_argument("--claude",type=int,default=1)
@@ -366,7 +366,7 @@ def parser():
     send.add_argument("text",nargs="?")
     send.add_argument("--file",type=Path,help="Read the message from a text file.")
     send.add_argument('--owner',action='store_true',help='Explicitly identify an original or verified relayed owner instruction.')
-    send.add_argument('--owner-reference',help='Reference to the original owner instruction. Requires --owner.')
+    send.add_argument('--owner-reference',help='Owner instruction reference, such as desk:1:123; requires --owner.')
     messages=sub.add_parser("messages",help="Show operator message delivery status.")
     messages.add_argument("name");messages.add_argument("worker",nargs="?",default="all")
     council=sub.add_parser('council',help='Configure optional research council consultations.')
@@ -392,6 +392,7 @@ def parser():
     choice=pool.add_mutually_exclusive_group(required=True)
     choice.add_argument("--profiles",type=Path);choice.add_argument("--disable",action="store_true")
     c=sub.add_parser("_controller");c.add_argument("run");c.add_argument("--keep-experiments",action="store_true")
+    c.add_argument("--check-startup",action="store_true",help=argparse.SUPPRESS)
     c.add_argument("--upgrade-witness-fd", type=int, help=argparse.SUPPRESS)
     c.add_argument("--upgrade-revision", help=argparse.SUPPRESS)
     g=sub.add_parser("_gpu")
@@ -402,11 +403,16 @@ def parser():
 def main(argv=None):
     os.umask(0o077)
     argv=list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0]=='providers':
-        from provider_control import cli
-        try: cli(argv[1:])
-        except (ValueError, OSError, KeyError, TypeError):
-            raise SystemExit('Provider command failed; no credentials are shown. Check the private input, controller account and current status.') from None
+    if argv and argv[0] == 'startup-env':
+        try:
+            raise SystemExit(0 if startup_environment.operator_cli(argv[1:]) else 1)
+        except startup_environment.EnvironmentError as exc:
+            raise SystemExit(str(exc)) from None
+        except OSError:
+            raise SystemExit('Startup environment unavailable.') from None
+    if argv and argv[0] == 'providers':
+        from provider_editor import cli
+        cli(argv[1:], Path(os.environ.get('RSTATION_AGENT_DATA', str(ROOT / 'agent_data'))))
         return
     if argv and argv[0]=='worker':
         from worker_control import cli
@@ -484,6 +490,24 @@ def main(argv=None):
             from supervision import end_group
             end_group(args.name);return
         if args.command=="_controller":
+            run = Path(args.run)
+            startup_environment.require_runtime_account(run)
+            if args.upgrade_witness_fd is None and os.geteuid() != 0:
+                try:
+                    env = startup_environment.runtime(run, os.environ.copy)
+                except startup_environment.EnvironmentError as exc:
+                    # Legacy guardians already pass the runtime environment to their child.
+                    if exc.status != 'missing' or args.check_startup:
+                        raise
+                else:
+                    os.environ.clear()
+                    os.environ.update(env)
+            if args.check_startup:
+                for worker in read(run / 'run.json')['workers']:
+                    if not providers.for_worker(run, worker['name'], worker['kind']):
+                        raise ValueError(f"No {worker['kind']} provider for {worker['name']} in providers.env.")
+                    executable(worker['kind'], os.environ)
+                return
             controller(args.run,args.keep_experiments,upgrade_witness_fd=args.upgrade_witness_fd,
                        upgrade_revision=args.upgrade_revision);return
         if args.command=="_gpu":
@@ -501,11 +525,16 @@ def main(argv=None):
                 from supervision import supervisor_invitations
                 invitations = supervisor_invitations([config], args.supervisor_invitations_file,
                                                      problem_details={config['problem']:info})
-            env=safe_environment();preflight(config,env)
+            env=safe_environment()
+            if os.geteuid() != 0:
+                env=startup_environment.from_shell(env)
+            preflight(config,env,run)
             if args.supervisor and not any(w['kind']=='codex' and w['model']=='gpt-6-astra' for w in config['workers']):
-                preflight({**config,'workers':[dict(name='supervisor',kind='codex',model='gpt-6-astra',gpus=[])]},env)
+                preflight({**config,'workers':[dict(name='supervisor',kind='codex',model='gpt-6-astra',gpus=[])]},env,run)
             if args.check:print("All startup checks passed. No research agents registered or launched.");return
             run.mkdir(parents=True,mode=0o700,exist_ok=False)
+            if os.geteuid() != 0:
+                env=startup_environment.retain(run,env)
             save(run/"run.json",config);prepare_workspaces(run,config)
             if config.get('council'):
                 from council import configure, start_service
@@ -576,12 +605,15 @@ def main(argv=None):
                 return
             ctl=read(run/"controller.json",{})
             if alive(ctl.get("pid"),ctl.get("token")):raise ValueError("This run is already active.")
+            env=startup_environment.runtime(run,safe_environment)
             info=problem_info(config["url"],config["problem"],config.get("disable_web",False),config.get("platform_proxy"))
             config["category"]=info["category"]
             config["live_input"]=True
             from worker_control import preflight_resume
-            env=safe_environment();preflight_resume(run,config,env,preflight)
-            save(run/"run.json",config);prepare_workspaces(run,config);start_controller(run,config,env,args.keep_experiments)
+            preflight_resume(run,config,env,preflight)
+            interrupted = os.geteuid() != 0 and not (run/'STOP').exists()
+            save(run/"run.json",config);prepare_workspaces(run,config)
+            start_controller(run,config,env,args.keep_experiments or interrupted)
             from capabilities import ensure_services
             ensure_services(run,env)
     except (ValueError,OSError,subprocess.SubprocessError) as exc:

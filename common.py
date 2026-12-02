@@ -122,6 +122,12 @@ def initial_prompt(config, worker, work):
     return prompt
 
 
+def storage_budget(config, worker):
+    """Resolve one researcher's advisory allowance from current run settings."""
+    current = next((w for w in config.get('workers', [])
+                    if w['name'] == worker['name']), worker)
+    return current.get('storage_gb', config['storage_gb'])
+
 def researcher_instructions(config, worker, work):
     """Persistent workspace guidance; initial and resumed turns stay brief."""
     ending = (
@@ -154,7 +160,7 @@ Run long jobs in the background, return from the current turn and check them lat
 
 ## Workspace
 
-Your persistent workspace is {work}. Keep notes, code, results and a concise CONTINUATION.md here for recovery. Keep total storage within {config['storage_gb']:g} GB, including temporary files and caches. Remove disposable outputs while preserving important findings; STORAGE_USAGE.txt tracks usage.
+Your persistent workspace is {work}. Keep notes, code, results and a concise CONTINUATION.md here for recovery. Keep total storage within {storage_budget(config,worker):g} GB, including temporary files and caches. Remove disposable outputs while preserving important findings; STORAGE_USAGE.txt tracks usage.
 """
     if config.get("subagents",0):
         from subagents import researcher_guidance
@@ -181,22 +187,10 @@ GPU access: you may reserve at most {min(config['gpu_per_agent'],len(worker['gpu
         prompt += "\n## Existing task notes\n\n"+config["instructions"].strip()+"\n"
     return prompt
 
-def worker_environment(values):
-    """Normalize public provider settings without persisting credentials."""
-    result = dict(values)
-    for family in ('CODEX', 'CLAUDE', 'GEMINI'):
-        for backup in ('', 'BACKUP_'):
-            for field in ('API_KEY', 'BASE_URL', 'HTTP_PROXY', 'HTTPS_PROXY'):
-                short = family + '_' + backup + field
-                legacy = 'RSTATION_WORKER_' + short
-                if short in values:
-                    result[legacy] = result.pop(short)
-    return result
-
-
 def safe_environment():
     from dotenv import dotenv_values
+    # The selected API profile wins over optional private defaults.
     defaults = dotenv_values(ROOT/".env") if (ROOT/".env").exists() and not os.environ.get("RSTATION_MANAGED_ENVIRONMENT") else {}
-    env = worker_environment({k: v for k, v in defaults.items() if v is not None})
-    env.update(worker_environment(os.environ))
+    env = {k:v for k,v in defaults.items() if v is not None}
+    env.update(os.environ)
     return env

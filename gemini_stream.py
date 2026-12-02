@@ -283,14 +283,17 @@ class GeminiStream:
 
 
 def needs_tool_result_repair(upstream, environment):
+    from site_config import load_site_config
+
     host = urlsplit(upstream).hostname
     configured = environment.get('RSTATION_GEMINI_TOOL_RESULT_HOSTS', '')
-    return bool(host and host in {value.strip().lower() for value in configured.split(',')})
+    hosts = {value.strip().lower() for value in configured.split(',')} if configured else load_site_config().stream_relay_hosts
+    return bool(host and host in hosts)
 
 
 @contextmanager
 def native_environment(kind, config, environment, model_name=None):
-    if kind != 'gemini':
+    if kind != 'gemini' or environment.get('RSTATION_PROVIDER_RELAY'):
         yield None
         return
     upstream = environment.get('GOOGLE_GEMINI_BASE_URL', '')

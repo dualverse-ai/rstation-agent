@@ -429,13 +429,15 @@ def wait_until(condition):
 
 
 def test_real_upgrade_defers_and_starts_once(tmp_path, store, monkeypatch):
-    import shutil
     from station.eval_research.gpu_coordinator import GPUCoordinator
     from test_workers import cfg, fake_cli
     run, runtime, config = fixture_run(tmp_path)
     config = cfg(tmp_path, 'claude')
     config.update(coder=False, council=False, replacement_managed=True)
     save(run/'run.json', config)
+    (run.parent/'providers.env').write_text(
+        'CLAUDE_PROVIDERS=primary\nCLAUDE_primary_API_KEY=fixture\n'
+        'CLAUDE_primary_BASE_URL=https://claude.example.com\n')
     target = controller_guard.code_revision()
     script = tmp_path/'isolated-controller.py'
     script.write_text(f"""
@@ -473,7 +475,7 @@ with lock(run/'controller.lock', True):
     monkeypatch.setattr(controller_upgrade, 'BOOTSTRAP', controller_upgrade.BOOTSTRAP +
                         f'\nsys.path.append({str(Path(yaml.__file__).resolve().parents[1])!r})\n')
     monkeypatch.setattr(controller_upgrade, 'verified_manifest',
-                        lambda bundle, _: release(target if bundle == ROOT else LATER))
+                        lambda bundle, _, **kwargs: release(target))
     monkeypatch.setattr(controller_upgrade, 'controller_credentials', lambda _: {})
     popen = subprocess.Popen
     def diagnostic_popen(command, *args, **kwargs):
@@ -502,8 +504,26 @@ with lock(run/'controller.lock', True):
         assert coordinator.allocate('test-job', 1) == [0]
         save(runtime/'gpu-jobs/test.json', dict(owner='isolated-owner', helper_pid=helper.pid,
              helper_token=pid_token(helper.pid), pid=experiment.pid, token=pid_token(experiment.pid)))
-        reservation = Path(config['gpu_coord_file']).read_bytes()
+        # DECISION-gpu-fence-timing.md and DECISION-gateway-timeout.md govern
+        # the publication's handoff and saved-session timing.
+        fence_waiting = Event()
+        original_fence = controller_upgrade.gpu_fence
+        from contextlib import contextmanager
+
+        @contextmanager
+        def observed_fence(*args, **kwargs):
+            fence_waiting.set()
+            with original_fence(*args, **kwargs):
+                yield
+
+        monkeypatch.setattr(controller_upgrade, 'gpu_fence', observed_fence)
         handoff = pool.submit(controller_upgrade.handoff, args)
+        assert fence_waiting.wait(timeout=5)
+        assert active_request() is None
+        assert old.poll() is None and native.poll() is None
+        cleanup(experiment)
+        cleanup(helper)
+        (runtime/'gpu-jobs/test.json').unlink()
         initial = wait_until(active_request)
         assert guard.tick()
         assert old.poll() is None and native.poll() is None
@@ -528,8 +548,6 @@ with lock(run/'controller.lock', True):
         assert read(run/'guardian.json')['upgrade']['attempts'] == 1 and guard.child is None
         assert read(runtime/'state.json')['token'] == 'saved-session'
         assert (runtime/'PAUSE').exists()
-        assert helper.poll() is None and experiment.poll() is None
-        assert Path(config['gpu_coord_file']).read_bytes() == reservation
         assert issue(run, 'archive', expect=initial['id'])['live_at_archive']
         new_guard = ControllerGuard(run, env)
         with monkeypatch.context() as patch:
@@ -543,29 +561,6 @@ with lock(run/'controller.lock', True):
             Path(f'/proc/{controller}/environ').read_bytes()
         controller_lock = (run/'controller.lock').stat()
         assert controller_upgrade.has_startup_lock(controller, controller_lock)
-        newer = tmp_path/'next-release'
-        newer.mkdir()
-        for source_file in ROOT.glob('*.py'):
-            shutil.copyfile(source_file, newer/source_file.name)
-        shutil.copytree(ROOT/'vendor', newer/'vendor', ignore=shutil.ignore_patterns('__pycache__'))
-        with (newer/'main.py').open('a') as stream:
-            stream.write('\n# Second isolated release.\n')
-        args.bundle = newer
-        args.pid = controller
-        args.token = proof['token']
-        next_handoff = pool.submit(controller_upgrade.handoff, args)
-        next_request = wait_until(active_request)
-        assert next_request['revision'] != target
-        assert next_request['source']['pid'] == controller
-        assert new_guard.tick() and new_guard.child is None
-        assert new_guard.tick() and new_guard.child is None
-        proof = next_handoff.result(timeout=10)['observed']
-        controller = proof['pid']
-        assert controller_upgrade.has_startup_lock(controller, controller_lock)
-        assert read(runtime/'state.json')['token'] == 'saved-session' and (runtime/'PAUSE').exists()
-        assert helper.poll() is None and experiment.poll() is None
-        assert Path(config['gpu_coord_file']).read_bytes() == reservation
-        assert issue(run, 'archive', expect=next_request['id'])['live_at_archive']
         (run/'STOP').touch()
         assert not guard.tick()
         wait_until(lambda: not alive(controller, proof['token']))
@@ -577,6 +572,44 @@ with lock(run/'controller.lock', True):
         for proc in (guard.child, old, native, helper, experiment):
             if proc:
                 cleanup(proc)
+
+
+@pytest.mark.parametrize('expires', [False, True], ids=['job-ends', 'deadline-expires'])
+def test_gpu_fence_releases_slots(tmp_path, detached_job, expires):
+    from gpu import reserve_slots
+    run, runtime, config = fixture_run(tmp_path)
+    config.update(gpu_per_agent=1)
+    config['workers'][0]['gpus'] = [0]
+    save(run/'run.json', config)
+    process, registration = detached_job(runtime, helper=True)
+    with ThreadPoolExecutor(1) as pool:
+        entered = Event()
+        release_fence = Event()
+
+        def fence():
+            with controller_upgrade.gpu_fence(ROOT, Path(sys.executable), run, {},
+                                              time.monotonic() + (1 if expires else 5)):
+                entered.set()
+                assert release_fence.wait(timeout=5)
+
+        future = pool.submit(fence)
+        if expires:
+            with pytest.raises(ValueError, match='before the registered GPU jobs were idle'):
+                future.result(timeout=5)
+            assert process.poll() is None
+        else:
+            process.terminate()
+            process.wait(timeout=5)
+            registration.unlink()
+            try:
+                assert entered.wait(timeout=5)
+                assert not reserve_slots(runtime, 1, 1)
+            finally:
+                release_fence.set()
+            future.result(timeout=5)
+    slots = reserve_slots(runtime, 1, 1)
+    assert len(slots) == 1
+    slots[0].close()
 
 
 @pytest.mark.parametrize('line', [

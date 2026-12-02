@@ -403,16 +403,18 @@ def test_controller_recovery_keeps_live_experiment_until_explicit_stop(tmp_path,
     app=importlib.import_module('main')
     args=parser().parse_args(['start','p','--codex','1','--claude','0','--gemini','0'])
     config=build_config(args,{'category':'open_ended'})
+    config['gpu_coord_file']=str(tmp_path/'gpu.json')
     save(tmp_path/'run.json',config)
     helper=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],start_new_session=True)
     experiment=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],start_new_session=True)
     save(tmp_path/'codex_1/.runtime/gpu-jobs/live.json',dict(
-        helper_pid=helper.pid,helper_token=pid_token(helper.pid),pid=experiment.pid,token=pid_token(experiment.pid)))
+        owner='fixture',helper_pid=helper.pid,helper_token=pid_token(helper.pid),
+        pid=experiment.pid,token=pid_token(experiment.pid)))
     observed=[]
     class Manager:
         active_sessions={}
         states={'codex_1':{'status':'paused'}}
-        def __init__(self,*a):
+        def __init__(self,*a,**kwargs):
             observed.append((helper.poll(),experiment.poll()))
         def poll_cli_jobs(self):(tmp_path/'STOP').touch()
         def check_storage(self):pass

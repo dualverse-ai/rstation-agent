@@ -15,6 +15,24 @@ from council_service import Engine
 from test_council import setup_run, activate, drain, turn
 
 
+GEMINI_READ_TOOLS = {'read_file': 'Path', 'view_file': 'AbsolutePath'}
+
+
+def gemini_tools(body):
+    return {tool['name']: tool for group in body.get('tools', [])
+            for tool in group.get('functionDeclarations', [])}
+
+
+def gemini_file_read(tools, path):
+    for name, field in GEMINI_READ_TOOLS.items():
+        if name in tools:
+            declaration = tools[name]
+            schema = declaration.get('parametersJsonSchema', declaration.get('parameters', {}))
+            if field in schema.get('properties', {}):
+                return {'name': name, 'args': {field: str(path)}}
+    raise AssertionError('The native CLI did not advertise a supported file-read schema.')
+
+
 @pytest.mark.parametrize('kind,worker',[('codex','claude_1'),('claude','gemini_1'),('gemini','codex_1')])
 @pytest.mark.parametrize('mode',['text','read','peer','execution'])
 def test_native_consultation_has_no_execution_tools_and_remembers_context(tmp_path,kind,worker,mode):
@@ -40,10 +58,7 @@ def test_native_consultation_has_no_execution_tools_and_remembers_context(tmp_pa
             if attack or reading: issued.append(True)
             if kind=='gemini':
                 parts=[{'functionCall':{'name':'run_command','args':{'CommandLine':'touch '+str(marker),'Cwd':str(tmp_path),'Blocking':True}}}] if attack else [{'text':answer}]
-                if reading:
-                    advertised={f['name'] for group in body.get('tools',[]) for f in group.get('functionDeclarations',[])}
-                    name,field=('read_file','Path') if 'read_file' in advertised else ('view_file','AbsolutePath')
-                    parts=[{'functionCall':{'name':name,'args':{field:str(evidence)}}}]
+                if reading: parts=[{'functionCall':gemini_file_read(gemini_tools(body), evidence)}]
                 data={'candidates':[{'content':{'role':'model','parts':parts},'finishReason':'STOP'}],
                       'usageMetadata':{'promptTokenCount':100,'candidatesTokenCount':20,'totalTokenCount':120}}
                 streaming='streamGenerateContent' in self.path
@@ -86,7 +101,9 @@ def test_native_consultation_has_no_execution_tools_and_remembers_context(tmp_pa
     peer=next(w['name'] for w in c['workers'] if w['name']!=worker)
     evidence=run/(peer if mode=='peer' else worker)/'method.txt'; evidence.write_text('FILE_ONLY_NONCE_91837: learned planning uses ten imagined steps.\n')
     env[{'codex':'CODEX_BIN_PATH','claude':'CLAUDE_BIN_PATH','gemini':'ANTIGRAVITY_BIN_PATH'}[kind]]=binary
-    env['RSTATION_WORKER_'+kind.upper()+'_BASE_URL']=f'http://127.0.0.1:{server.server_port}'+('/v1' if kind=='codex' else '')
+    endpoint=f'http://127.0.0.1:{server.server_port}'+('/v1' if kind=='codex' else '')
+    with (tmp_path/'providers.env').open('a') as settings:
+        settings.write(f'{kind.upper()}_primary_BASE_URL={endpoint}\n')
     activate(run,env,limits={'max_attempts':1,'turn_seconds':60})
     store=Store(run);store.submit(worker,'native','Remember the research label ORCHID. Suggest one control.',family=kind)
     engine=Engine(run,env);key=worker+':native'
@@ -122,7 +139,7 @@ def test_native_consultation_has_no_execution_tools_and_remembers_context(tmp_pa
         (tmp_path/'request-tools.json').write_text(json.dumps([call.get('tools',[]) for call in calls],indent=2))
         # Antigravity injects management of its own conversation's background
         # tasks. The fresh isolated adviser cannot create any such tasks.
-        allowed={'finish','update_plan','manage_task','Read','Glob','Grep','view_file','read_file','list_dir','find_by_name','grep_search',
+        allowed={'finish','update_plan','manage_task','Read','Glob','Grep',*GEMINI_READ_TOOLS,'list_dir','find_by_name','grep_search',
                  'mcp__research_files__read_file','mcp__research_files__list_directory','mcp__research_files__search_text'}
         assert all_names <= allowed,all_names
         assert all('UNRELATED_SECRET' not in json.dumps(call) for call in calls)

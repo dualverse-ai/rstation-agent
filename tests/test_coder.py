@@ -38,6 +38,13 @@ def test_defaults_optout_and_skills_follow_configuration(tmp_path):
     assert not c['coder'] and not c['council']
 
 
+def test_missing_coder_family_reports_named_provider_configuration(tmp_path):
+    run, _, env = setup_run(tmp_path, families=('claude',))
+    with pytest.raises(ValueError, match='No codex providers configured for claude_1 in providers.env'):
+        configure(run, 'claude_1', True, env, notify=False)
+    assert not Store(run).policy()
+
+
 def test_coder_all_parent_families_pin_model_and_followup(tmp_path,monkeypatch):
     monkeypatch.setattr(Store,"session_fields",lambda *args: {"workspace_mode":"snapshot"})
     run,c,env=setup_run(tmp_path);configure(run,'all',True,env,notify=False)
@@ -346,16 +353,28 @@ print(json.dumps({'type':'turn.completed'}),flush=True)
     'connection reset by peer', 'Transport error: timeout', 'DNS resolution failed',
 ])
 def test_coder_api_and_connection_failures_rotate_and_resume_past_eight_attempts(tmp_path,monkeypatch,failure,has_session):
+    from test_provider_relay import api
+    with api([]) as endpoint:
+        check_coder_retry(tmp_path,monkeypatch,failure,has_session,endpoint)
+
+
+def check_coder_retry(tmp_path,monkeypatch,failure,has_session,endpoint):
     from coder_service import CoderJob
     monkeypatch.setattr(CoderJob,'_resume_backoff_schedule',staticmethod(lambda:[0]))
     run,c,env=setup_run(tmp_path)
+    with (tmp_path/'providers.env').open('a') as source:
+        source.write(f'CODEX_primary_BASE_URL={endpoint}/primary\nCODEX_backup_BASE_URL={endpoint}/backup\n')
     native=tmp_path/'retry-native'
     native.write_text('#!'+sys.executable+'\n'+'''
 import json,os,pathlib,sys
+from urllib.request import Request,urlopen
 root=pathlib.Path(os.environ['CODEX_HOME']).parent
 sys.stdin.read()
 p=root/'calls.json';calls=json.loads(p.read_text()) if p.exists() else []
 calls.append({'argv':sys.argv,'key':os.environ['CODEX_API_KEY'],'cwd':os.getcwd()});p.write_text(json.dumps(calls))
+with urlopen(Request(os.environ['CODEX_BASE_URL']+'/model',data=b'{}',
+                    headers={'Authorization':'Bearer '+os.environ['CODEX_API_KEY']}), timeout=5) as response:
+ response.read()
 if HAS_SESSION or len(calls)>9:print(json.dumps({'type':'thread.started','thread_id':'saved-coder-session'}),flush=True)
 if len(calls)<=9:
  print(json.dumps({'type':'error','message':FAILURE}),flush=True)
@@ -376,7 +395,9 @@ print(json.dumps({'type':'turn.completed'}),flush=True)
         drain(engine,lambda:turn(store,'claude_1:retry')['status']=='complete')
         calls=read(root/'calls.json')
         assert len(calls)>=10
-        assert [x['key'] for x in calls[:4]]==['test-primary','test-primary','test-backup','test-backup']
+        assert all(x['key'] not in ('test-primary','test-backup') for x in calls)
+        assert [read(root/f'attempt-{i:06d}'/'provider-route.json')['provider']
+                for i in range(1,5)]==['primary','primary','backup','backup']
         assert all(('saved-coder-session' in x['argv'])==has_session for x in calls[1:])
         assert all(x['cwd']==str(run/'claude_1') for x in calls)
         assert read(root/'native.json')['token']=='saved-coder-session'

@@ -11,9 +11,11 @@ import re
 import stat
 import tempfile
 import uuid
+from urllib.parse import urlsplit
 
 from common import pid_token
 import gemini_failed_claim_permit as permits
+import providers
 from worker_control import base_settings, control_lock, effective_worker, fingerprint, write
 
 REQUEST = 'gemini-failed-claim-request.json'
@@ -70,7 +72,7 @@ def state_shape(state):
     rotation = state.get('gemini_rotation', {})
     claim, real = state.get('launches'), rotation.get('launch')
     sid = state.get('token')
-    control, provider = state.get('worker_control', {}), state.get('providers', {})
+    control = state.get('worker_control', {})
     require(
         state.get('status') == 'blocked' and state.get('blocked_reason') == BLOCK
         and state.get('pid') is None and permits.canonical_uuid(sid)
@@ -80,18 +82,17 @@ def state_shape(state):
         and all(permits.integer(state.get(field)) for field in (
             'spawn', 'route_count', 'retry_total', 'api_retries'))
         and permits.integer(state.get('last_process_group'), 1)
-        and rotation.get('session') == sid and permits.digest(rotation.get('key'))
+        and rotation.get('session') == sid and permits.provider_name(rotation.get('key'))
         and rotation.get('next_key') == rotation['key']
         and rotation.get('successful_tool') is False and rotation.get('substantive_reply') is False
         and rotation.get('scheduled_launch') is None
-        and control.get('session_id') == provider.get('session_id') == sid
-        and permits.integer(control.get('revision'), 1) and permits.integer(provider.get('revision'), 1)
-        and control.get('provider_route') is None,
+        and control.get('session_id') == sid
+        and permits.integer(control.get('revision'), 1),
         'State is not a supported pre-start Gemini claim gap.')
     require(not any(state.get(field) for field in (
         APPLIED, 'worker_control_hold', 'session_unavailable', 'fresh_session', 'session_adoption'))
         and not any(rotation.get(field) for field in ('compact_pending', 'compact_launch', 'await_idle'))
-        and all(record.get('failure_category') is None for record in (control, provider))
+        and control.get('failure_category') is None
         and state.get('last_failure_category') is None
         and not REFUSAL.search(str(state.get('last_error') or ''))
         and not provider_account_error(state.get('last_error')),
@@ -158,7 +159,7 @@ def check_journal(raw, sid):
             'The prior journal lacks the expected native input and provider error.')
 
 
-def console_hash(path, model, real, gap, backoff):
+def console_hash(path, model, provider, real, gap, backoff):
     digest = hashlib.sha256()
     tail = b''
     total = 0
@@ -175,7 +176,7 @@ def console_hash(path, model, real, gap, backoff):
     lines = tail.splitlines()[-(gap+1):]
     require(len(lines) == gap+1, 'Console lacks the complete failed-claim range.')
     anchor = rb'[0-9-]{10} [0-9:]{8} UTC Resuming ' + re.escape(model.encode()) + (
-        rb'; provider [0-9]+/[0-9]+; launch_' + f'{real:06d}'.encode())
+        rb'; provider ' + re.escape(provider.encode()) + rb'; launch_' + f'{real:06d}'.encode())
     require(re.fullmatch(anchor, lines[0]), 'Console is missing its prior real launch anchor.')
     failures = [RETRY.fullmatch(line.decode('ascii')) for line in lines[1:]]
     require(all(failures), 'Console lacks the consecutive legacy launch errors.')
@@ -194,26 +195,19 @@ def store_identity(work, sid):
     return {'device': info.st_dev, 'inode': info.st_ino, 'size': info.st_size}
 
 
-def policy_identity(pool, environment):
-    from gemini_failover import ROOT, filter_routes, key_id
+def permitted_provider(pool, name, environment):
     from gemini_stream import needs_tool_result_repair
+    from site_config import load_site_config
 
-    path = ROOT / 'gemini-routing.json'
-    raw = evidence(path)
-    policy = permits.decode(raw)
-    routes = filter_routes(pool, expand=True)
-    require(raw == evidence(path) and len(routes) == 1
-            and policy.get('include_installation_profile') is True
-            and policy.get('enabled') == [key_id(routes[0])]
-            and needs_tool_result_repair(routes[0]['base_url'], environment),
-            'The current policy must select one configured compatibility endpoint.')
-    return sha(raw), key_id(routes[0])
+    if len(pool) != 1 or pool[0].name != name:
+        return False
+    endpoint = pool[0].base_url
+    hosts = load_site_config().failed_claim_hosts
+    return urlsplit(endpoint).hostname in hosts if hosts else needs_tool_result_repair(endpoint, environment)
 
 
 def capture(run, name, request_id, *, environment=None, manager=None):
     """Read and verify evidence without changing any file."""
-    from provider_control import operator_pool, registry
-
     require(permits.NAME.fullmatch(name) and permits.canonical_uuid(request_id),
             'Invalid worker name or request ID.')
     run = Path(run).resolve(strict=True)
@@ -224,41 +218,38 @@ def capture(run, name, request_id, *, environment=None, manager=None):
     raw = evidence(folder / 'state.json')
     state = permits.decode(raw)
     sid, claim, real = state_shape(state)
-    if manager is not None:
-        require(manager.states[name] == state and name not in manager.active_sessions
-                and not manager.pending_tools.get(name), 'Controller state or active work changed.')
     check_idle(run, folder, state)
+    if manager is not None:
+        from worker_control import launch_process_absent
+        require(not manager.pending_tools.get(name) and manager.states[name] == state and launch_process_absent(manager, name, state),
+                'Controller state or active work changed.')
     check_inventory(folder, real)
     config = permits.decode(evidence(run / 'run.json'))
     base = base_settings(config, name)
     worker = effective_worker(base['worker'], state)
-    control, providers = state['worker_control'], state['providers']
+    control = state['worker_control']
     require(worker['kind'] == 'gemini' and worker['model'] == state['gemini_rotation']['model']
-            and fingerprint(base) == control['base_sha256']
-            and control['pool_sha256'] == providers['pool_sha256'],
+            and fingerprint(base) == control['base_sha256'],
             'Worker, effective model or control identity changed.')
-    registry_record = registry(run)['workers'].get(name)
-    require(registry_record and registry_record['revision'] == providers['revision'],
-            'Provider registry revision changed or is pending.')
-    pool = operator_pool(run, name, state, manager.env if manager is not None else environment)
-    require(fingerprint(pool) == providers['pool_sha256'], 'Provider pool identity changed.')
+    provider = state['gemini_rotation']['key']
+    pool = providers.for_worker(run, name, 'gemini')
+    environment = manager.env if manager is not None else os.environ if environment is None else environment
+    require(permitted_provider(pool, provider, environment),
+            'The provider file must select the recorded compatibility provider alone.')
     if manager is not None:
         require(fingerprint(base_settings(manager.config, name)) == control['base_sha256']
-                and fingerprint(manager.provider_pool(name)) == providers['pool_sha256'],
+                and permitted_provider(manager.provider_pool(name), provider, environment),
                 'Controller configuration differs from the saved identity.')
-    policy, route = policy_identity(pool, manager.env if manager is not None else
-                                    os.environ if environment is None else environment)
     store = store_identity(work, sid)
     journal = evidence(folder / f'launch_{real:06d}' / 'transcript.jsonl')
     check_journal(journal, sid)
-    console = console_hash(folder / 'console.log', worker['model'], real, claim - real, state.get('next'))
+    console = console_hash(folder / 'console.log', worker['model'], provider, real, claim - real, state.get('next'))
     record = dict(operation=permits.OPERATION, id=request_id, worker=name, uid=workspace.st_uid,
                   gid=pwd.getpwuid(workspace.st_uid).pw_gid, sid=sid, model=worker['model'],
                   workspace=dict(path=str(work), device=workspace.st_dev, inode=workspace.st_ino),
                   claim=claim, real_launch=real, store=store, state_sha256=sha(raw),
                   console_sha256=console, journal_sha256=sha(journal), base_sha256=control['base_sha256'],
-                  pool_sha256=providers['pool_sha256'], provider_revision=providers['revision'],
-                  control_revision=control['revision'], policy_sha256=policy, route_id=route)
+                  control_revision=control['revision'], provider=provider)
     require(permits.valid_record(record), 'Evidence cannot be represented as a failed-claim permit.')
     return record, raw, state
 
@@ -334,7 +325,7 @@ def corrected_state(state, record):
     updated.pop('blocked_reason')
     updated['resumes'] -= record['claim'] - record['real_launch']
     updated[APPLIED] = {key: record[key] for key in (
-        'id', 'sid', 'claim', 'real_launch', 'state_sha256', 'route_id', 'policy_sha256', 'store')}
+        'id', 'sid', 'claim', 'real_launch', 'state_sha256', 'provider', 'store')}
     updated[APPLIED]['permit_sha256'] = fingerprint(record)
     return updated
 
@@ -344,12 +335,11 @@ def authenticated_correction(folder, state, permit):
     require(sha(raw) == permit['state_sha256'], 'The committed repair audit does not match the permit.')
     original = permits.decode(raw)
     sid, claim, real = state_shape(original)
-    control, providers = original['worker_control'], original['providers']
+    control = original['worker_control']
     require((sid, claim, real) == (permit['sid'], permit['claim'], permit['real_launch'])
             and control['revision'] == permit['control_revision']
-            and providers['revision'] == permit['provider_revision']
             and control['base_sha256'] == permit['base_sha256']
-            and control['pool_sha256'] == providers['pool_sha256'] == permit['pool_sha256']
+            and original['gemini_rotation']['key'] == permit['provider']
             and original['gemini_rotation']['model'] == permit['model'],
             'The archived state differs from the permitted incident.')
     expected = corrected_state(original, permit)
@@ -416,8 +406,6 @@ def first_resume_allowed(manager, name, state, pool, decision):
     applied = state.get(APPLIED)
     if APPLIED not in state:
         return True
-    from gemini_failover import ROOT, key_id
-
     folder = manager.run / name / '.runtime'
     try:
         # Once the native launch has advanced rotation, the repair is historical.
@@ -432,11 +420,11 @@ def first_resume_allowed(manager, name, state, pool, decision):
                 'The first resume state differs from the committed repair.')
         check_idle(manager.run, folder, state)
         check_inventory(folder, permit['real_launch'])
-        return (not manager.pending_tools.get(name) and decision.is_resume
+        from worker_control import launch_process_absent
+        return (launch_process_absent(manager, name, state) and decision.is_resume
                 and decision.resume_token == state.get('token') == permit['sid']
                 and store_identity(folder.parent, permit['sid']) == permit['store']
-                and len(pool) == 1 and key_id(pool[0]) == permit['route_id']
-                and sha(evidence(ROOT / 'gemini-routing.json')) == permit['policy_sha256'])
+                and permitted_provider(pool, permit['provider'], manager.env))
     except ERRORS:
         return False
 

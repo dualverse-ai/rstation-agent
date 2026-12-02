@@ -124,16 +124,12 @@ def test_explicit_fresh_native_lifecycle_with_gpu_and_mail(slot):
     prior = m.states[NAME]
     sid = prior['token']
     from worker_control import base_settings
-    from provider_control import named
-    pool = m.provider_pool(NAME)
     preferred_model = 'claude-opus-5-5[1m]'
     prior['worker_control'] = dict(revision=7, session_id=sid, settings={'model': preferred_model},
-        provider_route=2, base_sha256=fingerprint(base_settings(config, NAME)), pool_sha256=fingerprint(pool))
+        base_sha256=fingerprint(base_settings(config, NAME)))
     prior['session_adoption'] = {'session_id': sid, 'failure_category': 'model_refusal'}
     prior['worker_control_hold'] = {'session_id': sid, 'failure_category': 'model_refusal'}
-    prior['providers'].update(session_id=sid, revision=3)
-    save(m.run / '.provider-control/providers.json', {'revision': 3, 'workers': {
-        NAME: {'revision': 3, 'before_revision': 0, 'before': named(pool), 'after': named(pool)}}})
+    (work / 'providers.env').write_text('CLAUDE_PROVIDERS=backup\n')
     prior['claude_compaction'] = {'session': sid, 'pending': True}
     m.persist(NAME)
     native_store = work / '.claude/projects/mock' / (sid + '.jsonl')
@@ -195,7 +191,7 @@ sys.stdin.read()
         actual = read(work / 'fresh.json')
         new_sid = actual['sid']
         assert sid != new_sid == m.states[NAME]['token'] == m.states[NAME]['worker_control']['session_id']
-        assert m.states[NAME]['providers']['session_id'] == new_sid
+        assert m.states[NAME]['launch_route_id'] == 'backup'
         assert m.states[NAME]['launches'] == 4
         assert '--resume' not in actual['args'] and preferred_model in actual['args']
         assert actual['base'] == 'http://127.0.0.1:2' and actual['compact'] is None
@@ -385,13 +381,15 @@ def test_cli_entry_requests_only_with_matching_controller(slot, monkeypatch, cap
     assert json.loads(capsys.readouterr().out)['status'] == 'pending'
 
 
-@pytest.mark.parametrize('request_type', ['adoption', 'provider'])
+@pytest.mark.parametrize('request_type', ['adoption', 'settings'])
 def test_fresh_serializes_with_pending_requests(slot, request_type):
     m, _, env, work = slot
     if request_type == 'adoption':
         save(work / '.runtime/session-adoption.json', {'pending': True})
     else:
-        save(m.run / '.provider-control/providers.json', {'revision': 1, 'workers': {NAME: {'revision': 1}}})
+        m.states[NAME].pop('blocked_reason', None)
+        m.persist(NAME)
+        queue_request(m.run, NAME, expected_revision=0, restart=True, environment=env)
     with pytest.raises(ValueError, match='pending'):
         submit(m, env)
 
@@ -467,10 +465,10 @@ def test_current_conversation_recovers_received_mail_after_interruption(slot, in
 args = sys.argv
 resumed = '--resume' in args
 sid = args[args.index('--resume' if resumed else '--session-id') + 1]
-message = json.loads(sys.stdin.readline())['message']
 print(json.dumps(dict(type='system', subtype='init', session_id=sid)), flush=True)
-print(json.dumps(dict(type='user', message=message, session_id=sid)), flush=True)
-sys.stdin.read()
+for line in sys.stdin:
+    message = json.loads(line)['message']
+    print(json.dumps(dict(type='user', message=message, session_id=sid)), flush=True)
 ''')
     submit(m, env)
     process_requests(m)
@@ -493,11 +491,20 @@ sys.stdin.read()
         wait_for(m, lambda: not alive(native['pid'], native['token']), seconds=5)
         recovered = ResearchManager(m.run, config, env)
     try:
-        assert recovered.states[NAME]['fresh_session']['phase'] == 'bound'
+        state = recovered.states[NAME]
+        assert state['fresh_session']['phase'] == 'bound'
+        sid = state['token']
+        later = mail.add('later arrival after interruption')
         assert recovered.launch_cli_job(NAME)
         path = Path(recovered.active_sessions[NAME].transcript_path)
-        wait_for(recovered, lambda: 'current conversation only' in path.read_text(), seconds=5)
-        assert 'previously received' not in path.read_text()
-        assert mail.list()[1]['id'] == pending
+        wait_for(recovered, lambda: 'later arrival after interruption' in path.read_text(), seconds=5)
+        transcript = path.read_text()
+        assert 'previously received' not in transcript
+        assert 'current conversation only' not in transcript
+        assert recovered.states[NAME]['token'] == sid
+        rows = {row['id']: row for row in mail.list()}
+        assert rows[older]['status'] == 'received'
+        assert rows[pending]['status'] == 'delivered'
+        assert rows[later]['status'] in ('received', 'delivered')
     finally:
         recovered.close()

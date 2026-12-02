@@ -11,6 +11,7 @@ import urllib.request
 
 from common import ROOT, NAME, alive, initial_prompt, lock, read, save
 from antigravity import NEON_XHIGH
+import providers
 
 MODELS = {'codex': ['gpt-6-astra'], 'claude': ['claude-opus-5-5'], 'gemini': [NEON_XHIGH, 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']}
 TERMINAL = {'complete', 'failed', 'cancelled'}
@@ -260,24 +261,32 @@ def task_statement(config):
 
 
 def configure(run, selected, enable, env, *, models=None, limits=None, statement=None, notify=True):
-    from recovery import routes, executable
+    from recovery import executable
     from messages import Messages
     store=Store(run);config=read(Path(run)/'run.json',{})
     if config.get('role')=='supervisor':raise ValueError('Supervisors do not use council.')
     workers=[w for w in config.get('workers',[]) if selected in {'all',w['name']}]
     if not workers:raise ValueError('Worker not found.')
     previous=store.policy()
-    available=models or previous.get('models') or {
-        kind: choices for kind, choices in MODELS.items()
-        if env.get('RSTATION_WORKER_'+kind.upper()+'_API_KEY') or env.get(kind.upper()+'_API_KEY')
-    }
+    available=models if models is not None else previous.get('models')
     if enable:
+        if not providers.path_for(run).is_file():
+            raise ValueError('No providers.env configured for council.')
+        configured={w['name']:{kind for kind in MODELS if kind != w['kind']
+                               and providers.for_worker(run,w['name'],kind)} for w in workers}
+        families=set().union(*configured.values())
+        if models is None:
+            available={kind: choices for kind, choices in (available or MODELS).items() if kind in families}
         if not isinstance(available,dict) or not available or any(k not in MODELS or not isinstance(v,list) or not v or
             any(not isinstance(m,str) or not m.strip() for m in v) for k,v in available.items()):raise ValueError('Provide a nonempty model list for each configured family.')
+        for kind in available:
+            if kind not in families:raise ValueError(f'No {kind} council providers configured in providers.env.')
+            executable(kind,env)
         for w in workers:
-            if not any(k!=w['kind'] for k in available):raise ValueError('Each researcher needs an available adviser from another family.')
-        for kind in available:routes(kind,env);executable(kind,env)
+            if not configured[w['name']].intersection(available):raise ValueError('Each researcher needs an available adviser from another family in providers.env.')
         statement=statement if statement is not None else task_statement(config)
+    elif available is None:
+        available=dict(MODELS)
     policy={**dict(models=available,enabled=[],max_concurrent=2,max_pending=12,turn_seconds=1800,attempt_seconds=300,max_attempts=16),**previous}
     policy['models']=available
     if limits:policy.update({k:v for k,v in limits.items() if v is not None})
@@ -304,7 +313,7 @@ def configure(run, selected, enable, env, *, models=None, limits=None, statement
         (Path(run)/w['name']/'RESEARCH_INSTRUCTIONS.md').write_text(initial_prompt(config,w,Path(run)/w['name']))
         if w['kind']=='gemini':
             from antigravity import prepare_profile
-            prepare_profile(Path(run)/w['name'],config.get('disable_web',False),w['model'],config.get('gemini_context_tokens',500000),council=enable,coder=__import__('coder').enabled(config,w))
+            prepare_profile(Path(run)/w['name'],config.get('disable_web',False),w['model'],config.get('gemini_context_tokens',300000),council=enable,coder=__import__('coder').enabled(config,w))
         if notify:
             text=('Your human operator has enabled a research council for you. Read .agents/skills/council/SKILL.md. You can choose an adviser from another model family, resume its conversation and ask follow-up questions using ./council. Use it for substantive research ideas and strategy, not coding delegation. Your research and supervisor arrangements continue.' if enable else
                   'Your human operator has disabled new council consultations. Saved replies remain readable. Continue your research independently.')
@@ -319,7 +328,10 @@ def start_service(run, env, *, capability='council'):
         if alive(state.get('pid'),state.get('token')):return
         with (root/'service.log').open('a') as log:
             p=subprocess.Popen([sys.executable,str(ROOT/(capability+'_service.py')),'watch',str(Path(run).resolve())],
-                env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+                env={key:value for key,value in env.items() if key in {
+                    'PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS',
+                    'CODEX_BIN_PATH','CLAUDE_BIN_PATH','ANTIGRAVITY_BIN_PATH','RSTATION_GEMINI_TOOL_RESULT_HOSTS',
+                }},stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
         deadline=time.monotonic()+10
         while time.monotonic()<deadline:
             state=read(root/'controller.json',{})

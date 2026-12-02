@@ -23,15 +23,24 @@ def researcher(tmp_path, monkeypatch):
     now=[100000.0]
     monkeypatch.setattr(recovery.time,'time',lambda:now[0])
     m.states[name].update(last_success=now[0]-3600,last_response=now[0]-3600)
-    monkeypatch.setattr(m,'_probe_primary',lambda worker:False)
     yield m,name,now
+    (m.run.parent / '.route-success' / (m.run.name + '-healthy-peer.json')).unlink(missing_ok=True)
     m.close()
 
 
-def fail(m,name,now,*,route=0,delay=400,session=None,fresh=False,advance=True):
+def healthy_peer(m, name, now):
+    import route_success
+
+    peer = m.run.parent / (m.run.name + '-healthy-peer')
+    peer.mkdir(exist_ok=True)
+    (peer.parent / '.route-success').mkdir(exist_ok=True)
+    route_success.record(peer, m._recovery_routes(name), now[0], 3600)
+
+
+def fail(m,name,now,*,route=0,delay=800,session=None,fresh=False,advance=True):
     state=m.states[name]
     if advance:state['launches']+=1
-    state['route_index']=route
+    state['launch_route_id']=m.provider_pool(name)[route].name
     failure=CliJobFailure('infra_transient',True,'provider error',
                          resume_token=state.get('token'),resume_count=1)
     method=m._schedule_cli_job_fresh_attempt if fresh else m._schedule_cli_job_resume
@@ -39,8 +48,11 @@ def fail(m,name,now,*,route=0,delay=400,session=None,fresh=False,advance=True):
     now[0]+=delay
 
 
-def sustained_failure(m,name,now,**kwargs):
-    for index in range(6):fail(m,name,now,route=index%2,**kwargs)
+def sustained_failure(m,name,now,*,peer=True,**kwargs):
+    for index in range(6):
+        if index == 5 and peer:
+            healthy_peer(m,name,now)
+        fail(m,name,now,route=index%2,**kwargs)
 
 
 @pytest.mark.parametrize('fresh',[False,True])
@@ -52,7 +64,7 @@ def test_all_route_failures_archive_state_and_keep_research(researcher,tmp_path,
     m.config['gemini_context_tokens']=300000
     model=m.worker(name)['model']
     sustained_failure(m,name,now,fresh=fresh)
-    assert state['token'] is None and state['session_unavailable']
+    assert state['token'] is None and 'session_unavailable' not in state
     assert state['resumes']==state['route_count']==m._endpoint_resume_counts[name]==0
     assert state['session_recovery']['failures']==6
     archive=work/state['session_recovery']['archive']
@@ -68,7 +80,7 @@ def test_transient_or_incomplete_route_failures_keep_conversation(researcher):
     m,name,now=researcher;state=m.states[name]
     fail(m,name,now,delay=10)
     assert state['token']=='saved-research-conversation'
-    # Even a long primary outage does not justify resetting before backups.
+    # A long outage without a healthy peer preserves the saved conversation.
     for _ in range(8):fail(m,name,now,route=0)
     assert state['token']=='saved-research-conversation'
     assert 'session_recovery' not in state
@@ -98,9 +110,9 @@ def test_global_outage_does_not_churn_fresh_conversations(researcher):
     first=state['session_recovery'].copy()
     # New native session exists but never responds, even after six hours.
     state.update(token='new-empty-conversation')
-    state.pop('session_unavailable')
+    state.pop('session_unavailable', None)
     now[0]+=recovery.SESSION_RECOVERY_COOLDOWN_SECONDS
-    sustained_failure(m,name,now)
+    sustained_failure(m,name,now,peer=False)
     assert state['token']=='new-empty-conversation'
     assert state['session_recovery']==first
     # Actual progress rearms recovery, but a new full failure window is needed.
@@ -115,7 +127,7 @@ def test_progress_does_not_bypass_reset_cooldown(researcher):
     sustained_failure(m,name,now)
     first=state['session_recovery'].copy()
     state.update(token='new-conversation',last_response=now[0])
-    state.pop('session_unavailable')
+    state.pop('session_unavailable', None)
     sustained_failure(m,name,now)
     assert state['token']=='new-conversation' and state['session_recovery']==first
 
@@ -147,20 +159,23 @@ def test_exhaustion_without_new_execution_is_not_an_extra_failure(researcher):
     assert m.states[name]['token']=='saved-research-conversation'
 
 
-def test_greeting_probe_does_not_skip_untried_backup(researcher,monkeypatch):
+def test_ordinary_retry_visits_untried_backup(researcher):
     m,name,now=researcher
+    primary=build(m,name).env['ANTHROPIC_API_KEY']
     fail(m,name,now,route=0)
-    m.states[name]['route_offset']=0
-    monkeypatch.setattr(m,'_probe_primary',lambda worker:pytest.fail('Untried backup must get a real continuation.'))
-    assert build(m,name,count=2).env['ANTHROPIC_API_KEY']=='backup'
+    fail(m,name,now,route=0)
+    assert build(m,name).env['ANTHROPIC_API_KEY'] != primary
 
 
 def test_failure_streak_and_old_session_survive_controller_restart(researcher,tmp_path):
     m,name,now=researcher
     for index in range(3):fail(m,name,now,route=index%2)
+    m.persist(name)
     fresh=ResearchManager(tmp_path,m.config,m.env)
     try:
-        for index in range(3):fail(fresh,name,now,route=index%2)
+        for index in range(3):
+            if index == 2:healthy_peer(fresh,name,now)
+            fail(fresh,name,now,route=index%2)
         assert fresh.states[name]['token'] is None
         launch=fresh.states[name]['launches']
         transcript=tmp_path/name/'.runtime'/f'launch_{launch:06d}'/'transcript.jsonl'
@@ -195,8 +210,14 @@ def test_fresh_native_launch_continues_existing_workspace(researcher,tmp_path):
 @pytest.mark.parametrize('kind',['codex','claude','gemini'])
 def test_recovery_policy_applies_to_every_worker_family(researcher,kind):
     m,name,now=researcher
-    m.route_lists[kind]=m.route_lists['claude']
-    m.worker(name)['kind']=kind
+    from providers import path_for
+    path = path_for(m.run)
+    if kind != 'claude':
+        settings = path.read_text()
+        extra = [line.replace('CLAUDE_', kind.upper() + '_', 1)
+                 for line in settings.splitlines() if line.startswith('CLAUDE_')]
+        path.write_text(settings + '\n'.join(extra) + '\n')
+    m.config['workers'][0]['kind']=kind
     sustained_failure(m,name,now)
     assert m.states[name]['token'] is None
     assert m.states[name]['session_recovery']['failures']==6
@@ -218,6 +239,7 @@ def test_gemini_response_or_finished_tool_rearms_failure_window(researcher,step)
 def test_gemini_error_and_stream_events_are_not_research_progress(researcher):
     m,name,now=researcher
     for index in range(6):
+        if index == 5:healthy_peer(m,name,now)
         m._record_gemini_event(name,{'event':'result','result':{'status':'ERROR','response':'HTTP 524'}},now[0])
         m._record_gemini_event(name,{'step_update':{'step_type':'agent_response','state':'ACTIVE'}},now[0])
         fail(m,name,now,route=index%2)

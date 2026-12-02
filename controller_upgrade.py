@@ -8,9 +8,11 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -28,6 +30,156 @@ bundle = Path(sys.argv.pop(1))
 site = bundle / '.venv/lib' / ('python%d.%d' % sys.version_info[:2]) / 'site-packages'
 sys.path[:0] = [str(bundle), str(site)]
 """
+
+QUIET_AFTER_STARTUP = """
+import os
+import threading
+def quiet_after_startup(signal_fd):
+    with os.fdopen(signal_fd, 'rb') as signal:
+        signal.read(1)
+    with open(os.devnull, 'wb') as discard:
+        os.dup2(discard.fileno(), 2)
+os.set_inheritable({fd}, False)
+threading.Thread(target=quiet_after_startup, args=({fd},), daemon=True).start()
+"""
+
+WAIT_FOR_LAUNCH_RECORD = """
+import os
+with os.fdopen({fd}, 'rb') as start:
+    if start.read(1) != b'1':
+        raise SystemExit('Launch authorization was not recorded.')
+"""
+
+
+@contextmanager
+def startup_child(command, *, checkpoint=False, cancel_witness=None, pass_fds=(), **options):
+    """Capture a fixed-size tail in an anonymous, owner-only temporary file."""
+    with tempfile.TemporaryFile() as capture, ExitStack() as stack:
+        stop = threading.Event()
+        lock = threading.Lock()
+        reader, writer = os.pipe()
+        with os.fdopen(reader, 'rb', buffering=0) as incoming, os.fdopen(writer, 'wb') as outgoing:
+            if checkpoint:
+                signal, release = os.pipe()
+                with os.fdopen(signal, 'rb') as child_signal:
+                    stack.enter_context(os.fdopen(release, 'wb'))
+                    command = [*command[:5], QUIET_AFTER_STARTUP.format(fd=signal) + command[5],
+                               *command[6:]]
+                    child = subprocess.Popen(command, **{**options, 'stderr': outgoing},
+                                             pass_fds=(*pass_fds, child_signal.fileno()))
+            else:
+                child = subprocess.Popen(command, stderr=outgoing, pass_fds=pass_fds, **options)
+            if cancel_witness is not None:
+                stack.callback(stop_unverified_child, child, cancel_witness)
+            outgoing.close()
+
+            def collect():
+                tail = b''
+                while not stop.is_set():
+                    if not select.select([incoming], [], [], .05)[0]:
+                        continue
+                    data = incoming.read(LIMIT)
+                    if not data:
+                        return
+                    tail = (tail + data)[-LIMIT:]
+                    with lock:
+                        capture.seek(0)
+                        capture.write(tail)
+                        capture.truncate()
+
+            drain = threading.Thread(target=collect, daemon=True)
+            drain.start()
+
+            def fail(label, status):
+                drain.join(.2)
+                with lock:
+                    capture.seek(0)
+                    lines = capture.read(LIMIT).rstrip().splitlines()
+                line = lines[-1].decode('utf-8', 'replace') if lines else ''
+                raise ValueError(f'{label} exited before verification (status {status}). '
+                                 f'Stderr: {safe_stderr_line(line)}')
+
+            try:
+                yield child, fail
+            finally:
+                try:
+                    stack.close()
+                finally:
+                    stop.set()
+                    drain.join()
+
+
+def claim_uncommitted_witness(witness):
+    try:
+        fcntl.flock(witness, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def stop_unverified_child(child, witness):
+    if child.poll() is not None or not claim_uncommitted_witness(witness):
+        return
+    # Holding our independent witness descriptor prevents a late child commit
+    # while signals are in flight. Only the original, unreaped child is signaled.
+    child.terminate()
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=2)
+
+
+def safe_stderr_line(line):
+    # Exception messages and paths can contain credentials. Only emit fixed
+    # exception names and stock import diagnostics from a known module.
+    imported = re.fullmatch(
+        r"ImportError: cannot import name '(idle_gpu_slots|protected_profile|code_revision|main|reap_orphan_gpu_jobs)' "
+        r"from '(gpu|startup_environment|controller_guard|main)'(?: \(.*\))?", line)
+    if imported:
+        return f"ImportError: cannot import name '{imported[1]}' from '{imported[2]}'"
+    missing = re.fullmatch(
+        r"ModuleNotFoundError: No module named '(gpu|common|main|startup_environment|controller_guard|yaml|dotenv)'",
+        line)
+    if missing:
+        return missing[0]
+    category = line.partition(':')[0]
+    if category in {'ImportError', 'ModuleNotFoundError', 'ValueError', 'RuntimeError',
+                    'OSError', 'FileNotFoundError', 'PermissionError', 'SyntaxError',
+                    'TypeError', 'AttributeError', 'KeyError', 'NameError'}:
+        return f'{category}: [message withheld]'
+    return '[message withheld]' if line else '[empty]'
+
+
+def startup_probe(label, command, **options):
+    with startup_child(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, **options) as (child, fail):
+        try:
+            stdout, _ = child.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate()
+            raise ValueError(f'{label} timed out.') from None
+        if child.returncode:
+            fail(label, child.returncode)
+        return stdout
+
+
+def wait_for_checkpoint(child, fail, label, timeout, verify, *, cancel_witness=None):
+    deadline = time.monotonic() + timeout
+    while True:
+        status = child.poll()
+        if status is not None:
+            fail(label, status)
+        if verify():
+            return
+        if time.monotonic() >= deadline:
+            if cancel_witness is not None and not claim_uncommitted_witness(cancel_witness):
+                # The child may have committed between the last check and the
+                # deadline. Require the complete existing startup proof.
+                if verify():
+                    return
+            raise ValueError(f'{label} timed out waiting for its startup checkpoint.')
+        time.sleep(.2)
 
 
 def matches(value, pattern):
@@ -86,6 +238,12 @@ def at_target(proof, record):
     return all(proof[key] == record[key] for key in ('release', 'revision'))
 
 
+def valid_startup(value):
+    return (isinstance(value, list) and len(value) == 2
+            and (value[0] is None or matches(value[0], r'[0-9]+(?::[0-9]+){4}'))
+            and matches(value[1], r'[0-9]+(?::[0-9]+){4}'))
+
+
 @contextmanager
 def protected_directory():
     path = Path(STORE or '')
@@ -116,8 +274,9 @@ def current(fd, name, identity):
     if len(data) > LIMIT:
         raise ValueError('Oversized upgrade record.')
     record = json.loads(data)
-    if (type(record) is not dict or record.keys() != {
+    if (type(record) is not dict or record.keys() - {'startup'} != {
             'id', 'run', 'release', 'revision', 'source', 'observed', 'started', 'launcher', 'expires'}
+            or ('startup' in record and not valid_startup(record['startup']))
             or not request_id(record['id']) or record['run'] != identity
             or not matches(record['release'], r'[0-9a-f]{64}')
             or not matches(record['revision'], r'[0-9a-f]{16}')
@@ -195,8 +354,10 @@ def transaction(run):
         yield fd, name, identity, current(fd, name, identity)
 
 
-def issue(args):
+def issue(args, *, expected_run=None, expected_uid=None, source_lock=None, startup=None):
     with transaction(args.run) as (fd, name, identity, record):
+        if expected_run is not None and identity != expected_run:
+            raise ValueError('Run directory changed during preflight.')
         if (record['id'] if record else None) != args.expect:
             raise ValueError('Current request changed. Verify the current record.')
         if args.action == 'archive':
@@ -206,6 +367,10 @@ def issue(args):
             return dict(record, live_at_archive=live(record['observed']))
 
         source = process_identity(args.pid, args.token, args.boot)
+        if expected_uid is not None and (source_uid(source) != expected_uid
+                or not same_controller_lock(Path(identity[0]), source_lock)
+                or not has_startup_lock(args.pid, source_lock)):
+            raise ValueError('Source credentials or controller lock changed during preflight.')
         if not matches(args.release, r'[0-9a-f]{64}') or not matches(args.revision, r'[0-9a-f]{16}'):
             raise ValueError('Invalid release or revision.')
         if record:
@@ -217,6 +382,8 @@ def issue(args):
         record = dict(id=uuid.uuid4().hex, run=identity, release=args.release, revision=args.revision,
                       source=source, launcher=process_identity(os.getpid()), observed=None, started=None,
                       expires=int(time.monotonic()) + args.wait + 120)
+        if startup is not None:
+            record['startup'] = startup
         write(fd, name, record)
         return record
 
@@ -264,7 +431,7 @@ def probe(bundle):
     return bundle, python
 
 
-def verified_manifest(bundle, manifest):
+def verified_manifest(bundle, manifest, *, expected=()):
     data = checked_path(manifest).read_bytes()
     names = set()
     for line in data.decode('ascii').splitlines():
@@ -281,7 +448,7 @@ def verified_manifest(bundle, manifest):
         if checksum.hexdigest() != digest:
             raise ValueError('Release checksum mismatch.')
         names.add(name)
-    if not {'main.py', 'controller_guard.py', 'controller_upgrade.py'} <= names:
+    if not {'main.py', 'controller_guard.py', 'controller_upgrade.py', *expected} <= names:
         raise ValueError('Release manifest omits required source files.')
     return hashlib.sha256(data).hexdigest()
 
@@ -332,22 +499,191 @@ def source_uid(source):
     return uid
 
 
+def same_controller_lock(run, previous):
+    current = (run/'controller.lock').lstat()
+    return (stat.S_ISREG(current.st_mode)
+            and (current.st_dev, current.st_ino) == (previous.st_dev, previous.st_ino))
+
+
+def explicit_environment(path):
+    secret = checked_path(path)
+    if secret != Path(path).absolute():
+        raise ValueError('The private environment path must be canonical and contain no symlinks.')
+    # Its protected ancestors provide the immutability guarantee of this
+    # legacy input. Reject special files before reading any bytes.
+    info = secret.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError('The private environment must be a regular mode-0600 file.')
+    try:
+        with secret.open('rb') as stream:
+            data = stream.read(256 * 1024 + 1)
+        if len(data) > 256 * 1024:
+            raise ValueError
+        env = json.loads(data)
+        if type(env) is not dict or any(
+                not key or '=' in key or '\0' in key or not isinstance(value, str) or '\0' in value
+                for key, value in env.items()):
+            raise ValueError
+        for key, value in env.items():
+            os.fsencode(key)
+            os.fsencode(value)
+    except (ValueError, RecursionError):
+        raise ValueError('Invalid private environment.') from None
+    if any(key.upper().startswith(('LD_', 'DYLD_', 'PYTHON', 'BASH_ENV', 'ENV',
+                                    'NODE_OPTIONS', 'PERL5OPT', 'RUBYOPT', 'GCONV_PATH',
+                                    'GLIBC_TUNABLES')) for key in env):
+        raise ValueError('Startup environment contains loader or interpreter overrides.')
+    return env
+
+
+RETAINED_PROBE = """
+import json
+import os
+import startup_environment as retained
+try:
+    run = sys.argv[1]
+    expected_run = [run, int(sys.argv[2]), int(sys.argv[3])]
+    explicit = os.environ if sys.argv[4] == 'explicit' else None
+    _, stamps = retained.protected_profile(run, expected_run, explicit=explicit)
+except retained.EnvironmentError as error:
+    print(error.status)
+    sys.exit(0)
+except OSError:
+    print('unavailable')
+    sys.exit(0)
+print(json.dumps(stamps))
+"""
+
+RETAINED_START = """
+import os
+import startup_environment as retained
+environment_stamp, config_stamp, device, inode = sys.argv[1:5]
+del sys.argv[1:5]
+run = sys.argv[2]
+values, _ = retained.protected_profile(run, [run, int(device), int(inode)], [environment_stamp, config_stamp])
+os.environ.update(values)
+"""
+
+EXPLICIT_START = """
+import os
+import startup_environment as retained
+config_stamp, device, inode = sys.argv[1:4]
+del sys.argv[1:4]
+run = sys.argv[2]
+retained.protected_profile(run, [run, int(device), int(inode)], [None, config_stamp], explicit=os.environ)
+"""
+
+
+GPU_FENCE = """
+import contextlib
+import fcntl
+import time
+from common import alive, read
+import gpu
+
+def live_helper(workspaces):
+    for work in workspaces:
+        for path in (work/'.runtime/gpu-jobs').glob('*.json'):
+            job = read(path, {})
+            if alive(job.get('helper_pid'), job.get('helper_token')):
+                return True
+    return False
+
+@contextlib.contextmanager
+def legacy_idle_gpu_slots(run, config):
+    workers = config['workers']
+    workspaces = [run/worker['name'] for worker in workers]
+    with contextlib.ExitStack() as stack:
+        if live_helper(workspaces):
+            yield False
+            return
+        for worker, work in zip(workers, workspaces):
+            if not worker.get('gpus'):
+                continue
+            for index in range(config['gpu_per_agent']):
+                slot = stack.enter_context((work/'.runtime'/f'gpu-slot-{index}.lock').open('a+'))
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+        yield not live_helper(workspaces)
+
+idle_gpu_slots = getattr(gpu, 'idle_gpu_slots', legacy_idle_gpu_slots)
+run = Path(sys.argv[1])
+while not (run/'STOP').exists():
+    with idle_gpu_slots(run, read(run/'run.json')) as idle:
+        if idle:
+            print('idle', flush=True)
+            sys.stdin.buffer.read(1)
+            sys.exit(0)
+    time.sleep(0.5)
+print('stopped', flush=True)
+"""
+
+GUARDIAN_START = """
+from controller_guard import main
+pid, token, revision, witness = sys.argv[3:]
+sys.argv[1] = sys.argv[2]
+main((int(pid), token, revision), int(witness))
+"""
+
+
+@contextmanager
+def gpu_fence(bundle, python, run, credentials, deadline):
+    # The run and GPU slot files belong to the runtime account.
+    command = [str(python), '-I', '-S', '-B', '-c', BOOTSTRAP + GPU_FENCE, str(bundle), str(run)]
+    with startup_child(command, cwd='/', env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       **credentials) as (fence, fail), fence:
+        try:
+            reply = b''
+            while b'\n' not in reply and len(reply) < 16:
+                if not select.select([fence.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                    raise ValueError('Handoff ended before the registered GPU jobs were idle.')
+                chunk = os.read(fence.stdout.fileno(), 16 - len(reply))
+                if not chunk:
+                    try:
+                        status = fence.wait(timeout=.2)
+                    except subprocess.TimeoutExpired:
+                        raise ValueError('GPU fence closed its startup pipe.') from None
+                    fail('GPU fence', status)
+                reply += chunk
+            if reply == b'stopped\n':
+                raise ValueError('Handoff stopped while waiting for the registered GPU jobs to become idle.')
+            if reply != b'idle\n':
+                raise ValueError('GPU fence returned an invalid startup reply.')
+            yield
+        finally:
+            fence.stdin.close()
+            if reply != b'idle\n' and fence.poll() is None:
+                fence.kill()
+
+
+def transfer_guardian(command, env, credentials, run, controller, revision):
+    # Use the same protected interpreter and startup inputs as the controller.
+    with tempfile.TemporaryFile(dir=STORE) as witness:
+        takeover = [str(controller['pid']), controller['token'], revision, str(witness.fileno())]
+        with startup_child([*command, '_guardian', str(run), *takeover], checkpoint=True,
+            env=env, cwd='/', start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, pass_fds=(witness.fileno(),), **credentials) as (guardian, fail):
+            info = os.fstat(witness.fileno())
+            wait_for_checkpoint(guardian, fail, 'Bundle guardian', 15,
+                                lambda: has_startup_lock(guardian.pid, info) and live(controller))
+
+
 def handoff(args):
     if os.geteuid() != OWNER:
         raise ValueError('Controller upgrade issuance requires root.')
     bundle, python = probe(args.bundle)
-    args.release = verified_manifest(bundle, args.manifest)
-    secret = checked_path(args.environment)
-    if stat.S_IMODE(secret.stat().st_mode) != 0o600:
-        raise ValueError('The private environment file must have mode 0600.')
-    env = json.loads(secret.read_text())
-    if type(env) is not dict or any(not isinstance(v, str) for v in env.values()):
-        raise ValueError('Invalid private environment.')
-    if any(key.startswith(('LD_', 'DYLD_', 'PYTHON', 'BASH_ENV', 'ENV')) for key in env):
-        raise ValueError('Startup environment contains loader or interpreter overrides.')
-    if STORE is not None:
-        env['RSTATION_UPGRADE_STORE'] = str(STORE)
-    run = Path(run_identity(args.run)[0])
+    environment = getattr(args, 'environment', None)
+    expected = ['gpu.py']
+    if environment is None or (bundle/'startup_environment.py').is_file():
+        expected += ['startup_environment.py', 'providers.py', 'common.py']
+    args.release = verified_manifest(bundle, args.manifest, expected=expected)
+    run_id = run_identity(args.run)
+    run = Path(run_id[0])
+    if environment is None and run != Path(args.run).absolute():
+        raise ValueError('Use the canonical run directory for retained startup.')
     source = process_identity(args.pid, args.token, args.boot)
     uid = source_uid(source)
     if run.stat().st_uid != uid:
@@ -356,45 +692,103 @@ def handoff(args):
     if not stat.S_ISREG(source_lock.st_mode) or not has_startup_lock(args.pid, source_lock):
         raise ValueError('The source does not hold this run\'s controller lock.')
     credentials = controller_credentials(uid)
+    startup = None
+    env = {} if environment is None else explicit_environment(environment)
+    startup_code, inputs = '', []
+    if environment is None or (bundle/'startup_environment.py').is_file():
+        # A clean, credential-dropped child opens the account file using the
+        # verified code. The privileged issuer receives filesystem metadata only.
+        device, inode = (str(value) for value in run_id[1:])
+        result = startup_probe('Startup environment probe',
+            [str(python), '-I', '-S', '-B', '-c', BOOTSTRAP + RETAINED_PROBE,
+            str(bundle), str(run), device, inode, 'retained' if environment is None else 'explicit'],
+            env=env, cwd='/', **credentials).decode('ascii', 'replace').strip()
+        try:
+            startup = json.loads(result)
+        except (ValueError, RecursionError):
+            startup = None
+        if not valid_startup(startup) or (startup[0] is None) != (environment is not None):
+            status = result if result in {'missing', 'stale', 'changed', 'loader_override', 'malformed',
+                'wrong_uid', 'wrong_run_mode', 'wrong_file_mode', 'unsafe_path', 'unavailable_path',
+                'unsafe_file_type', 'unexpected_setting',
+                'profile_conflict'} else 'unavailable'
+            raise ValueError(f'Startup environment {status}. Run startup-env check as the source account.')
+        if environment is None:
+            startup_code, inputs = RETAINED_START, [*startup, device, inode]
+        else:
+            startup_code, inputs = EXPLICIT_START, [startup[1], device, inode]
     # Check the bundle's actual revision before publishing any permission to signal.
-    revision = subprocess.check_output([str(python), '-I', '-S', '-B', '-c',
+    revision = startup_probe('Bundle revision probe', [str(python), '-I', '-S', '-B', '-c',
         BOOTSTRAP + 'import main; from controller_guard import code_revision; print(code_revision())',
-        str(bundle)], env={}, cwd='/', stderr=subprocess.DEVNULL, timeout=20, **credentials)
-    args.revision = revision.decode('ascii').strip()
-    if source_uid(source) != uid or not has_startup_lock(args.pid, source_lock):
-        raise ValueError('Source credentials or controller lock changed during preflight.')
-    record = issue(args)
-    print(json.dumps(record), flush=True)
+        str(bundle)], env={}, cwd='/', **credentials)
+    args.revision = revision.decode('ascii', 'replace').strip()
+    if not matches(args.revision, r'[a-f0-9]{16}'):
+        raise ValueError('Bundle revision probe returned an invalid revision.')
+    if STORE is not None:
+        env['RSTATION_UPGRADE_STORE'] = str(STORE)
     deadline = time.monotonic() + args.wait
-    while live(record['source']):
-        if (run/'STOP').exists() or time.monotonic() >= deadline:
-            raise ValueError('Handoff ended before source exit.')
-        with transaction(args.run) as (_, _, _, active):
-            if not active or active['id'] != record['id']:
-                raise ValueError('Handoff was superseded.')
-        time.sleep(.2)
-    with tempfile.TemporaryFile(dir=STORE) as witness:
+    with ExitStack() as stack:
+        stack.enter_context(gpu_fence(bundle, python, run, credentials, deadline))
+        record = issue(args, expected_run=run_id, expected_uid=uid, source_lock=source_lock, startup=startup)
+        print(json.dumps(record), flush=True)
+        while live(record['source']):
+            if (run/'STOP').exists() or time.monotonic() >= deadline:
+                raise ValueError('Handoff ended before source exit.')
+            with transaction(args.run) as (_, _, _, active):
+                if not active or active['id'] != record['id']:
+                    raise ValueError('Handoff was superseded.')
+            time.sleep(.2)
+        witness = stack.enter_context(tempfile.TemporaryFile(dir=STORE))
+        startup_scope = stack.enter_context(ExitStack())
         with transaction(args.run) as (fd, name, identity, active):
             if (not active or active['id'] != record['id'] or identity != record['run']
-                    or not launcher_live(active) or active['started'] is not None or (run/'STOP').exists()):
+                    or not launcher_live(active) or active['started'] is not None or (run/'STOP').exists()
+                    or not same_controller_lock(run, source_lock)):
                 raise ValueError('Handoff authorization changed.')
-            child = subprocess.Popen([str(python), '-I', '-S', '-B', '-c',
-                BOOTSTRAP + 'import runpy; runpy.run_module("main", run_name="__main__")',
-                str(bundle), '_controller', str(run), '--keep-experiments',
-                '--upgrade-witness-fd', str(witness.fileno()), '--upgrade-revision', args.revision],
-                env=env, cwd='/', start_new_session=True, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(witness.fileno(),),
-                **credentials)
-            started = process_identity(child.pid)
+            read_start, write_start = os.pipe()
+            with os.fdopen(read_start, 'rb') as start_signal:
+                start = startup_scope.enter_context(os.fdopen(write_start, 'wb', buffering=0))
+                # flock applies to open file descriptions, so reopen the
+                # anonymous witness for the child instead of passing our fd.
+                with open(f'/proc/self/fd/{witness.fileno()}', 'r+b') as child_witness:
+                    command = [str(python), '-I', '-S', '-B', '-c',
+                        BOOTSTRAP + WAIT_FOR_LAUNCH_RECORD.format(fd=start_signal.fileno())
+                        + startup_code
+                        + 'import runpy; runpy.run_module("main", run_name="__main__")',
+                        str(bundle), *inputs, '_controller', str(run), '--keep-experiments',
+                        '--upgrade-witness-fd', str(child_witness.fileno()), '--upgrade-revision', args.revision]
+                    child, fail = startup_scope.enter_context(startup_child(command, checkpoint=True,
+                        cancel_witness=witness, env=env, cwd='/', start_new_session=True,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        pass_fds=(child_witness.fileno(), start_signal.fileno()), **credentials))
+            try:
+                started = process_identity(child.pid)
+            except ValueError:
+                try:
+                    status = child.wait(timeout=.2)
+                except subprocess.TimeoutExpired:
+                    raise ValueError('Replacement controller process identity is unavailable.') from None
+                fail('Replacement controller', status)
             active['started'] = started
             write(fd, name, active)
-        deadline = time.monotonic() + 110
+        try:
+            start.write(b'1')
+        except BrokenPipeError:
+            try:
+                status = child.wait(timeout=.2)
+            except subprocess.TimeoutExpired:
+                raise ValueError('Replacement controller closed its launch pipe.') from None
+            fail('Replacement controller', status)
+        start.close()
         info = os.fstat(witness.fileno())
-        while child.poll() is None and time.monotonic() < deadline:
-            if has_startup_lock(child.pid, info) and has_startup_lock(child.pid, source_lock):
-                return launched(args, record, started, ready=True)
-            time.sleep(.2)
-        raise ValueError('Replacement did not reach the verified startup checkpoint.')
+        wait_for_checkpoint(child, fail, 'Replacement controller', 110,
+                            lambda: has_startup_lock(child.pid, info) and has_startup_lock(child.pid, source_lock),
+                            cancel_witness=witness)
+        startup_scope.close()
+        guardian_command = [str(python), '-I', '-S', '-B', '-c',
+            BOOTSTRAP + startup_code + GUARDIAN_START, str(bundle), *inputs]
+        transfer_guardian(guardian_command, env, credentials, run, started, args.revision)
+        return launched(args, record, started, ready=True)
 
 
 def main():
@@ -408,8 +802,9 @@ def main():
     for command in (start, finish):
         command.add_argument('run', type=Path)
         command.add_argument('--expect', required=command is finish, type=parse_id)
-    for option in ('bundle', 'manifest', 'environment'):
+    for option in ('bundle', 'manifest'):
         start.add_argument('--' + option, type=Path, required=True)
+    start.add_argument('--environment', type=Path, help='Protected legacy environment input.')
     start.add_argument('--pid', type=int, required=True)
     start.add_argument('--token', required=True)
     start.add_argument('--boot', required=True)

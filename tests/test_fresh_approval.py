@@ -79,9 +79,9 @@ def test_invalid_or_tampered_proposal(slot, change):
     if change == 'traversal':
         request['id'] = 'x/../../../outside'
     elif change == 'nested':
-        request['identity']['provider_revision'] = []
+        request['identity']['control_revision'] = []
     else:
-        request['identity']['provider_revision'] += 1
+        request['identity']['control_revision'] += 1
     save(work / '.runtime/worker-control-request.json', request)
     process_requests(manager)
     receipt = status(manager.run, NAME)['receipt']

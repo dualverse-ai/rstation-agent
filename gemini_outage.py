@@ -76,9 +76,20 @@ def publish(manager, name, *, now=None):
     """Keep one immutable event per incident, including after receiver retries."""
     state = manager.states[name]
     incident = state.get('gemini_outage')
-    if manager.probe or not incident or incident['session'] != state.get('token'):
+    if manager.probe:
         return
     now = time.time() if now is None else now
+    reason = state.get('blocked_reason')
+    if reason in ('model_refusal', 'session_identity_conflict'):
+        identity = uuid.uuid5(uuid.NAMESPACE_URL, repr((str(manager.run), name, reason,
+                              state.get('launches'), state.get('token')))).hex
+        path = manager.run/name/'.runtime/admin-outbox'/(identity+'.json')
+        if not path.exists():
+            write_once(path, dict(version=1, kind=reason, id=identity, worker=name,
+                                  started_at=now, queued_at=now))
+        return
+    if not incident or incident['session'] != state.get('token'):
+        return
     identity, started = incident['id'], incident['started_at']
     if (not IDENTITY.fullmatch(identity) or not math.isfinite(started)
             or now - started <= ALERT_AGE):
@@ -87,7 +98,8 @@ def publish(manager, name, *, now=None):
     path = folder / (identity + '.json')
     if path.exists():
         return
-    write_once(path, dict(version=1, kind='gemini_provider_outage', id=identity,
+    kind = 'gemini_provider_outage' if manager.worker(name)['kind'] == 'gemini' else 'provider_outage'
+    write_once(path, dict(version=1, kind=kind, id=identity,
                           worker=name, started_at=started, queued_at=now))
 
 
@@ -124,8 +136,9 @@ def pending(folder, worker):
             event = json.loads(stream.read(4096))
         if (isinstance(event, dict)
                 and event.keys() == {'version', 'kind', 'id', 'worker', 'started_at', 'queued_at'}
-                and (event['version'], event['kind'], event['id'], event['worker'])
-                == (1, 'gemini_provider_outage', path.stem, worker)
+                and event['kind'] in ('gemini_provider_outage', 'provider_outage', 'model_refusal',
+                                      'session_identity_conflict', 'test_alert')
+                and (event['version'], event['id'], event['worker']) == (1, path.stem, worker)
                 and all(type(event[key]) in (float, int) and math.isfinite(event[key])
                         for key in ('started_at', 'queued_at'))):
             yield event
@@ -137,6 +150,7 @@ def receiver_cli(argv=None):
     parser.add_argument('worker')
     actions = parser.add_subparsers(dest='action', required=True)
     actions.add_parser('list')
+    actions.add_parser('test', help='Queue a labeled rollout test alert')
     ack = actions.add_parser('ack')
     ack.add_argument('id')
     args = parser.parse_args(argv)
@@ -146,6 +160,14 @@ def receiver_cli(argv=None):
     try:
         if args.action == 'list':
             print(json.dumps(list(pending(folder, args.worker))))
+        elif args.action == 'test':
+            if not folder.parent.is_dir():
+                parser.error('Worker runtime directory does not exist.')
+            identity = uuid.uuid4().hex
+            now = time.time()
+            write_once(folder / (identity + '.json'), dict(version=1, kind='test_alert',
+                       id=identity, worker=args.worker, started_at=now, queued_at=now))
+            print(identity)
         else:
             if not IDENTITY.fullmatch(args.id):
                 parser.error('Invalid incident ID.')

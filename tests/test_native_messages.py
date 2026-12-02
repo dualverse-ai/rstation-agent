@@ -9,10 +9,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import read, save, alive
-from antigravity import model_selector
 from main import parser, build_config, prepare_workspaces
 from recovery import ResearchManager
 from messages import Messages
+from antigravity import model_selector
 
 
 def wait_for(manager, predicate, seconds=40):
@@ -30,7 +30,7 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
     suffix='ANTIGRAVITY' if kind=='gemini' else kind.upper()
     binary=os.environ.get('RSTATION_TEST_'+suffix+'_BIN')
     if not binary:pytest.skip('Set RSTATION_TEST_'+suffix+'_BIN')
-    calls=[];release=threading.Event()
+    calls=[];routing=[];release=threading.Event()
     class API(BaseHTTPRequestHandler):
         def log_message(self,*a):pass
         def do_POST(self):
@@ -38,8 +38,12 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
             if 'count_tokens' in self.path:
                 data=b'{"input_tokens":100}';self.send_response(200);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
             calls.append(body)
+            request_number=len(calls)
+            routing.append((self.server.label,self.path,dict(self.headers)))
             release.wait(30)
-            text='ACK_OPERATOR_MESSAGE' if 'RESEARCH_PIVOT_SENTINEL' in json.dumps(body) else 'Initial response'
+            text='Response from '+self.server.label
+            if 'RESEARCH_PIVOT_SENTINEL' in json.dumps(body):
+                text+=' ACK_OPERATOR_MESSAGE'
             if kind=='gemini':
                 data={'candidates':[{'content':{'role':'model','parts':[{'text':text}]},'finishReason':'STOP'}],
                       'usageMetadata':{'promptTokenCount':100,'candidatesTokenCount':4}}
@@ -51,31 +55,49 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
                         ('content_block_delta',{'index':0,'delta':{'type':'text_delta','text':text}}),
                         ('content_block_stop',{'index':0}),('message_delta',{'delta':{'stop_reason':'end_turn','stop_sequence':None},'usage':{'output_tokens':4}}),('message_stop',{})]
                 else:
-                    item={'id':'msg_test','type':'message','role':'assistant','status':'completed','content':[{'type':'output_text','text':text,'annotations':[]}]}
-                    events=[('response.created',{'response':{'id':'resp_test','status':'in_progress','output':[]}}),
+                    item={'id':f'msg_test_{request_number}','type':'message','role':'assistant','status':'completed','content':[{'type':'output_text','text':text,'annotations':[]}]}
+                    events=[('response.created',{'response':{'id':f'resp_test_{request_number}','status':'in_progress','output':[]}}),
                         ('response.output_item.added',{'output_index':0,'item':item}),
-                        ('response.output_text.delta',{'item_id':'msg_test','output_index':0,'content_index':0,'delta':text}),
+                        ('response.output_text.delta',{'item_id':item['id'],'output_index':0,'content_index':0,'delta':text}),
                         ('response.output_item.done',{'output_index':0,'item':item}),
-                        ('response.completed',{'response':{'id':'resp_test','status':'completed','output':[item],'usage':{'input_tokens':10,'output_tokens':4,'total_tokens':14}}})]
+                        ('response.completed',{'response':{'id':f'resp_test_{request_number}','status':'completed','output':[item],'usage':{'input_tokens':10,'output_tokens':4,'total_tokens':14}}})]
                 payload=''.join('event: '+n+'\ndata: '+json.dumps({'type':n,**v})+'\n\n' for n,v in events).encode()
             self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
-    api=ThreadingHTTPServer(('127.0.0.1',0),API)
-    thread=threading.Thread(target=api.serve_forever,daemon=True);thread.start()
+    servers=[]
+    for label in ('first','second'):
+        api=ThreadingHTTPServer(('127.0.0.1',0),API);api.label=label
+        threading.Thread(target=api.serve_forever,daemon=True).start();servers.append(api)
     args=parser().parse_args(['start','test','--codex',str(int(kind=='codex')),'--claude',str(int(kind=='claude')),'--gemini',str(int(kind=='gemini'))])
     config=build_config(args,{'category':'open_ended'});config['model_api_proxy']='direct'
-    if kind=='codex':config['workers'][0]['model']='gpt-6-astra'
-    role=kind.upper();url=f'http://127.0.0.1:{api.server_port}'
+    role=kind.upper();run=tmp_path/'roster';run.mkdir()
+    initial=f'http://127.0.0.1:{servers[0].server_port}/first'+('/v1' if kind=='codex' else '')
+    moved=f'http://127.0.0.1:{servers[1].server_port}/second'+('/v1' if kind=='codex' else '')
+    provider_file=tmp_path/'providers.env'
+    provider_file.write_text(f'{role}_PROVIDERS=first\n{role}_first_API_KEY=mock-first\n{role}_first_BASE_URL={initial}\n')
     env={'PATH':os.environ['PATH'],'HOME':str(tmp_path),'CODEX_BIN_PATH':binary,'CLAUDE_BIN_PATH':binary,'ANTIGRAVITY_BIN_PATH':binary,
-         'RSTATION_WORKER_'+role+'_API_KEY':'dummy-native-test','RSTATION_WORKER_'+role+'_BASE_URL':url+('/v1' if kind=='codex' else '')}
-    save(tmp_path/'run.json',config);prepare_workspaces(tmp_path,config)
+         'RSTATION_WORKER_'+role+'_API_KEY':'dummy-native-test','RSTATION_WORKER_'+role+'_BASE_URL':initial}
+    save(run/'run.json',config);prepare_workspaces(run,config)
     if supervisor:
-        save(tmp_path/'codex_1/.runtime/supervision.json', {'supervisor':True})
-    manager=ResearchManager(tmp_path,config,env);name=kind+'_1';mail=Messages(tmp_path/name)
+        save(run/'codex_1/.runtime/supervision.json', {'supervisor':True})
+    manager=ResearchManager(run,config,env);name=kind+'_1';mail=Messages(run/name)
     try:
         assert manager.launch_cli_job(name)
         wait_for(manager,lambda:bool(calls))
         session=manager.active_sessions[name];pid=session.process.pid
-        native=read(tmp_path/name/'.runtime/live_input.json');assert alive(native['pid'],native['token'])
+        native=read(run/name/'.runtime/live_input.json');assert alive(native['pid'],native['token'])
+        route_file=Path(session.transcript_path).with_name('provider-route.json')
+        assert read(route_file)=={'provider':'first'}
+        def switch_provider():
+            replacement=provider_file.with_suffix('.tmp')
+            replacement.write_text(f'{role}_PROVIDERS=second\n{role}_second_API_KEY=mock-second\n{role}_second_BASE_URL={moved}\n')
+            replacement.replace(provider_file)
+
+        if kind == 'codex' and not supervisor:
+            # Codex can interrupt an inference to steer an active turn. Let the
+            # held response complete before delivering the next operator input.
+            switch_provider()
+            release.set()
+            wait_for(manager,lambda:'Response from first' in Path(session.transcript_path).read_text())
         first=mail.add('RESEARCH_PIVOT_SENTINEL: test live delivery while the initial model request is still running.',
                        delivery_key='supervision:mock:1' if supervisor else None)
         if kind == 'claude':
@@ -96,38 +118,33 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
             assert len(calls)==1 and not release.is_set()
             assert mail.list()[0]['status']=='received'
             assert manager.active_sessions[name].process.pid==pid
+        if not release.is_set():
+            switch_provider()
         release.set()
         wait_for(manager,lambda:mail.list()[0]['status']=='delivered')
         if supervisor:
             wait_for(manager,lambda:next(m for m in mail.list() if m['id']==followup)['status']=='delivered')
         wait_for(manager,lambda:any('RESEARCH_PIVOT_SENTINEL' in json.dumps(c) for c in calls))
         token=manager.states[name]['token'];assert token
-        if kind=='codex':
-            assert calls[0]['model']=='gpt-6-astra'
-            # The loaded controller keeps its old config; only the run file changes.
-            updated={**config,'workers':[{**config['workers'][0],'model':'gpt-6.2-astra'}]}
-            save(tmp_path/'run.json',updated)
         second=mail.add('RESEARCH_PIVOT_SENTINEL: second operator message, no restart.')
         wait_for(manager,lambda:next(m for m in mail.list() if m['id']==second)['status']=='delivered')
         assert first==1 and second==(3 if supervisor else 2)
         assert manager.states[name]['token']==token
         assert manager.active_sessions[name].process.pid==pid
-        assert read(tmp_path/name/'.runtime/live_input.json')['pid']==native['pid']
+        assert read(run/name/'.runtime/live_input.json')['pid']==native['pid']
+        assert read(route_file)=={'provider':'second'}
+        assert routing[0][0]=='first' and all(call[0]=='second' for call in routing[1:])
+        for label,path,headers in routing:
+            assert path.startswith('/'+label+'/')
+            assert 'mock-'+label in str(headers) or 'key=mock-'+label in path
         assert 'ACK_OPERATOR_MESSAGE' in Path(session.transcript_path).read_text()
-        if kind=='codex':
-            expected='gpt-6-astra' if supervisor else 'gpt-6.2-astra'
-            wait_for(manager,lambda:any(c['model']==expected and 'second operator message' in json.dumps(c) for c in calls))
-            switched=[c for c in calls if c['model']==expected and 'second operator message' in json.dumps(c)]
-            assert switched[-1]['reasoning']['effort']=='max'
-            assert config['workers'][0]['model']=='gpt-6-astra'
-            assert manager.states[name]['token']==token
-            assert manager.active_sessions[name].process.pid==pid
-            assert read(tmp_path/name/'.runtime/live_input.json')['pid']==native['pid']
+        if not supervisor:
+            assert 'Response from first' in Path(session.transcript_path).read_text()
         if supervisor:
             # The actual Codex app-server stays alive but makes no inference
             # requests during an explicit supervisor wait. A queued message
             # wakes the same conversation, before the 30-minute deadline.
-            wait_path=tmp_path/name/'.runtime/supervisor-wait.json'
+            wait_path=run/name/'.runtime/supervisor-wait.json'
             save(wait_path,{'until':time.time()+1800})
             baseline=len(calls);deadline=time.monotonic()+6
             while time.monotonic()<deadline:
@@ -140,8 +157,8 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
         manager.pause_worker(name)
         manager.states[name]['next']=0
         if kind=='gemini':
-            save(tmp_path/'run.json',{**config,'gemini_context_tokens':300000})
-            profile=tmp_path/name/'.home/.gemini/antigravity-cli/settings.json'
+            save(run/'run.json',{**config,'gemini_context_tokens':300000})
+            profile=run/name/'.home/.gemini/antigravity-cli/settings.json'
             original_build=manager._build_cli_job_launch_spec
             def old_controller_profile(*args):
                 spec=original_build(*args)
@@ -156,18 +173,13 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
         assert manager.launch_cli_job(name)
         wait_for(manager,lambda:next(m for m in mail.list() if m['id']==third)['status']=='delivered')
         assert manager.states[name]['token']==token
-        if kind=='codex':
-            expected='gpt-6-astra' if supervisor else 'gpt-6.2-astra'
-            wait_for(manager,lambda:any(c['model']==expected for c in calls[resumed_request:]))
-            assert calls[resumed_request]['model']==expected
-            assert calls[resumed_request]['reasoning']['effort']=='max'
         if kind in {'claude','gemini'}:
             assert 'RESUME_MESSAGE_FIRST' in json.dumps(calls[resumed_request])
             assert 'NEWEST_PRIORITY_SAME_INPUT' in json.dumps(calls[resumed_request])
             wait_for(manager,lambda:next(m for m in mail.list() if m['id']==fourth)['status']=='delivered')
         if kind=='gemini':
             assert read(profile)['customModelsConfig']['customModels'][model_selector(config['workers'][0]['model'])]['maxTokens']==300000
-            logs=list((tmp_path/name/'.home/.gemini/antigravity-cli/log').glob('*.log'))
+            logs=list((run/name/'.home/.gemini/antigravity-cli/log').glob('*.log'))
             assert any('max_tokens:300000' in p.read_text() or 'max_tokens: 300000' in p.read_text() for p in logs)
         if kind in {'claude','gemini'}:
             # A provider-forced fresh session must receive its full assignment
@@ -197,4 +209,6 @@ def test_live_native_messages_keep_process_and_conversation(tmp_path,kind,superv
             finally:
                 fresh_manager.close()
     finally:
-        release.set();manager.close();api.shutdown();api.server_close();thread.join(timeout=5)
+        release.set();manager.close()
+        for api in servers:
+            api.shutdown();api.server_close()

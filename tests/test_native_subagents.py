@@ -120,7 +120,7 @@ def test_native_delegation_slots_and_reasoning(tmp_path, kind, count):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     address = f'http://127.0.0.1:{server.server_port}'
-    args = parser().parse_args(['start', 'probe', '--gemini', '0', '--codex', str(int(kind == 'codex')),
+    args = parser().parse_args(['start', 'probe', '--codex', str(int(kind == 'codex')),
         '--claude', str(int(kind == 'claude')), '--subagents', str(count), '--disable-web'])
     config = build_config(args, {'category': 'open_ended'})
     model = 'gpt-5.5' if kind == 'codex' else 'claude-opus-4-8'

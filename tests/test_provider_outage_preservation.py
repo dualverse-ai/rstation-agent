@@ -23,7 +23,7 @@ def terminal_session(tmp_path, events, stderr=''):
     {'type':'result','is_error':True,'result':'HTTP 502 Bad Gateway'},
     {'type':'result','is_error':True,'result':'HTTP 429 Too Many Requests'},
     {'type':'result','is_error':True,'result':{'error':{'type':'overloaded_error'}}},
-    {'type':'turn.failed','error':{'status_code':524}},
+    {'type':'turn.failed','error':{'status_code':500}},
 ])
 @pytest.mark.parametrize('fresh',[False,True])
 def test_native_provider_failures_keep_original_session(researcher,tmp_path,event,fresh):

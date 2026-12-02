@@ -1,33 +1,74 @@
 """Durable same-conversation failover across the installation's enabled Gemini routes."""
-import hashlib
 import json
 import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from antigravity import NEON_XHIGH, STREAM_CANCELLED, cancelled_after_success, completed_turn, provider_account_error
+from antigravity import (NEON_XHIGH, UNSUPPORTED_FUNCTION_RESPONSE_PARTS,
+                         STREAM_CANCELLED, bare_retry_error, cancelled_after_success,
+                         completed_turn, provider_account_error)
 from common import ROOT, alive, read
 import gemini_outage
 
 HTTP_STATUS = re.compile(r'(?:\bhttp(?:/\d(?:\.\d)?)?\s+|\berror\s*:?\s*|\bstatus(?:_code)?["\s:=]+)([45]\d\d)\b', re.I)
-REFUSAL = re.compile(r'\b(refus(?:al|ed)|safety|safeguard|prohibited|permission.denied|policy violation|blocklist)\b', re.I)
+REFUSAL = re.compile(r'\b(refusal|(?<!connection )refused|safety|safeguard|prohibited|permission.denied|policy violation|blocklist)\b', re.I)
 CONTEXT = re.compile(r'prompt (?:is )?too long|exceeds (?:the )?model.{0,90}context window|input token count.{0,60}exceeds', re.I)
 TRANSPORT = re.compile(r'\b(?:timed? ?out|deadline exceeded|connection (?:refused|reset)|unexpected eof|bad gateway|upstream unavailable|provider unavailable|service unavailable|resource.exhausted)\b', re.I)
-EXHAUSTED_STREAM_RESET = (
-    'agent executor error: generating and executing: Error 400, Message: Generation ended without output. '
+STREAM_RESET_PAYLOAD = (
+    'Error 400, Message: Generation ended without output. '
     'Gateway recovery is exhausted; this turn has failed (NATIVE_STREAM_RESET: phase=read, rst=2, frames=0, received=0B)., '
     'Status: INVALID_ARGUMENT, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo '
     'domain:gemini-app2api reason:GENERATION_FAILED]]'
 )
-SUMMARIZATION_STREAM_RESET = EXHAUSTED_STREAM_RESET.replace(
-    'generating and executing:', 'pre-invocation hook: context summarization:', 1)
+EXHAUSTED_STREAM_RESET = 'agent executor error: generating and executing: ' + STREAM_RESET_PAYLOAD
+SUMMARIZATION_STREAM_RESET = 'agent executor error: pre-invocation hook: context summarization: ' + STREAM_RESET_PAYLOAD
+
+EXHAUSTED_EMPTY_RESPONSE = re.compile(
+    r'agent executor error: generating and executing: Error 400, Message: Generation ended without output\. '
+    r'Gateway recovery is exhausted; this turn has failed \(EMPTY_NATIVE_RESPONSE: phase=validate, '
+    r'upstream_http=200, grpc=0, frames=[0-9]+, received=[0-9]+B, empty=no_text\)\., '
+    r'Status: INVALID_ARGUMENT, Details: \[map\[@type:type\.googleapis\.com/google\.rpc\.ErrorInfo '
+    r'domain:gemini-app2api reason:GENERATION_FAILED\]\]'
+)
+DENIED_TOOL = re.compile(r'\b(?:denied[ _-]actions?|(?:tool|access|action)[ _-]denied|not permitted)\b', re.I)
+SUMMARIZATION_UNSUPPORTED_FUNCTION_RESPONSE_PARTS = UNSUPPORTED_FUNCTION_RESPONSE_PARTS.replace(
+    'agent executor error: generating and executing: ',
+    'agent executor error: pre-invocation hook: context summarization: ', 1,
+)
+NATIVE_TAIL_BYTES = 256 * 1024
+NATIVE_TURN_BYTES = 4 * 1024 * 1024
 
 
 def exhausted_stream_reset(result, sid):
     return (bool(sid) and result.get('conversation_id') == sid
             and result.get('status') == 'ERROR'
             and result.get('error') in (EXHAUSTED_STREAM_RESET, SUMMARIZATION_STREAM_RESET))
+
+
+def empty_native_error(result, sid):
+    response = result.get('response')
+    return (bool(sid) and result.get('conversation_id') == sid
+            and result.get('status') == 'ERROR' and result.get('finished_reason') == 'error'
+            and isinstance(response, str) and not response.strip())
+
+
+def exhausted_empty_response(result, sid):
+    error = result.get('error')
+    return (empty_native_error(result, sid) and isinstance(error, str)
+            and EXHAUSTED_EMPTY_RESPONSE.fullmatch(error) is not None)
+
+
+def unsupported_function_response_parts(result, sid, session):
+    if result.get('error') == SUMMARIZATION_UNSUPPORTED_FUNCTION_RESPONSE_PARTS:
+        return empty_native_error(result, sid) and not native_denial(result)
+    if (not sid or result.get('conversation_id') != sid or result.get('status') != 'ERROR'
+            or result.get('finished_reason') != 'error'
+            or result.get('error') != UNSUPPORTED_FUNCTION_RESPONSE_PARTS or native_denial(result)):
+        return False
+    response = result.get('response')
+    return isinstance(response, str) and (
+        not response.strip() or matches_completed_native_replies(session, sid, result))
 
 
 def exact_native_outage(result, sid):
@@ -77,47 +118,19 @@ def model_unavailable(result, model):
                              message, re.I))
 
 
-def key_id(route):
-    identity = route['base_url'].rstrip('/') + '\0' + route['api_key']
-    return hashlib.sha256(identity.encode()).hexdigest()
-
-
-def eligible(manager, name):
-    return filter_routes(manager.provider_pool(name), expand=not manager.probe)
-
-
-def filter_routes(routes, *, expand=False):
-    routes = list(routes)
-    policy = read(ROOT / 'gemini-routing.json')
-    if policy is not None:
-        allowed = policy['enabled']
-        by_id = {key_id(route): route for route in routes}
-        if policy.get('include_installation_profile') and expand and not set(allowed) <= by_id.keys():
-            from dotenv import dotenv_values
-            from recovery import routes as configured
-            for route in configured('gemini', dotenv_values(ROOT / '.env', interpolate=False)):
-                by_id.setdefault(key_id(route), route)
-        routes = [by_id[key] for key in allowed if key in by_id]
-        if expand and len(routes) != len(allowed):
-            raise ValueError('Enabled Gemini route missing from the operator profile.')
-    if not routes:
-        raise ValueError('No enabled Gemini provider in this profile.')
-    return routes
-
-
 def choose(state, routes):
-    ids = [key_id(route) for route in routes]
+    ids = [route.name for route in routes]
     current = state.get('gemini_rotation', {}).get('next_key')
     return ids.index(current) if current in ids else 0
 
 
 def begin(state, routes, index, model):
     rotation = state.setdefault('gemini_rotation', {})
-    key = key_id(routes[index])
-    ids = [key_id(route) for route in routes]
+    key = routes[index].name
+    ids = [route.name for route in routes]
     if rotation.get('model') != model or rotation.get('enabled') != ids:
         rotation.update(failures=0, tried=[], exhausted=False, exhausted_since=None)
-    rotation.update(version=1, enabled=ids, key=key, next_key=key, model=model,
+    rotation.update(version=2, enabled=ids, key=key, next_key=key, model=model,
                     started=time.time(), launch=state.get('launches'), session=state.get('token'),
                     successful_tool=False, substantive_reply=False)
     rotation.pop('scheduled_launch', None)
@@ -131,6 +144,18 @@ def observe(rotation, status, now, http_status=None):
     rotation.setdefault('model_observations', {}).setdefault(model, {})[key] = record
 
 
+def native_tool_output(info):
+    output = info.get('output')
+    if isinstance(output, str) and output.lstrip().startswith('{'):
+        try:
+            parsed = json.loads(output)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            output = parsed
+    return output
+
+
 def successful_tool(step):
     if step.get('step_type') != 'tool' or step.get('state') != 'DONE':
         return False
@@ -142,14 +167,7 @@ def successful_tool(step):
         if (data.get('error') or data.get('is_error') or data.get('isError')
                 or data.get('success') is False or str(data.get('status', '')).upper() in failed):
             return False
-    output = info.get('output')
-    if isinstance(output, str) and output.lstrip().startswith('{'):
-        try:
-            parsed = json.loads(output)
-        except ValueError:
-            parsed = None
-        if isinstance(parsed, dict):
-            output = parsed
+    output = native_tool_output(info)
     if isinstance(output, dict):
         if output.get('error') or output.get('isError') or output.get('success') is False:
             return False
@@ -199,48 +217,172 @@ def event_evidence(state, event, now):
         rotation['successful_tool'] = rotation['substantive_reply'] = False
 
 
-def native_result(session, *, terminal=False):
+def native_events_newest_first(session, limit=NATIVE_TAIL_BYTES, *, terminal=False):
     path = getattr(session, 'transcript_path', None)
     if not path:
-        return {}
+        return
     try:
         with Path(path).open('rb') as stream:
-            size = stream.seek(0, 2)
-            start = max(0, size - 256 * 1024)
-            stream.seek(start)
-            raw = stream.read(size - start)
-            lines = raw.splitlines()
-            if terminal and (not raw.endswith(b'\n') or start and len(lines) < 2):
-                return {}
-            for line in reversed(lines[-1:] if terminal else lines):
-                try:
-                    event = json.loads(line)
-                except (ValueError, UnicodeError):
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if event.get('type') == 'watchdog' and event.get('action') == 'resume_native':
-                    return {'watchdog_interruption': True}
-                step = event.get('step_update', {})
-                if not isinstance(step, dict):
-                    return {}
-                if step.get('step_type') == 'user_input':
-                    return {}
-                if event.get('event') == 'result' and isinstance(event.get('result'), dict):
-                    result = event['result']
-                    if not terminal:
-                        if event.get('conversation_id', result.get('conversation_id')) != result.get('conversation_id'):
-                            return {**result, 'identity_conflict': True}
-                        if gemini_outage.denied(event):
-                            return {**result, 'denied': True}
-                    if terminal and (event.get('conversation_id', event['result'].get('conversation_id'))
-                                     != event['result'].get('conversation_id') or 'step_update' in event
-                                     or gemini_outage.denied(event)):
-                        return {}
-                    return event['result']
+            position = stream.seek(0, 2)
+            if terminal:
+                stream.seek(max(0, position - 2))
+                ending = stream.read(2)
+                if not ending.endswith(b'\n') or ending.endswith(b'\n\n'):
+                    return
+            start = max(0, position - limit)
+            prefix = b''
+            while position > start:
+                offset = max(start, position - 64 * 1024)
+                stream.seek(offset)
+                prefix, *lines = (stream.read(position - offset) + prefix).split(b'\n')
+                position = offset
+                if position == 0:
+                    lines.insert(0, prefix)
+                elif position == start:
+                    stream.seek(start - 1)
+                    if stream.read(1) == b'\n':
+                        lines.insert(0, prefix)
+                for line in reversed(lines):
+                    if line:
+                        try:
+                            event = json.loads(line.decode('utf-8'))
+                        except (ValueError, UnicodeError, RecursionError):
+                            event = None
+                        yield event if isinstance(event, dict) else None
     except OSError:
-        pass
-    return {}
+        return
+
+
+def native_result(session, *, terminal=False):
+    events = native_events_newest_first(session, terminal=terminal)
+    if terminal:
+        event = next(events, None)
+        if event and event.get('event') == 'result':
+            result = event.get('result')
+            if isinstance(result, dict):
+                sid = result.get('conversation_id')
+                if (event.get('conversation_id', sid) == sid and 'step_update' not in event
+                        and not native_denial(event) and not gemini_outage.denied(event)):
+                    return result
+        return {}
+    cancellation = None
+    for event in events:
+        if event is None:
+            continue
+        if cancellation is None and event.get('type') == 'watchdog' and event.get('action') == 'resume_native':
+            return {'watchdog_interruption': True}
+        step = event.get('step_update')
+        if cancellation is not None:
+            previous = event.get('result', {})
+            sid = cancellation.get('conversation_id')
+            if any(part.get('conversation_id') not in (None, sid)
+                   for part in (event, step, previous) if isinstance(part, dict)):
+                return {**cancellation, 'identity_conflict': True}
+            if isinstance(step, dict) and step.get('step_type') == 'user_input':
+                break
+            if event.get('event') == 'result' and isinstance(previous, dict) and (
+                    native_denial(event) or native_denial(previous)
+                    or gemini_outage.denied(event) or gemini_outage.denied(previous)):
+                return {**cancellation, 'denied': True}
+            continue
+        if isinstance(step, dict) and step.get('step_type') == 'user_input':
+            return {}
+        if event.get('event') == 'result' and isinstance(event.get('result'), dict):
+            result = event['result']
+            if event.get('conversation_id', result.get('conversation_id')) != result.get('conversation_id'):
+                return {**result, 'identity_conflict': True}
+            if native_denial(event) or gemini_outage.denied(event):
+                return {**result, 'denied': True}
+            if result.get('error') == STREAM_CANCELLED:
+                cancellation = result
+                continue
+            return result
+    return cancellation or {}
+
+
+def native_denial(data):
+    return (any(data.get(field) for field in ('denied_actions', 'permission_denied', 'denied', 'refusal'))
+            or any(data.get(field) == 'DENIED' for field in ('state', 'status'))
+            or any(REFUSAL.search(str(data.get(field, ''))) or DENIED_TOOL.search(str(data.get(field, '')))
+                   for field in ('event', 'type', 'subtype', 'step_type', 'state', 'status',
+                                 'stop_reason', 'finished_reason', 'error', 'message')))
+
+
+def current_native_steps(session, sid, result):
+    events = native_events_newest_first(session, NATIVE_TURN_BYTES)
+    terminal = next(events, None)
+    if (not terminal or terminal.get('event') != 'result' or terminal.get('result') != result
+            or terminal.get('conversation_id', sid) != sid or 'step_update' in terminal
+            or native_denial(terminal)):
+        return ()
+    steps = []
+    for event in events:
+        if (event is None or event.get('conversation_id', sid) != sid
+                or event.get('event') == 'result' or 'result' in event
+                or event.get('type') in ('error', 'watchdog') or native_denial(event)):
+            return ()
+        step = event.get('step_update')
+        if (not isinstance(step, dict) or step.get('conversation_id', event.get('conversation_id')) != sid
+                or native_denial(step)):
+            return ()
+        if step.get('step_type') == 'user_input':
+            index = step.get('step_index')
+            return reversed(steps) if step.get('state') == 'DONE' and type(index) is int and index >= 0 else ()
+        steps.append(step)
+    return ()
+
+
+def matches_completed_native_replies(session, sid, result):
+    """Prove the terminal body is completed output from this failed turn."""
+    replies = []
+    seen_replies = set()
+    reply_index = None
+    deltas = []
+    tools = {}
+    active_states = ('ACTIVE', 'RUNNING', 'IN_PROGRESS')
+    for step in current_native_steps(session, sid, result):
+        kind, state, index = step.get('step_type'), step.get('state'), step.get('step_index')
+        if kind in ('agent_response', 'tool'):
+            if type(index) is not int or index < 0 or state not in (*active_states, 'DONE'):
+                return False
+        if kind == 'agent_response':
+            delta = step.get('text_delta', '')
+            if (not isinstance(delta, str) or index in seen_replies
+                    or reply_index not in (None, index)):
+                return False
+            reply_index = index
+            deltas.append(delta)
+            if state == 'DONE':
+                reply = ''.join(deltas)
+                if REFUSAL.search(reply) or DENIED_TOOL.search(reply) or provider_account_error(reply):
+                    return False
+                replies.append(reply)
+                seen_replies.add(index)
+                reply_index = None
+                deltas.clear()
+        elif kind == 'tool':
+            info = step.get('tool_info', {})
+            if not isinstance(info, dict) or native_denial(info) or tools.get(index) == 'DONE':
+                return False
+            output = native_tool_output(info)
+            if isinstance(output, dict) and native_denial(output):
+                return False
+            if isinstance(output, str) and re.match(
+                    r'^\s*(?:error:\s*)?(?:permission|access|tool|action) denied\b', output, re.I):
+                return False
+            tools[index] = state
+        elif kind == 'error_message':
+            diagnostic = {key: value for key, value in step.items()
+                          if key not in ('error', 'text_delta') or value != UNSUPPORTED_FUNCTION_RESPONSE_PARTS}
+            if not bare_retry_error(diagnostic):
+                return False
+        elif ('text_delta' in step or not isinstance(kind, str)
+              or kind == 'finish' and state != 'DONE'):
+            return False
+    response = result['response']
+    return (reply_index is None and all(state == 'DONE' for state in tools.values())
+            and ''.join(replies) == response and not REFUSAL.search(response)
+            and not DENIED_TOOL.search(response) and not provider_account_error(response))
 
 
 def block(manager, name, reason):
@@ -252,6 +394,8 @@ def block(manager, name, reason):
     if adoption.get('status') == 'running':
         adoption.update(status='failed', failure_category=reason)
     manager.persist(name)
+    if hasattr(manager, '_publish_recovery_alert'):
+        manager._publish_recovery_alert(name)
     return True
 
 
@@ -383,9 +527,7 @@ def guard(manager, name):
                 or failure_hold(result, sid) or outage_candidate(result)):
             schedule(manager, name, session, SimpleNamespace(category='infra_transient', resume_token=sid),
                      rearm_outage=True)
-        elif (result.get('error') == STREAM_CANCELLED
-                and not (manager.run / name / '.runtime/worker-control-request.json').exists()
-                and checkpoint_cancellation(manager, name)):
+        elif result.get('error') == STREAM_CANCELLED and checkpoint_cancellation(manager, name):
             return retry_checkpoint_cancellation(manager, name)
         elif (rotation.get('reclassified_launch') != state['launches']
                 and can_reclassify_turn(manager, name, state, session)):
@@ -422,13 +564,14 @@ def guard(manager, name):
     rotation = state.get('gemini_rotation', {})
     compact_launch = rotation.get('compact_launch')
     if compact_launch and name not in manager.active_sessions:
-        if not outage_idle(manager, name, state):
+        if not outage_idle(manager, name, state, same_session_retry=bool(sid and not rotation.get('key'))):
             return False
         receipt = read(manager.run/name/'.runtime/gemini-compaction.json', {})
         rotation.pop('compact_launch')
         if (receipt.get('status') != 'checkpoint' or receipt.get('session') != sid
                 or str(receipt.get('launch')) != str(compact_launch)):
-            if state.get('blocked_reason') in (None, 'gemini_compaction_failed'):
+            if (state.get('blocked_reason') in (None, 'gemini_compaction_failed')
+                    and rotation.get('launch') == state.get('launches') and rotation.get('key')):
                 state['blocked_reason'] = 'gemini_compaction_failed'
                 schedule(manager, name, latest_launch(manager, name),
                          SimpleNamespace(category='infra_transient', resume_token=sid), rearm_outage=True)
@@ -439,7 +582,7 @@ def guard(manager, name):
     if state.get('blocked_reason') or state.get('session_unavailable'):
         return False
     if rotation.get('await_idle') and name not in manager.active_sessions:
-        if not outage_idle(manager, name, state):
+        if not outage_idle(manager, name, state, same_session_retry=bool(sid and not rotation.get('key'))):
             return False
         rotation.pop('await_idle')
         manager.persist(name)
@@ -451,39 +594,73 @@ def outage_identity_allowed(state):
     return (state.get('last_failure_category') != 'model_refusal'
             and all(record.get('failure_category') != 'model_refusal' and record.get('session_id') == sid
                     for key in ('worker_control', 'worker_control_hold', 'session_adoption')
-                    if (record := state.get(key)))
-            and (not (providers := state.get('providers', {})).get('revision')
-                 or providers.get('session_id') == sid))
+                    if (record := state.get(key))))
 
 
-def outage_idle(manager, name, state):
+def conversation_ids(event):
+    return {part['conversation_id'] for part in (event, event.get('step_update'), event.get('result'))
+            if isinstance(part, dict) and isinstance(part.get('conversation_id'), str)
+            and part['conversation_id']}
+
+
+def journal_identity_conflict(journal, sid):
+    try:
+        with journal.open('rb') as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(event, dict) and (event.get('type') == 'rstation.native_identity_conflict'
+                                                or conversation_ids(event) - {sid}):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def outage_idle(manager, name, state, *, same_session_retry=False):
     from controller_guard import pending_tools
-    from worker_control import fresh_process_absent
+    from worker_control import has_jobs, launch_process_absent
 
     work = manager.run / name
     folder = work / '.runtime'
+    journal = latest_launch(manager, name).transcript_path
     if (not outage_identity_allowed(state)
             or state.get('worker_control_hold') or state.get('fresh_session')
             or (manager.run / 'STOP').exists()
             or any((folder / marker).exists() or (folder / marker).is_symlink() for marker in
                    ('PAUSE', 'worker-control-request.json', 'session-adoption.json',
                     'gemini-failed-claim-request.json'))
-            or getattr(manager, 'pending_tools', {}).get(name)):
+            or (getattr(manager, 'pending_tools', {}).get(name)
+                and not (same_session_retry and state.get('launches', 0) and journal.is_file()))):
         return False
     try:
-        journal = latest_launch(manager, name).transcript_path
-        return (fresh_process_absent(folder, state)
-                and (not journal.exists() or not pending_tools(manager.run, dict(name=name, kind='gemini'), state)))
+        if (same_session_retry and has_jobs(work)) or not launch_process_absent(manager, name, state):
+            return False
+        if sid := state.get('token'):
+            if journal_identity_conflict(journal, sid):
+                block(manager, name, 'session_identity_conflict')
+                return False
+        return (same_session_retry or not journal.exists()
+                or not pending_tools(manager.run, dict(name=name, kind='gemini'), state))
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
 def failure_hold(result, sid):
-    if result.get('identity_conflict') or result.get('conversation_id') not in (None, sid):
+    if result.get('identity_conflict') or (sid and result.get('conversation_id') not in (None, sid)):
         return 'session_identity_conflict'
-    if gemini_outage.denied(result):
+    if gemini_outage.denied(result) and not provider_account_error(result.get('response')) and not relay_account_failure(result):
         return 'model_refusal'
     return None
+
+
+def relay_account_failure(result):
+    error = str(result.get('error', ''))
+    status = HTTP_STATUS.search(error)
+    return bool(status and status[1] in ('401', '403') and re.search(
+        r'\binsufficient (?:account )?balance\b|\baccount disabled\b|\binvalid.api.key\b', error, re.I))
 
 
 def latest_launch(manager, name):
@@ -555,7 +732,9 @@ def retry_checkpoint_cancellation(manager, name):
     state = manager.states[name]
     rotation = state['gemini_rotation']
     now = time.time()
-    observe(rotation, 'interrupted', now)
+    if rotation.get('started') is not None:
+        observe(rotation, 'interrupted', now)
+    state['route_current'] = rotation['key']
     rotation.update(cancelled_retry_sid=state['token'], scheduled_launch=state['launches'],
                     next_key=rotation['key'], await_idle=True)
     state.pop('blocked_reason', None)
@@ -589,9 +768,7 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
             or sid and result.get('conversation_id') not in (None, sid)):
         return block(manager, name, 'session_identity_conflict')
     if error == STREAM_CANCELLED:
-        request = manager.run / name / '.runtime/worker-control-request.json'
-        if (failure.category == 'infra_transient' and checkpoint_cancellation(manager, name, session)
-                and not request.exists()):
+        if failure.category == 'infra_transient' and checkpoint_cancellation(manager, name, session):
             return retry_checkpoint_cancellation(manager, name)
         # This terminal can follow a committed turn. Keep checkpoint validation.
         return block(manager, name, 'gemini_unclassified_failure')
@@ -631,15 +808,19 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
         delay = 1
     else:
         incompatible = invalid_tool_result(result) or model_unavailable(result, rotation['model'])
-        credential_failed = http in (400, 401, 403) and bool(re.search(
-            r'api.key (?:not valid|invalid|expired)|invalid.api.key|unauthenticated|unauthorized', error, re.I))
-        outage = not (result.get('watchdog_interruption') or error in ('interrupted', STREAM_CANCELLED))
+        credential_failed = (provider_account_error(result.get('response')) or relay_account_failure(result)
+                             or http in (400, 401, 403) and bool(re.search(
+            r'api.key (?:not valid|invalid|expired)|invalid.api.key|unauthenticated|unauthorized', error, re.I)))
+        from antigravity import GATEWAY_TIMEOUT
+        outage = not (result.get('watchdog_interruption') or error in ('interrupted', STREAM_CANCELLED)
+                      or GATEWAY_TIMEOUT.search(error))
         if outage:
             gemini_outage.start(state, sid, now)
         try:
-            ids = [key_id(route) for route in eligible(manager, name)]
+            pool = manager.provider_pool(name)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            ids = []
+            pool = []
+        ids = [route.name for route in pool]
         key = rotation['key']
         observe(rotation, 'errors' if outage else 'interrupted', now, http)
         failures = rotation.get('failures', 0) + 1
@@ -657,6 +838,8 @@ def schedule(manager, name, session, failure, *, rearm_outage=False):
                 rotation['exhausted'] = True
                 rotation['exhausted_since'] = rotation.get('exhausted_since') or now
         rotation.update(next_key=following, failures=failures, tried=tried)
+        if following != key and following in ids:
+            state.update(route_order=ids, route_current=following, route_failed_at=now)
         if unavailable or context_failure or error == 'native compaction failed':
             delay = max(delay, 300)
     rotation.update(scheduled_launch=state.get('launches'), await_idle=True)

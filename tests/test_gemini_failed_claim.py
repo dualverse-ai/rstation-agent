@@ -38,14 +38,9 @@ def incident(tmp_path, monkeypatch):
     configuration['workers'][0]['model'] = MODEL
     save(run / 'run.json', configuration)
     prepare_workspaces(run, configuration)
-    compatible_route = dict(base_url='https://provider.example', api_key='synthetic-key', http_proxy='', https_proxy='')
-    old_route = {**compatible_route, 'base_url': 'https://previous.invalid', 'api_key': 'older-synthetic-key'}
-    policy = {'enabled': [failover.key_id(compatible_route)], 'include_installation_profile': True}
-    save(installation / 'gemini-routing.json', policy)
-    pool_hash = worker_control.fingerprint([compatible_route, old_route])
-    save(run / '.provider-control/providers.json', dict(
-        revision=1, workers={NAME: dict(revision=1, after=[dict(compatible_route, id='first'),
-                                                         dict(old_route, id='second')])}))
+    policy = tmp_path / 'providers.env'
+    policy.write_text('GEMINI_PROVIDERS=compatible\nGEMINI_compatible_BASE_URL=https://provider.example\n'
+                      'GEMINI_compatible_API_KEY=synthetic-key\n')
     timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
     state = dict(
         token=SID, pid=None, status='blocked', blocked_reason=repair.BLOCK,
@@ -53,12 +48,9 @@ def incident(tmp_path, monkeypatch):
         api_retries=9, last_process_group=2147483646,
         next=(timestamp + timedelta(seconds=30 * (GAP+1))).timestamp() + .25,
         gemini_rotation=dict(launch=3466, session=SID, model=MODEL,
-                             key=failover.key_id(old_route), next_key=failover.key_id(old_route),
-                             enabled=[failover.key_id(compatible_route), failover.key_id(old_route)],
+                             key='compatible', next_key='compatible', enabled=['compatible'],
                              successful_tool=False, substantive_reply=False),
-        providers=dict(revision=1, session_id=SID, pool_sha256=pool_hash),
-        worker_control=dict(revision=18, session_id=SID, provider_route=None, settings={'model': MODEL},
-                            pool_sha256=pool_hash,
+        worker_control=dict(revision=18, session_id=SID, settings={'model': MODEL},
                             base_sha256=worker_control.fingerprint(worker_control.base_settings(configuration, NAME))),
     )
     save(folder / 'state.json', state)
@@ -72,7 +64,7 @@ def incident(tmp_path, monkeypatch):
         conversation_id=SID, status='ERROR', error='Error 503, Message: temporarily unavailable',
         response='', finished_reason='error')})
     journal.write_text(''.join(json.dumps(event) + '\n' for event in events))
-    lines = [f'{timestamp:%Y-%m-%d %H:%M:%S} UTC Resuming {MODEL}; provider 2/2; launch_003466']
+    lines = [f'{timestamp:%Y-%m-%d %H:%M:%S} UTC Resuming {MODEL}; provider compatible; launch_003466']
     for i in range(1, GAP+1):
         at = timestamp + timedelta(seconds=30 * i)
         lines.append(f'{at:%Y-%m-%d %H:%M:%S} UTC Launch failed (ValueError); retrying in 30s.')
@@ -86,7 +78,7 @@ def incident(tmp_path, monkeypatch):
     record, raw, state = repair.capture(run, NAME, REQUEST_ID, environment=env)
     monkeypatch.setattr(permits, 'load', lambda request_id: record if request_id == REQUEST_ID else None)
     yield SimpleNamespace(run=run, env=env, manager=manager, folder=folder, raw=raw, state=state,
-                          policy=installation / 'gemini-routing.json', store=store, journal=journal,
+                          policy=policy, store=store, journal=journal,
                           console=console, record=record)
     manager.close()
 
@@ -264,7 +256,7 @@ def test_apply_fails_closed_for_changed_or_protected_evidence(incident, monkeypa
         replacement.write_bytes(incident.store.read_bytes())
         replacement.replace(incident.store)
     elif conflict == 'policy':
-        save(incident.policy, {**read(incident.policy), 'include_installation_profile': False})
+        incident.policy.write_text(incident.policy.read_text().replace('provider.example', 'changed.invalid'))
     elif conflict == 'future_launch':
         (folder / 'launch_003467').mkdir()
     elif conflict == 'refusal':
@@ -299,8 +291,7 @@ def test_apply_fails_closed_for_changed_or_protected_evidence(incident, monkeypa
 def test_first_resume_requires_original_compatibility_policy(incident):
     queue(incident)
     assert repair.apply_pending(incident.manager, NAME)
-    policy = read(incident.policy)
-    save(incident.policy, {**policy, 'include_installation_profile': False})
+    incident.policy.write_text(incident.policy.read_text().replace('provider.example', 'changed.invalid'))
     assert not incident.manager.launch_cli_job(NAME)
     assert read(incident.folder / 'state.json')['resumes'] == 1
 

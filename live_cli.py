@@ -15,6 +15,20 @@ import time
 from antigravity import completed_turn, refresh_context_budget, bare_retry_error
 from common import pid_token, save, read
 from messages import Messages, prompt
+
+REASONING_NOTICE = (
+    "Operator notice. Your previous turn was rejected by the model provider because it does not allow "
+    "you to state your reasoning steps explicitly. Do not repeat that turn or try to produce the same output again.\n\n"
+    "If this happened while writing an rStation reflection, plan or diary entry, write it as your conclusions "
+    "and decisions instead: what you chose, what the evidence was, what you will do next. A short placeholder "
+    "is acceptable where a verbatim account of your thinking is not. Keep the research content; leave out the "
+    "step-by-step narration of your own reasoning.\n\n"
+    "Then continue your research from where you were."
+)
+
+
+def claude_result_failed(event):
+    return event.get('is_error') or event.get('subtype') != 'success' or event.get('stop_reason') == 'refusal'
 from live_watchdog import NativeWatchdog, descendants, group_has_work
 from subagents import reasoning_effort
 
@@ -58,11 +72,25 @@ class LiveCLI:
         self.args = args
         self.messages = Messages(args.workspace)
         state = read(Path(args.workspace) / '.runtime/state.json', {})
-        from worker_control import fresh_state_approval
-        approval = fresh_state_approval(Path(args.workspace) / '.runtime', state)
-        self.mail_conversation = approval['request']['id'] if approval else None
+        from worker_control import fresh_state_record
+        fresh = fresh_state_record(Path(args.workspace) / '.runtime', state)
+        self.mail_conversation = fresh['request']['id'] if fresh else None
+        self.fresh_native_sid = fresh['native_id'] if fresh else None
+        self.fresh_previous_sid = (state['fresh_session']['previous_session_id']
+                                   if fresh and state['fresh_session'].get('backend') == 'gemini' else None)
         if not os.environ.get('RSTATION_FRESH_START'):
-            self.messages.recover(conversation=self.mail_conversation)
+            conversation = getattr(args, 'conversation', None)
+            cancelled = False
+            if args.kind == 'gemini' and conversation and state.get('launches', 0) > 1:
+                from antigravity import STREAM_CANCELLED
+                from gemini_failover import native_result
+                from types import SimpleNamespace
+                path = Path(args.workspace) / '.runtime' / f"launch_{state['launches'] - 1:06d}" / 'transcript.jsonl'
+                result = native_result(SimpleNamespace(transcript_path=path))
+                cancelled = (result.get('error') == STREAM_CANCELLED
+                             and result.get('conversation_id') == conversation)
+            self.messages.recover(conversation=self.mail_conversation, native_session=conversation,
+                                  cancelled=cancelled, fresh=not conversation)
         self.events = queue.Queue()
         self.output = bytearray()
         self.sent = {}  # message number -> text, only for this native process
@@ -78,6 +106,10 @@ class LiveCLI:
         self.requests = {}
         self.child = None
         self.claude_sid = None
+        self.gemini_sid = None
+        self.claude_refusal = None
+        self.refusal_number = 0
+        self.refusal_events = set()
         self.gemini_events = []
         from claude_preference import Preference
         self.claude_preference = Preference()
@@ -184,6 +216,11 @@ class LiveCLI:
         size = len(initial_prompt) + 2 if initial_prompt else 0
         for message in messages:
             text = prompt(message)
+            if message.get('api_refusal_category') == 'reasoning_extraction':
+                if batch:
+                    break
+                self.send(text, message['id'])
+                return
             if batch and (self.args.kind == 'codex' or size + 2 + len(text) > 65536):
                 break
             batch.append((message['id'], text))
@@ -198,11 +235,15 @@ class LiveCLI:
             self.sent.update({number: text for number in numbers})
             self.messages.mark(list(numbers), 'sent', conversation=self.mail_conversation)
 
-    def accepted(self, number):
+    @property
+    def native_session(self):
+        return self.claude_sid or self.thread or getattr(self.args, 'conversation', None) or self.gemini_sid or self.fresh_native_sid
+
+    def accepted(self, number, native_session=None):
         if number is not None:
             numbers = list(number) if isinstance(number, tuple) else [number]
             self.received.update(numbers)
-            self.messages.mark(numbers, 'received')
+            self.messages.mark(numbers, 'received', native_session=native_session or self.native_session)
             if self.sent.keys() <= self.received:
                 self.missing_replay_after_result = False
 
@@ -229,6 +270,8 @@ class LiveCLI:
         self.next_continue = time.monotonic() + 5
 
     def codex_event(self, event):
+        if event.get('type') == 'rstation.turn_succeeded':
+            return
         if 'id' in event and event['id'] in self.requests:
             method, number = self.requests.pop(event['id'])
             if 'error' in event:
@@ -272,6 +315,7 @@ class LiveCLI:
                 raise RuntimeError('Codex turn failed')
             emit({'type': 'turn.completed'})
             self.finish()
+            emit({'type': 'rstation.turn_succeeded'})
         elif method in {'item/started', 'item/completed'}:
             item = dict(params['item'])
             kinds = {'agentMessage': 'agent_message', 'commandExecution': 'command_execution',
@@ -290,12 +334,40 @@ class LiveCLI:
             emit(event)
 
     def stream_event(self, event):
+        if self.args.kind == 'gemini' and self.fresh_previous_sid:
+            from fresh_approval import canonical_uuid
+            from gemini_failover import conversation_ids
+            identities = conversation_ids(event)
+            sid = self.native_session
+            if (len(identities) > 1 or (sid and identities - {sid}) or self.fresh_previous_sid in identities
+                    or (event.get('event') == 'init' and not canonical_uuid(event.get('conversation_id')))):
+                emit({'type': 'rstation.native_identity_conflict'})
+                raise RuntimeError('Native conversation identity changed.')
+            if identities:
+                self.gemini_sid = next(iter(identities))
+        elif self.args.kind == 'gemini' and not self.args.conversation:
+            self.gemini_sid = (event.get('conversation_id')
+                               or event.get('step_update', {}).get('conversation_id')
+                               or event.get('result', {}).get('conversation_id')
+                               or self.gemini_sid)
         if self.args.kind == 'claude':
             # This event is reserved for the wrapper's own exit.
             if event.get('type') == 'watchdog' and event.get('action') == 'resume_native':
                 return
             if event.get('type') == 'system' and event.get('subtype') == 'init':
                 self.claude_sid = event.get('session_id')
+            if event.get('type') == 'system' and event.get('subtype') == 'model_refusal_no_fallback':
+                self.claude_refusal = event
+                if (event.get('api_refusal_category') == 'reasoning_extraction'
+                        and isinstance(event.get('uuid'), str) and event['uuid'] in self.refusal_events):
+                    return
+            if event.get('type') == 'result':
+                refusal = event if 'api_refusal_category' in event else self.claude_refusal
+                self.claude_refusal = None
+                if (refusal and refusal.get('api_refusal_category') == 'reasoning_extraction'
+                        and claude_result_failed(event)):
+                    self.continue_after_refusal(event, refusal)
+                    return
         emit(event)
         if self.args.kind == "claude":
             self.claude_preference.observe(event)
@@ -323,6 +395,7 @@ class LiveCLI:
                 if not completed_turn(self.gemini_events):
                     raise RuntimeError('Gemini turn failed')
                 self.finish()
+                emit({'type': 'rstation.turn_succeeded'})
         else:
             if event.get('type') == 'user':
                 content = event.get('message', {}).get('content')
@@ -330,17 +403,44 @@ class LiveCLI:
                     content = ''.join(p.get('text', '') for p in content if p.get('type') == 'text')
                 for number, text in self.sent.items():
                     if text == content:
-                        self.accepted(number)
+                        self.accepted(number, event.get('session_id'))
             if event.get('type') == 'result':
-                if event.get('is_error') or event.get('subtype') != 'success' or event.get('stop_reason') == 'refusal':
+                if claude_result_failed(event):
                     raise RuntimeError('Claude turn failed')
                 self.finish()
+                emit({'type': 'rstation.turn_succeeded'})
                 selection = self.claude_preference.select(self.args.model, idle=not self.busy and not self.output)
                 if selection:self.write(selection)
+
+    def continue_after_refusal(self, event, refusal):
+        sid = self.claude_sid
+        if (not isinstance(sid, str) or not sid or event.get('session_id', sid) != sid
+                or refusal.get('session_id', sid) != sid
+                or self.args.conversation and self.args.conversation != sid):
+            emit(event)
+            raise RuntimeError('Claude turn failed')
+        native_id = refusal.get('uuid') or event.get('uuid')
+        if isinstance(native_id, str) and native_id in self.refusal_events:
+            return
+        if not self.busy:
+            emit(event)
+            return
+        launch = Path(self.args.prompt_file).parent.name
+        self.refusal_number += 1
+        self.messages.add(REASONING_NOTICE, refusal_session=sid, refused_messages=self.sent,
+                          delivery_key=f'claude-reasoning-refusal:{launch}:{self.refusal_number}')
+        if isinstance(native_id, str):
+            self.refusal_events.add(native_id)
+        self.sent.clear()
+        self.received.clear()
+        self.finish()
+        emit(event)
 
     def run(self):
         from gemini_stream import native_environment
         config, _ = self.run_config()
+        if self.args.kind == 'gemini' and (Path(self.args.workspace) / '.runtime' / 'gemini-sse-compat').is_file():
+            config = dict(config, gemini_sse_compat=True)
         compact_launch = os.environ.pop('RSTATION_GEMINI_COMPACT', None)
         if self.args.kind == 'gemini' and compact_launch:
             from gemini_compaction import compact_once
@@ -399,6 +499,11 @@ class LiveCLI:
             from worker_control import validate_fresh_wrapper
             validate_fresh_wrapper(self.args.workspace, fresh_start, self.args.model,
                                    self.args.command, self.args.kind, self.args.conversation)
+            state = read(Path(self.args.workspace) / '.runtime/state.json', {})
+            fresh = state.get('fresh_session', {})
+            if fresh.get('previous_session_id'):
+                self.messages.recover(conversation=self.mail_conversation, native_session=fresh['native_id'],
+                                      previous_native_session=fresh['previous_session_id'], fresh=True)
         if self.args.kind == 'gemini':
             refresh_context_budget(self.args.workspace, self.args.model)
         native = native_command(self.args.kind, self.args.command)
@@ -420,7 +525,7 @@ class LiveCLI:
         if self.args.kind == 'codex':
             self.request('initialize', {'clientInfo': {'name': 'rstation_workers', 'version': '0.1.0'}})
         else:
-            pending = self.messages.pending(conversation=self.mail_conversation)
+            pending = self.messages.pending(conversation=self.mail_conversation, native_session=self.native_session)
             if pending:
                 # Fresh sessions still need the complete task, together with
                 # queued guidance, before their first potentially long turn.
@@ -486,7 +591,8 @@ class LiveCLI:
                 # Long messages cannot block output, tools or the controller.
                 preference_wait = self.args.kind == 'claude' and self.claude_preference.waiting()
                 if ready and not self.output and not input_closed and not preference_wait:
-                    pending = self.messages.pending(conversation=self.mail_conversation)
+                    pending = self.messages.pending(conversation=self.mail_conversation,
+                                                    native_session=self.native_session)
                     if pending and self.can_send_message(pending[0]):
                         if self.is_supervisor:
                             from supervision import wake

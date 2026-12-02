@@ -22,6 +22,12 @@ HASH = re.compile(r'[0-9a-f]{64}')
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}')
 
 
+def provider_name(value):
+    from providers import NAME as PROVIDER_NAME
+
+    return isinstance(value, str) and PROVIDER_NAME.fullmatch(value) is not None
+
+
 def integer(value, minimum=0, maximum=2**63-1):
     return type(value) is int and minimum <= value <= maximum
 
@@ -53,8 +59,7 @@ def decode(raw):
 def valid_record(record):
     fields = {'operation', 'id', 'worker', 'workspace', 'uid', 'gid', 'sid', 'model',
               'claim', 'real_launch', 'store', 'state_sha256', 'console_sha256',
-              'journal_sha256', 'base_sha256', 'pool_sha256', 'provider_revision',
-              'control_revision', 'policy_sha256', 'route_id'}
+              'journal_sha256', 'base_sha256', 'control_revision', 'provider'}
     if not isinstance(record, dict) or record.keys() != fields:
         return False
     work, store = record['workspace'], record['store']
@@ -76,10 +81,9 @@ def valid_record(record):
         and re.fullmatch(r'[^\s\x00-\x1f\x7f]+', record['model']) is not None
         and integer(record['claim'], 2) and integer(record['real_launch'], 1)
         and 1 <= record['claim'] - record['real_launch'] < 14
-        and integer(record['provider_revision'], 1) and integer(record['control_revision'], 1)
+        and integer(record['control_revision'], 1) and provider_name(record['provider'])
         and all(digest(record[key]) for key in (
-            'state_sha256', 'console_sha256', 'journal_sha256', 'base_sha256',
-            'pool_sha256', 'policy_sha256', 'route_id'))
+            'state_sha256', 'console_sha256', 'journal_sha256', 'base_sha256'))
     )
 
 
@@ -87,7 +91,7 @@ def valid_record(record):
 def trusted_directory(path):
     path = Path(path or '')
     if not path.is_absolute() or '..' in path.parts or path == Path('/'):
-        raise ValueError('Configure an absolute RSTATION_GEMINI_FAILED_CLAIM_DIR.')
+        raise ValueError('Invalid permit directory.')
     with ExitStack() as stack:
         fd = None
         for part in path.parts:

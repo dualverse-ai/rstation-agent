@@ -8,8 +8,11 @@ import copy
 
 from common import ROOT, alive, initial_prompt, lock, read, save
 from council import Store as CouncilStore, worker_cli as helper_cli, TERMINAL
+import providers
 
 DEFAULT_MODEL = 'gpt-6.2-sol'
+LAUNCH_SETTINGS = ('CODEX_BIN_PATH', 'PATH', 'LANG', 'LC_ALL', 'SSL_CERT_FILE',
+                   'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS')
 
 
 def enabled(config, worker):
@@ -70,7 +73,7 @@ def prepare_worker(run, config, worker):
 
 
 def configure(run, selected, enable, env, *, model=None, limits=None, notify=True):
-    from recovery import routes, executable
+    from recovery import executable
     from messages import Messages
     store=Store(run);config=read(Path(run)/'run.json',{})
     if config.get('role')=='supervisor':raise ValueError('Supervisors do not use coder.')
@@ -79,7 +82,11 @@ def configure(run, selected, enable, env, *, model=None, limits=None, notify=Tru
     chosen=model or store.policy().get('model') or config.get('coder_model') or DEFAULT_MODEL
     if not isinstance(chosen,str) or not chosen.startswith('gpt-') or any(c.isspace() for c in chosen):
         raise ValueError('Choose a Codex GPT model.')
-    if enable:routes('codex',env);executable('codex',env)
+    if enable:
+        for worker in workers:
+            if not providers.path_for(run).is_file() or not providers.for_worker(run,worker['name'],'codex'):
+                raise ValueError(f"No codex providers configured for {worker['name']} in providers.env.")
+        executable('codex',env)
     with lock(store.root/'store.lock'):
         previous=store.policy()
         policy={**dict(turn_seconds=7200,attempt_seconds=900,max_attempts=2**31),**previous}
@@ -112,7 +119,7 @@ def configure(run, selected, enable, env, *, model=None, limits=None, notify=Tru
         if w['kind']=='gemini':
             from antigravity import prepare_profile
             from council import enabled as council_enabled
-            prepare_profile(work,config.get('disable_web',False),w['model'],config.get('gemini_context_tokens',500000),
+            prepare_profile(work,config.get('disable_web',False),w['model'],config.get('gemini_context_tokens',300000),
                             council=council_enabled(config,w),coder=enable)
         if notify:
             Messages(work).add('Coder is enabled. Read .agents/skills/coder/SKILL.md. Delegate coding through ./coder and focus on science.' if enable else
@@ -139,8 +146,7 @@ def start_service(run,env):
     store=Store(run);policy=store.policy()
     policy.pop('max_concurrent',None);policy.pop('max_pending',None)
     config=read(Path(run)/'run.json',{})
-    launch_env={k:v for k,v in env.items() if k.startswith('RSTATION_WORKER_CODEX_') or k in
-                ('CODEX_BIN_PATH','PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS')}
+    launch_env={k:v for k,v in env.items() if k in LAUNCH_SETTINGS}
     for worker in config.get('workers',[]):
         name=worker['name']
         local=LocalStore(run,name)
@@ -156,6 +162,29 @@ def start_service(run,env):
         save(store.root/'policy.json',raw)
 
 
+def _launch_environment(run, cached):
+    env = {key: value for key, value in cached.items() if key in LAUNCH_SETTINGS}
+    if env.get('CODEX_BIN_PATH') and env.get('PATH'):
+        return env
+
+    # Some installations do not retain startup profiles.
+    try:
+        from startup_environment import EnvironmentError, load
+    except ModuleNotFoundError as exc:
+        if exc.name != 'startup_environment':
+            raise
+        return env
+    try:
+        retained, _ = load(run)
+    except EnvironmentError:
+        return env
+
+    for key in LAUNCH_SETTINGS:
+        if not env.get(key) and retained.get(key):
+            env[key] = retained[key]
+    return env
+
+
 def launch_task(run,worker,name):
     """The researcher's command starts one background process for this session."""
     store=LocalStore(run,worker);key=store.key(worker,name)
@@ -165,7 +194,7 @@ def launch_task(run,worker,name):
     with lock(task/'start.lock'):
         state=read(task/'runner.json',{})
         if alive(state.get('pid'),state.get('token')):return
-        env=read(store.root/'environment.json',{})
+        env=_launch_environment(run,read(store.root/'environment.json',{}))
         if not env:raise ValueError('Coder launch settings are missing.')
         with (task/'runner.log').open('ab') as log:
             p=subprocess.Popen([sys.executable,str(ROOT/'coder_service.py'),'task',str(Path(run).resolve()),worker,name],

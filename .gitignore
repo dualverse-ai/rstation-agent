@@ -2,7 +2,6 @@
 .env
 .env.*
 !.env.example
-providers.env
 agent_data/
 .internal/
 gemini-routing.json
@@ -35,3 +34,5 @@ node_modules/
 .provider-labels.json
 
 /site.local.json
+providers.env
+providers.*.env

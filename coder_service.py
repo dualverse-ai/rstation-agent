@@ -57,14 +57,11 @@ class CoderJob(CouncilJob):
         else:
             snapshot=prepare(self.root,parent,self.session['turns'][0]['prompt'])
             work=self.root/'workspace'
-        index=((self.state['attempts']-1)//2)%len(self.route_list)
-        route=self.route_list[index];self.state['route_index']=index;self.persist()
         for part in ('.home','.codex','.cache','.tmp'):(self.root/part).mkdir(exist_ok=True)
         env={k:v for k,v in self.env.items() if k in ('PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS')}
         env.update(HOME=str(self.root/'.home'),CODEX_HOME=str(self.root/'.codex'),
                    XDG_CACHE_HOME=str(self.root/'.cache'),TMPDIR=str(self.root/'.tmp'),PATH=self.bin_path,
-                   CUDA_VISIBLE_DEVICES='',OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='2',
-                   CODEX_API_KEY=route['api_key'],CODEX_BASE_URL=route['base_url'])
+                   CUDA_VISIBLE_DEVICES='',OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='2')
         if direct:
             state=read(parent/'.runtime/state.json',{})
             inherited={}
@@ -83,16 +80,11 @@ class CoderJob(CouncilJob):
             if not inherited.get('VIRTUAL_ENV'):env['VIRTUAL_ENV']=str(parent/'.venv')
             env['PATH']=str(parent/'.venv/bin')+':'+env.get('PATH',self.bin_path)
             for part in ('.home','.cache','.tmp'):(parent/part).mkdir(exist_ok=True)
-        # Use the same dedicated model route and optional research proxy as the parent.
-        from urllib.parse import urlsplit
+        # The relay handles model proxies. The coder's tools use the research proxy.
         from proxy import Router
-        model_proxy=self.config.get('model_api_proxy')
-        if model_proxy=='direct':model_proxy=None
-        host_proxies=self.config.get('model_api_host_proxies') or {}
-        if model_proxy or self.config.get('research_proxy') or host_proxies:
+        if self.config.get('research_proxy'):
             if not getattr(self,'router',None):
-                self.router=Router({urlsplit(r['base_url']).hostname for r in self.route_list},
-                                   self.config.get('research_proxy'),model_proxy,[],host_proxies=host_proxies).__enter__()
+                self.router=Router((), self.config['research_proxy']).__enter__()
             env.update({k:self.router.url for k in ('HTTP_PROXY','HTTPS_PROXY','http_proxy','https_proxy')})
         env.update(NO_PROXY='localhost,127.0.0.1,::1',no_proxy='localhost,127.0.0.1,::1')
         role=(ROOT/'prompts/coder.md').read_text()
@@ -101,6 +93,7 @@ class CoderJob(CouncilJob):
                  f"This existing task uses a saved snapshot at {work}; edit that snapshot and keep original files at {snapshot['source']} read-only. The researcher applies this older task's changes.\n")+scope+'\n'
         prompt=(role+'\n'+context if not decision.is_resume else context)+self.turn['prompt']
         if self.state['attempts']>1:prompt='Continue the interrupted coding task in this saved conversation.\n'+prompt
+        env = self._relay_environment(session_id, env)
         return CliJobLaunchSpec(self.binary,str(self.root/session_id),'codex',self.session['model'],str(parent.resolve()) if direct else str(work),str(work),prompt,env,
             network_access=not self.config.get('disable_web',False),codex_config_overrides=(
                 'features.enable_request_compression=false','agents.enabled=false','features.multi_agent=false',

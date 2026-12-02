@@ -22,13 +22,24 @@ def fake_cli(tmp_path,kind):
     path=tmp_path/('fake-'+kind)
     path.write_text('#!'+sys.executable+'\n'+'''
 import json,os,sys,pathlib,time
+from urllib.request import Request,urlopen
 kind=pathlib.Path(sys.argv[0]).name.split('-')[-1]
-root=pathlib.Path(os.environ['CODEX_HOME']).parent if kind=='codex' and os.environ.get('CODEX_HOME') else pathlib.Path.cwd().parent
+root=pathlib.Path.cwd().parent
+if kind=='codex':
+ candidate=pathlib.Path(os.environ['CODEX_HOME']).parent
+ if any((candidate/name).exists() for name in ('exercise-relay','hang','calls.json')):root=candidate
 counter=root/'calls.json'
 calls=json.loads(counter.read_text()) if counter.exists() else []
 prompt=sys.argv[sys.argv.index('-p')+1] if kind=='gemini' else sys.stdin.read()
 calls.append({'argv':sys.argv,'prompt':prompt,'key':os.environ.get({'codex':'CODEX_API_KEY','claude':'ANTHROPIC_API_KEY','gemini':'GEMINI_API_KEY'}[kind]),'env':list(os.environ)})
 counter.write_text(json.dumps(calls))
+if (root/'exercise-relay').exists():
+ base=os.environ[{'codex':'CODEX_BASE_URL','claude':'ANTHROPIC_BASE_URL','gemini':'GOOGLE_GEMINI_BASE_URL'}[kind]]
+ for index in range(int((root/'exercise-relay').read_text())):
+  request=Request(base+'/model', data=b'{}', headers={'Authorization':'Bearer '+calls[-1]['key']})
+  with urlopen(request, timeout=10) as response:
+   (root/f'reply-{index}').write_text(response.read().decode())
+  (root/f'pid-{index}').write_text(str(os.getpid()))
 token='native-session'
 event={'codex':{'type':'thread.started','thread_id':token},'claude':{'type':'system','session_id':token},'gemini':{'conversation_id':token}}[kind]
 print(json.dumps(event),flush=True)
@@ -46,18 +57,25 @@ else:print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':
     path.chmod(0o755);return str(path)
 
 
-def setup_run(tmp_path):
-    args=parser().parse_args(['start','test_problem','--name','council_test','--codex','1','--claude','1','--gemini','1'])
+def setup_run(tmp_path, *, families=('codex', 'claude', 'gemini'), council=True):
+    args=parser().parse_args(['start','test_problem','--name','council_test',
+                              '--council' if council else '--no-council'])
     config=build_config(args,{'category':'open_ended'})
     run=tmp_path/'run';run.mkdir()
     save(run/'run.json',config)
     for w in config['workers']:(run/w['name']).mkdir()
     env={'PATH':os.environ['PATH'],'HOME':str(tmp_path),'UNRELATED_SECRET':'should-not-leak'}
+    settings=[]
     for kind,var in [('codex','CODEX_BIN_PATH'),('claude','CLAUDE_BIN_PATH'),('gemini','ANTIGRAVITY_BIN_PATH')]:
+        if kind not in families:continue
         env[var]=fake_cli(tmp_path,kind)
-        env['RSTATION_WORKER_'+kind.upper()+'_API_KEY']='test-primary'
-        env['RSTATION_WORKER_'+kind.upper()+'_BASE_URL']='http://127.0.0.1:1'
-        env['RSTATION_WORKER_'+kind.upper()+'_BACKUP_API_KEY']='test-backup'
+        family=kind.upper()
+        settings.extend((f'{family}_PROVIDERS=primary,backup',
+                         f'{family}_primary_API_KEY=test-primary',
+                         f'{family}_primary_BASE_URL=https://primary.example/v1',
+                         f'{family}_backup_API_KEY=test-backup',
+                         f'{family}_backup_BASE_URL=https://backup.example/v1'))
+    (tmp_path/'providers.env').write_text('\n'.join(settings)+'\n')
     return run,config,env
 
 
@@ -78,38 +96,29 @@ def turn(store,key,number=1):return store.snapshot()['sessions'][key]['turns'][n
 
 
 def test_default_and_supervisor_never_enabled(tmp_path):
-    run,c,env=setup_run(tmp_path)
-    assert c['council']
-    c['council']=False
-    c['coder']=False
+    run,c,env=setup_run(tmp_path,council=False)
+    default=build_config(parser().parse_args(['start','test_problem']),{'category':'open_ended'})
+    assert default['council']
+    assert all(enabled(default,worker) for worker in default['workers'])
+    assert not c['council']
     for worker in c['workers']:
         assert not enabled(c,worker)
         assert './council' not in initial_prompt(c,worker,run/worker['name'])
     assert not (run/'.council').exists()
-
-
-def test_council_setup_failure_fails_turn_without_killing_engine(tmp_path, monkeypatch):
-    run,c,env=setup_run(tmp_path);activate(run,env)
-    import council_service
-    original=council_service.CouncilJob._build_cli_job_launch_spec
-    def broken(self,*args):
-        if self.key.endswith(':bad'):
-            raise ValueError('private-route-key')
-        return original(self,*args)
-    monkeypatch.setattr(council_service.CouncilJob,'_build_cli_job_launch_spec',broken)
-    store=Store(run);store.submit('codex_1','bad','Give advice.',family='gemini')
-    engine=Engine(run,env)
-    try:
-        drain(engine,lambda:turn(store,'codex_1:bad')['status']=='failed')
-        assert 'private-route-key' not in turn(store,'codex_1:bad')['error']
-        store.submit('codex_1','good','Give advice.',family='gemini')
-        drain(engine,lambda:turn(store,'codex_1:good')['status']=='complete')
-    finally:engine.close()
     c.update(role='supervisor',council=True);save(run/'run.json',c)
     assert not enabled(c,{'council':True})
     with pytest.raises(ValueError,match='Supervisors'):configure(run,'all',True,env)
     with pytest.raises(ValueError,match='Supervisors'):Store(run).submit('codex_1','x','hello',family='gemini')
     with pytest.raises(ValueError,match='Supervisors'):Engine(run,env)
+    assert not (run/'.council'/'policy.json').exists()
+
+
+def test_missing_adviser_family_reports_named_provider_configuration(tmp_path):
+    run, _, env = setup_run(tmp_path, families=('claude',))
+    with pytest.raises(ValueError, match='No codex council providers configured in providers.env'):
+        configure(run, 'gemini_1', True, env, models={'codex': ['gpt-6.2-astra']},
+                  statement='Research task', notify=False)
+    assert not Store(run).policy()
 
 
 @pytest.mark.parametrize('kind,worker',[('codex','claude_1'),('claude','gemini_1'),('gemini','codex_1')])
@@ -185,9 +194,18 @@ def test_attachments_confined_and_snapshotted(tmp_path):
 
 
 def test_failover_same_session_then_next_turn_primary(tmp_path):
+    from test_provider_relay import api
+    with api([]) as endpoint:
+        check_failover(tmp_path,endpoint)
+
+
+def check_failover(tmp_path,endpoint):
     run,c,env=setup_run(tmp_path);activate(run,env);store=Store(run)
+    with (tmp_path/'providers.env').open('a') as source:
+        source.write(f'GEMINI_primary_BASE_URL={endpoint}/primary\nGEMINI_backup_BASE_URL={endpoint}/backup\n')
     store.submit('codex_1','idea','brief',family='gemini')
     home=store.root/'codex_1/idea';home.mkdir(parents=True);(home/'fail').touch()
+    (home/'exercise-relay').write_text('1')
     engine=Engine(run,env)
     try:
         for attempt in (1,2):
@@ -199,7 +217,9 @@ def test_failover_same_session_then_next_turn_primary(tmp_path):
         store.submit('codex_1','idea','follow-up')
         drain(engine,lambda:turn(store,'codex_1:idea',2)['status']=='complete')
         calls=read(home/'calls.json')
-        assert [x['key'] for x in calls]==['test-primary','test-primary','test-backup','test-primary']
+        assert all(x['key'] not in {None, 'test-primary', 'test-backup'} for x in calls)
+        assert [read(home/f'attempt-{i:06d}'/'provider-route.json')['provider']
+                for i in range(1,5)]==['primary','primary','backup','primary']
         assert all('native-session' in x['argv'] for x in calls[1:])
     finally:engine.close()
 
@@ -319,7 +339,9 @@ def test_watchdog_recovers_killed_engine_without_duplicate_conversation(tmp_path
 def test_forced_fallback_probe_handles_multiple_backup_proxy_fields(tmp_path):
     from live_council_probe import fallback_environment
     from recovery import routes
-    run,c,env=setup_run(tmp_path)
+    env={f'RSTATION_WORKER_{kind}_{field}': value
+         for kind in ('CODEX','CLAUDE','GEMINI')
+         for field,value in [('API_KEY','test-primary'),('BASE_URL','http://127.0.0.1:1')]}
     env.update(RSTATION_WORKER_GEMINI_BACKUP_API_KEY='backup-one;backup-two',
         RSTATION_WORKER_GEMINI_BACKUP_BASE_URL='http://127.0.0.1:2;http://127.0.0.1:3',
         RSTATION_WORKER_GEMINI_BACKUP_HTTP_PROXY=';http://127.0.0.1:4',

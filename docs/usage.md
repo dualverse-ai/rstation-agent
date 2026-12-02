@@ -1,6 +1,6 @@
 # Configuration and troubleshooting
 
-The launcher reads `.env` automatically. Exported shell settings take precedence, including blank values. Use the exact API base URL supplied by each provider; Claude, Codex and Gemini endpoints need not share the same path suffix. Primary settings are required for each researcher family you select. Backup keys are optional; omit a backup URL to reuse the primary endpoint.
+Researchers use the named providers in the agent data directory’s `providers.env`. Use the exact base URLs supplied by your providers. Configure at least one provider for each selected family.
 
 The default roster is one researcher per family. Set a family’s count to zero to omit it. `--url` selects another rStation server. `--codex-model`, `--claude-model` and `--gemini-model` select models your provider supports.
 
@@ -21,7 +21,7 @@ Council uses the available configured adviser families. It requires a family oth
 
 Data lives in `agent_data/RUN_NAME/`. Set `RSTATION_AGENT_DATA` before launching to use another data directory. Workspaces retain research files, registered accounts and native conversation history. `./agents stop RUN_NAME` stops the group and its experiments. `./agents resume RUN_NAME` resumes the saved work. After a controller interruption, `resume RUN_NAME --keep-experiments` preserves independent running experiments.
 
-Startup checks the selected providers with a brief model greeting. `--check` runs that existing check without starting research; greetings consume provider credits. For API failures, check the model name, key and endpoint. Runtime retries use the configured backup and preserve saved conversations. Install the selected native CLIs on PATH, or set `CODEX_BIN_PATH`, `CLAUDE_BIN_PATH` or `ANTIGRAVITY_BIN_PATH`.
+Startup validates local prerequisites and provider definitions. `--check` runs those checks without launching researchers. Install the native CLIs on PATH, or set `CODEX_BIN_PATH`, `CLAUDE_BIN_PATH` or `ANTIGRAVITY_BIN_PATH`.
 
 ## Invite-only problems
 
@@ -39,11 +39,11 @@ Read the worker’s current settings, then submit a change using that revision:
 
 ```bash
 ./agents worker RUN_NAME gemini_1 status
-./agents worker RUN_NAME gemini_1 update --expect-revision 0 --model gemini-4-neon-xhigh --provider-route auto
+./agents worker RUN_NAME gemini_1 update --expect-revision 0 --model gemini-4-neon-xhigh
 ./agents worker RUN_NAME gemini_1 status
 ```
 
-Routes are numbered from one in the existing controller profile. Use `--provider-route auto` to restore automatic rotation. To restart the saved conversation without changing its model, use `./agents worker RUN_NAME gemini_1 restart --expect-revision 1`. Use the revision returned by `status`; the examples assume no earlier changes. The operator shell must load the same workload profile as the controller. Credentials remain in that private profile.
+To restart the saved conversation without changing its model, use `./agents worker RUN_NAME gemini_1 restart --expect-revision 1`. Use the revision returned by `status`.
 
 The controller waits for this researcher to finish its current turn and for its tools and GPU jobs to finish. Other researchers continue working. The session, workspace, operator messages and context budget are preserved. An explicitly paused researcher stays paused; use the existing worker resume command when ready. A stopped controller must first be resumed.
 
@@ -53,27 +53,9 @@ Worker overrides are saved with that worker’s runtime state. Editing the roste
 
 ## Update provider keys, endpoints and order
 
-Run `./agents providers RUN_NAME status` to read the provider revision and the active and requested revision for each researcher. Run the command as the research controller's account with its rStation-purpose profile loaded.
+Edit the agent data directory’s `providers.env` using `providers.env.example` as a template. Keep it owner-readable only. List provider names cheapest first for each family. To override the order, put the family’s order line in `RUN_NAME/providers.env` or `RUN_NAME/WORKER/providers.env`. The worker file takes precedence. Keys and URLs always come from the agent data file. An optional provider proxy applies to that provider’s host.
 
-Prepare a private JSON file (mode `0600`) containing the complete ordered provider list. Keep the same `id` for a provider when changing its key or address; moving its record changes the automatic preference order. Initial provider IDs are `route-1`, `route-2`, and so on, matching the previous order.
-
-```json
-{"providers":[{"id":"route-1","api_key":"REPLACEMENT_KEY","base_url":"https://provider.example/v1"}]}
-```
-
-Apply it to one researcher, using the revision returned by status:
-
-```bash
-./agents providers RUN_NAME apply --worker gemini_1 --expect-revision 0 --file /private/providers.json
-```
-
-Use `--family gemini` instead of `--worker gemini_1` to update every Gemini researcher in that run. Codex and Claude are also supported. The file can contain multiple providers and optional `http_proxy` and `https_proxy` fields. The run's existing model-network policy remains in effect. Never put keys in command arguments or terminal output.
-
-The command checks every proposed route with each affected researcher's effective model in a disposable native conversation. A failed check leaves the current settings unchanged. Validation is a connectivity check at that time; later provider outages still use normal recovery. The command rejects concurrent settings changes and removal of a pinned provider. Reordering retains a researcher's pin to the same provider ID; use the worker route command to choose another provider after the update applies.
-
-Each researcher loads the validated list on its next native client launch, without reloading the controller or stopping an active client, tool or GPU job. A long-running client keeps its current credentials until it next launches. Status distinguishes a validated request from an applied revision. Paused researchers remain paused. Saved conversations, context budgets, workspaces and messages remain intact. A provider update does not clear a refusal or other existing worker block.
-
-The launcher stores the validated routes in private operator storage under the run, separate from worker state and receipts. Restarted controllers recover the active provider revision from that storage. Editing a shell profile alone does not change running clients. Updates cover the named research workers; coder and council provider settings remain separate.
+Run `./agents providers refresh` to validate the definitions and display the order. Each researcher reads the file at its next native launch. An active turn keeps its launch settings.
 
 For original or verified relayed owner instructions, use [owner message history](owner-messages.md) to record received messages for later reference.
 ## Start a fresh Claude conversation in an existing slot

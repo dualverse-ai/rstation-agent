@@ -17,14 +17,19 @@ def test_pool_guard_recovers_native_without_stopping_wrapper(tmp_path, protected
     runtime.mkdir(parents=True)
     script = tmp_path/'wrapper.py'
     native_script = tmp_path/'native.py'
-    native_script.write_text('import subprocess,time\n' +
-        ("subprocess.Popen(['sleep','60'])\n" if protected=='tool' else '') + 'time.sleep(60)\n')
-    script.write_text('import subprocess,sys,time,pathlib\np=subprocess.Popen([sys.executable,sys.argv[1]])\npathlib.Path(sys.argv[2]).write_text(str(p.pid))\np.wait()\ntime.sleep(60)\n')
+    native_script.write_text('import os,pathlib,subprocess,sys,time\n' +
+        ("subprocess.Popen(['sleep','60'])\n" if protected=='tool' else '') +
+        'pid_file=pathlib.Path(sys.argv[1])\n'
+        'staged=pid_file.with_suffix(".tmp")\n'
+        'staged.write_text(str(os.getpid()))\n'
+        'staged.replace(pid_file)\n'
+        'time.sleep(60)\n')
+    script.write_text('import subprocess,sys,time\np=subprocess.Popen([sys.executable,*sys.argv[1:]])\np.wait()\ntime.sleep(60)\n')
     p=subprocess.Popen([sys.executable,str(script),str(native_script),str(tmp_path/'native-pid')],start_new_session=True)
     try:
         deadline=time.monotonic()+5
         while not (tmp_path/'native-pid').exists() and time.monotonic()<deadline:time.sleep(.02)
-        native=int((tmp_path/'native-pid').read_text());time.sleep(.1)
+        native=int((tmp_path/'native-pid').read_text())
         save(run/'controller.json',dict(pid=os.getpid(),token=pid_token(os.getpid())))
         save(run/'run.json',dict(workers=[dict(name='claude_1',kind='claude')],idle_seconds=.01,
             role='supervisor' if protected=='supervisor' else 'researcher'))

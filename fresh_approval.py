@@ -47,17 +47,22 @@ def valid_request(value):
                   'process_group', 'expected_block', 'status'):
         return False
     spec, identity = value['spec'], value['identity']
+    identity_fields = ('base_sha256', 'model', 'control_revision', 'session_id')
+    # Historical approvals used a numeric route and three retired identity fields.
+    legacy = integer(value['route'], 1, 4096)
+    route_valid = legacy or (isinstance(value['route'], str) and
+                             re.fullmatch(r'[A-Za-z0-9_]{1,40}', value['route']))
+    identity_valid = (type(identity) is dict and set(identity_fields) <= identity.keys()
+                      and len(identity) == len(identity_fields) + (3 if legacy else 0))
     return (canonical_uuid(value['id']) and value['status'] == 'pending' and
             isinstance(value['worker'], str) and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', value['worker'])) and
             valid_workspace(value['workspace']) and
             fields(spec, 'action', 'expected_session', 'expected_revision') and spec['action'] == 'fresh' and
             identifier(spec['expected_session']) and integer(spec['expected_revision'], maximum=2**63-2) and
-            fields(identity, 'base_sha256', 'model', 'control_revision', 'session_id', 'pin', 'provider_revision', 'pool_sha256') and
-            digest(identity['base_sha256']) and digest(identity['pool_sha256']) and identifier(identity['model']) and
+            identity_valid and
+            digest(identity['base_sha256']) and identifier(identity['model']) and
             type(identity['control_revision']) is int and identity['control_revision'] == spec['expected_revision'] and
-            identity['session_id'] == spec['expected_session'] and integer(identity['provider_revision']) and
-            (identity['pin'] is None or integer(identity['pin'], 1, 4096)) and
-            integer(value['route'], 1, 4096) and (identity['pin'] is None or value['route'] == identity['pin']) and
+            identity['session_id'] == spec['expected_session'] and route_valid and
             integer(value['previous_launch']) and
             (value['process_group'] is None or integer(value['process_group'], 1, 2**31-1)) and
             (value['expected_block'] is None or identifier(value['expected_block'])))

@@ -36,6 +36,36 @@ def reserve_slots(directory, maximum, count):
     for item in slots: item.close()
     return []
 
+def registered_jobs(work):
+    for path in (work/".runtime/gpu-jobs").glob("*.json"):
+        yield read(path, {})
+
+def live_registered_job(workers):
+    return any(alive(job.get("helper_pid"), job.get("helper_token"))
+               for work in workers for job in registered_jobs(work))
+
+@contextlib.contextmanager
+def idle_gpu_slots(run, config):
+    """Exclude GPU starts across a controller replacement without signaling jobs."""
+    workers = config["workers"]
+    workspaces = [run/worker["name"] for worker in workers]
+    with contextlib.ExitStack() as stack:
+        if live_registered_job(workspaces):
+            yield False
+            return
+        for worker, work in zip(workers, workspaces):
+            if not worker.get("gpus"):
+                continue
+            runtime = work/".runtime"
+            for index in range(config["gpu_per_agent"]):
+                slot = stack.enter_context((runtime/f"gpu-slot-{index}.lock").open("a+"))
+                try:
+                    fcntl.flock(slot, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    yield False
+                    return
+        yield not live_registered_job(workspaces)
+
 def run_gpu(run, worker_name, count, command, timeout=None):
     config=read(Path(run)/"run.json")
     worker=next(w for w in config["workers"] if w["name"] == worker_name)

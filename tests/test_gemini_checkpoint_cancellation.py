@@ -61,7 +61,8 @@ def test_queued_model_change_survives_poll_and_replacement(tmp_path, monkeypatch
     drain(manager)
     original = path.read_bytes()
     assert original == wire.encode()
-    assert manager.states[name]['blocked_reason'] == 'gemini_unclassified_failure'
+    assert manager.states[name]['status'] == 'retrying'
+    assert read(path.parent.parent / 'worker-control-request.json')['id'] == request['id']
     c, e = manager.config, manager.env
     manager.close()
     manager = ResearchManager(tmp_path, c, e)
@@ -79,6 +80,18 @@ def test_queued_model_change_survives_poll_and_replacement(tmp_path, monkeypatch
         assert manager.worker(name)['model'] == 'synthetic-model'
         assert read(folder / 'worker-control-receipt.json')['id'] == request['id']
         assert path.read_bytes() == original
+        assert process.poll() is None and registration.read_bytes() == original_registration
+        binary.write_text(f'''#!{sys.executable}
+import json, sys
+args = sys.argv
+assert args[args.index('--conversation') + 1] == {sid!r}
+assert args[args.index('--model') + 1] == 'gemini-api://synthetic-model'
+print(json.dumps(dict(event='result', result=dict(
+    conversation_id={sid!r}, status='SUCCESS', response='Resumed.'))))
+''')
+        assert manager.launch_cli_job(name)
+        drain(manager)
+        assert state['status'] == 'continuing' and state['token'] == sid
         assert process.poll() is None and registration.read_bytes() == original_registration
     finally:
         manager.close()

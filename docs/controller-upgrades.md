@@ -30,3 +30,23 @@ sudo RSTATION_UPGRADE_STORE="$upgrade_store" /usr/bin/python3 -I "$issuer" archi
 The permission probe checks root ownership, directory permissions, the protected Python home, bundle links, the manifest, and Yama ptrace restrictions. Python starts in isolated mode with automatic site initialization disabled, and the launcher adds the pinned bundle and its site-packages explicitly. The operator supplies verified release bytes, the approved run and source identity, and a trusted private environment. The checksum manifests cover the supplied launcher sources. The operator must verify third-party dependencies and OS runtime provenance separately, keep the validated bundle immutable, and prevent process injection. The protected witness does not consume run-directory startup claims. A researcher who can disrupt the run or signals may still deny service.
 
 No host deployment or root permission probe was performed from this clone. The isolated integration test exercises the real controller and private kernel-lock witness with a test-owned store and the supplied local interpreter.
+## State compatibility and startup diagnostics
+Before any handoff or reload onto a different launcher tree, run the incoming
+release's compatibility checker against the active source and incoming target.
+Use the actual source and target trees, including their own `vendor/` directories.
+
+```bash
+python3 "$TARGET/tools/check_state_compat.py" "$SOURCE" "$TARGET"
+```
+
+Require exit status 0. The checker imports each tree in a separate subprocess,
+replays synthetic fresh records and recovery journals, and compares the source's
+accepted records and bound session identities. It uses the incoming issuer to
+verify both the incoming and rollback GPU slot fences. It creates its own
+temporary worker state and slot files. It does not read the live roster or
+replace the protected manifest, readiness, and startup lock checks.
+
+An early child exit reports its exit status and a bounded, redacted stderr line.
+An explicit STOP, invalid startup response, and expired deadline report distinct
+errors. For an unexpected failure after issuance, check the current controller
+and guardian identities before reissuing.

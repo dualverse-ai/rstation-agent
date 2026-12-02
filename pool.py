@@ -45,10 +45,13 @@ def configure(run,path=None):
     with lock(run/'gpu-pool-config.lock'):
         config=read(run/'run.json');config['gpu_pool']=profiles(path,config) if path else {}
         save(run/'run.json',config)
-        from common import initial_prompt
+        from common import researcher_instructions
         for worker in config['workers']:
+            if not (run / worker['name']).is_dir():
+                continue
             prepare(run,config,worker)
-            (run/worker['name']/'RESEARCH_INSTRUCTIONS.md').write_text(initial_prompt(config,worker,run/worker['name']))
+            (run/worker['name']/'RESEARCH_INSTRUCTIONS.md').write_text(
+                researcher_instructions(config,worker,run/worker['name']))
             from capabilities import install_skills
             install_skills(run,config,worker)
             if worker['name'] not in config['gpu_pool']:

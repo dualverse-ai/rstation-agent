@@ -188,13 +188,18 @@ def create_group(name, members, env, *, check=True, invitation_file=None, invita
                   'idle_seconds': 7200, 'live_input': True, 'instructions': '',
                   'workers': [dict(name='supervisor', kind='codex', model='gpt-6-astra', gpus=[])]}
         # Do not copy researcher invitations, resource notes or account credentials.
+        from startup_environment import from_shell, retain
+        if os.geteuid() != 0:
+            env = from_shell(env)
         if check:
-            preflight(config, env)
+            preflight(config, env, supervisor_run)
         work = supervisor_run / 'supervisor'
         participants.append(dict(actor='supervisor', label='supervisor', role='supervisor', workspace=str(work)))
         box = Mailbox(config['supervision_database'])
         box.create(participants)
         supervisor_run.mkdir(mode=0o700)
+        if os.geteuid() != 0:
+            env = retain(supervisor_run, env)
         save(supervisor_run / 'run.json', config)
         if invitations:
             save(work / '.rstation/invitations.json', invitations)

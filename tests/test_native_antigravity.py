@@ -18,14 +18,13 @@ pytestmark=pytest.mark.skipif(not BINARY,reason='Set RSTATION_TEST_ANTIGRAVITY_B
 @pytest.mark.parametrize('disabled',[False,True])
 @pytest.mark.parametrize('fail_first',[False,True])
 def test_native_tools_auth_and_resume(tmp_path,disabled,fail_first):
-    calls=[];research_calls=[]
+    calls=[]
     class API(http.server.BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def do_POST(self):
             body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             calls.append((self.path,body,dict(self.headers)))
-            if 'gemini-4-argon:' in self.path:research_calls.append(body)
-            if fail_first and 'gemini-4-argon:' in self.path and len(research_calls)==1:
+            if fail_first and len(calls)==2:
                 payload=json.dumps({'error':{'code':400,'message':'mock request failure','status':'INVALID_ARGUMENT'}}).encode()
                 self.send_response(400);self.send_header('Content-Type','application/json')
                 self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload);return
@@ -37,7 +36,7 @@ def test_native_tools_auth_and_resume(tmp_path,disabled,fail_first):
             self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),API)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    args=parser().parse_args(['start','p','--codex','0','--claude','0','--gemini','1','--gemini-model','gemini-4-argon']+(['--disable-web'] if disabled else []))
+    args=parser().parse_args(['start','p','--codex','0','--claude','0','--gemini','1']+(['--disable-web'] if disabled else []))
     c=build_config(args,{'category':'open_ended'});c['model_api_proxy']='direct'
     e=dict(os.environ,ANTIGRAVITY_BIN_PATH=BINARY,RSTATION_WORKER_GEMINI_API_KEY='native-test-only',
            RSTATION_WORKER_GEMINI_BASE_URL=f'http://127.0.0.1:{server.server_port}')
@@ -54,15 +53,14 @@ def test_native_tools_auth_and_resume(tmp_path,disabled,fail_first):
             token=m.states['gemini_1']['token']
             if attempt==0:first_token=token
             else:assert token==first_token
-        (tmp_path/'request-contract.json').write_text(json.dumps(calls,indent=2))
         research=[x for x in calls if 'gemini-4-argon:' in x[0]]
         assert len(research)>=2
         for path,body,headers in research:
             tools={f['name'] for group in body.get('tools',[]) for f in group.get('functionDeclarations',[])}
-            assert 'run_command' in tools and tools.intersection({'view_file','read_file'})
+            assert 'run_command' in tools and 'view_file' in tools
             assert not tools.intersection({'invoke_subagent','define_subagent','browser_subagent','manage_subagents','send_message'})
             assert ('search_web' in tools) is not disabled
-            if disabled:assert not tools.intersection({'read_url_content','web_fetch'})
+            assert ('read_url_content' in tools) is not disabled
             assert headers.get('X-Goog-Api-Key')=='native-test-only' or headers.get('x-goog-api-key')=='native-test-only'
         assert len(research[-1][1]['contents'])>len(research[0][1]['contents'])
     finally:
@@ -87,7 +85,7 @@ def test_native_500k_context_compacts_and_keeps_conversation(tmp_path):
             self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),API)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    args=parser().parse_args(['start','p','--codex','0','--claude','0','--gemini','1','--gemini-model','gemini-4-argon'])
+    args=parser().parse_args(['start','p','--codex','0','--claude','0','--gemini','1'])
     c=build_config(args,{'category':'open_ended'});c['model_api_proxy']='direct'
     e=dict(os.environ,ANTIGRAVITY_BIN_PATH=BINARY,RSTATION_WORKER_GEMINI_API_KEY='native-test-only',
            RSTATION_WORKER_GEMINI_BASE_URL=f'http://127.0.0.1:{server.server_port}')
@@ -136,7 +134,7 @@ def test_native_distinct_errors_then_finish_keep_conversation(tmp_path):
             self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),API)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    args=parser().parse_args(['start','p','--codex','0','--claude','0','--gemini','1','--gemini-model','gemini-4-argon','--gemini-context-tokens','300000'])
+    args=parser().parse_args(['start','p','--codex','0','--claude','0','--gemini','1','--gemini-context-tokens','300000'])
     c=build_config(args,{'category':'open_ended'});c['model_api_proxy']='direct'
     e=dict(os.environ,ANTIGRAVITY_BIN_PATH=BINARY,RSTATION_WORKER_GEMINI_API_KEY='native-test-only',
            RSTATION_WORKER_GEMINI_BASE_URL=f'http://127.0.0.1:{server.server_port}')

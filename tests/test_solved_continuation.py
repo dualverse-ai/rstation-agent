@@ -13,7 +13,7 @@ def test_controller_continues_until_explicit_operator_stop(tmp_path,monkeypatch,
                         'problem':'test','url':'https://example.invalid','replacement_managed':True})
     calls={'poll':0,'launch':0,'closed':0,'reap':[]}
     class Manager:
-        def __init__(self,*args):
+        def __init__(self,*args,**kwargs):
             self.states={'claude_1':{'status':'running'}};self.active_sessions={}
         def poll_cli_jobs(self):
             calls['poll']+=1
@@ -25,7 +25,7 @@ def test_controller_continues_until_explicit_operator_stop(tmp_path,monkeypatch,
         def close(self):calls['closed']+=1
     monkeypatch.setattr(main,'ResearchManager',Manager)
     monkeypatch.setattr(common,'fetch',lambda *args:{'status':status})
-    monkeypatch.setattr(controller_guard,'reclaim_idle_clis',lambda *args:True)
+    monkeypatch.setattr(controller_guard,'reclaim_idle_clis',lambda *args, **kwargs:True)
     monkeypatch.setattr(controller_guard,'code_revision',lambda:'test')
     monkeypatch.setattr(controller_guard,'ensure_guardian',lambda *args:None)
     monkeypatch.setattr(capabilities,'ensure_services',lambda *args:{})

@@ -129,12 +129,16 @@ def test_idle_outage_preserves_holds(worker, condition, monkeypatch):
     elif condition == 'provider_hold':
         state['worker_control_hold'] = {'session_id': 'saved'}
     journal(session, *events)
-    ordinary = {'malformed', 'stale', 'active_job'}
+    ordinary = {'malformed', 'stale', 'active_job', 'account'}
     assert failover.guard(manager, 'w') == (condition in ordinary)
     deferred = {'active_tool', 'active_job', 'live_native', 'pause', 'stop', 'control', 'adoption'}
     scheduled = ordinary | deferred | {'tool_text'}
     assert ('gemini_outage' in state) == (condition in scheduled)
     assert state.get('retry_total', 0) == int(condition in scheduled)
+    if condition == 'account':
+        assert state['status'] == 'retrying' and state['token'] == 'saved'
+        assert failover.choose(state, manager.routes) == 1
+        assert 'blocked_reason' not in state
 
 
 @pytest.mark.parametrize('gate', ['detached_job', 'control_request'])
@@ -332,7 +336,8 @@ def test_idle_controller_poll_retries_outbox_write(worker, monkeypatch):
 
     fixture, state, _ = worker
     manager = ResearchManager.__new__(ResearchManager)
-    manager.run, manager.states, manager.config = fixture.run, fixture.states, fixture.config
+    manager.run, manager.states = fixture.run, fixture.states
+    manager.config = {**fixture.config, 'workers': [dict(fixture.worker('w'), name='w')]}
     manager.active_sessions = {}
     manager.probe = False
     state.update(status='blocked', blocked_reason='gemini_unclassified_failure')

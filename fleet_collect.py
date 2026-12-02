@@ -138,6 +138,24 @@ def named_provider_id(family,name):
  return None
 
 
+def named_provider_attribution(runtime,state,family,active):
+ launch=state.get('launches')
+ if active and family in PROVIDER_FAMILIES and type(launch)==int and launch>0:
+  path=runtime/f'launch_{launch:06d}'/'provider-route.json'
+  try:
+   if not stat.S_ISREG(path.lstat().st_mode):return None,None
+   route=read(path,strict=True)
+  except FileNotFoundError:
+   pass
+  except (OSError,ValueError,RecursionError):
+   return None,None
+  else:
+   ident=named_provider_id(family,route.get('provider'))
+   return ident,'native provider route' if ident else None
+ ident=named_provider_id(family,state.get('launch_route_id'))
+ return ident,'named launch record' if ident else None
+
+
 def named_provider_inventory(path,coverage_root):
  try:
   if not coverage_root.is_dir():
@@ -1075,10 +1093,8 @@ def collect(roots,host,profile_env_paths=None):
       row['gemini_compaction_block']=state['blocked_reason']
      row['gemini_tool_observation']=tools
     if not legacy:
-     # route_current describes the next launch. Only the launch record attributes this one.
-     ident=named_provider_id(kind,state.get('launch_route_id'))
-     row['provider_key_id']=ident
-     row['provider_key_source']='named launch record' if ident else None
+     row['provider_key_id'],row['provider_key_source']=named_provider_attribution(
+         runtime,state,kind,native_live and status not in ('paused','stopped'))
     rows.append(row)
   inventory.extend(dict(key,root_id=root_id) for key in (legacy_keys.values() if legacy else named_keys))
   coverage.append({'root_id':root_id,'status':inventory_status,'workers_complete':workers_complete})

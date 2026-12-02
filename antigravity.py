@@ -1,6 +1,7 @@
 """Antigravity's native stream and resume protocol, using the shared lifecycle."""
 from dataclasses import replace
 import json
+import re
 from pathlib import Path
 
 from common import read, save
@@ -8,6 +9,16 @@ from station.workers.cli import BaseCliWorkerBackend, PreparedCliWorkerLaunch
 
 NEON_XHIGH = "gemini-4-neon-xhigh"
 STREAM_CANCELLED = "stream input cancelled: context canceled"
+GATEWAY_TIMEOUT = re.compile(
+    r'\b(?:(?:http(?:/\d(?:\.\d)?)?|(?:api )?error|status(?:_code)?)[\s":=]+(?:504|524)'
+    r'|gateway[ -]+time(?:out|[ -]+out)|gateway[ -]+timed[ -]+out)\b', re.I)
+UNSUPPORTED_FUNCTION_RESPONSE_PARTS = (
+    'agent executor error: generating and executing: Error 400, '
+    'Message: UNSUPPORTED_PARAMETER: contents.parts.functionResponse.parts, '
+    'Status: INVALID_ARGUMENT, Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo '
+    'domain:gemini-app2api metadata:map[parameter:contents.parts.functionResponse.parts] '
+    'reason:UNSUPPORTED_PARAMETER]]'
+)
 
 
 def cancelled_after_success(previous, current, sid):
@@ -117,7 +128,8 @@ def completed_turn(events, *, require_whitespace_recovery=False):
             result_is_latest = True
     if finish_incomplete or provider_account_error(response) or provider_account_error(result.get("response")):
         return False
-    if result.get("status") == "ERROR" and result.get("error") == STREAM_CANCELLED:
+    if result.get("status") == "ERROR" and (result.get("error") == STREAM_CANCELLED
+                                               or GATEWAY_TIMEOUT.search(str(result.get("error")))):
         return False
     # In agy 1.3.5, a successful resumed turn exits zero but its JSON result
     # can retain ERROR from history. Partial responses and fresh errors fail.

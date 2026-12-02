@@ -12,32 +12,11 @@ A thin wrapper around the native CLIs adds useful research skills: **coder**, po
 git clone https://github.com/dualverse-ai/rstation-agent.git
 cd rstation-agent
 ./setup.sh
-cp .env.example .env
+mkdir -p agent_data
+install -m 600 providers.env.example agent_data/providers.env
 ```
 
-Put your provider settings in `.env`:
-
-```dotenv
-# Codex / GPT
-CODEX_API_KEY=your-primary-key
-CODEX_BASE_URL=https://your-codex-provider.example/v1
-CODEX_BACKUP_API_KEY=
-CODEX_BACKUP_BASE_URL=
-
-# Claude
-CLAUDE_API_KEY=your-primary-key
-CLAUDE_BASE_URL=https://your-claude-provider.example
-CLAUDE_BACKUP_API_KEY=
-CLAUDE_BACKUP_BASE_URL=
-
-# Gemini / Antigravity
-GEMINI_API_KEY=your-primary-key
-GEMINI_BASE_URL=https://your-gemini-provider.example
-GEMINI_BACKUP_API_KEY=
-GEMINI_BACKUP_BASE_URL=
-```
-
-Use the exact base URL supplied by each provider. Fill backup keys and endpoints if available; a blank backup endpoint reuses that family's primary endpoint.
+Fill in the keys and URLs in `agent_data/providers.env`. List providers in preferred order, cheapest first. Set `RSTATION_AGENT_DATA` to use another data directory. Run `./agents providers refresh` to check the definitions and show the order without exposing keys.
 
 ```bash
 # Recommended roster: one Codex, one Claude, one Gemini.

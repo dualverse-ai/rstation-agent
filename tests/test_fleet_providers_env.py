@@ -26,6 +26,7 @@ def write_worker(root, family, name, state, *, data_root=None):
         'workers': [{'name': name, 'kind': family, 'model': 'fixture-model'}],
     }))
     (runtime / 'state.json').write_text(json.dumps(state))
+    return runtime
 
 
 def definition(family, name, hostname):
@@ -263,6 +264,100 @@ def test_conversion_replaces_only_the_converted_roots_legacy_keys(tmp_path):
     assert active['provider_key_id'] == 'named:gemini:Example'
     assert active['gemini_enabled'] == [old_keys[first.name]]
     assert keys['named:gemini:Example']['recent_successes'] == 1
+
+
+@pytest.mark.parametrize('family', ('gemini', 'claude', 'codex'))
+def test_active_provider_route_uses_only_the_current_launch(tmp_path, monkeypatch, family):
+    monkeypatch.setattr('fleet_collect.alive', lambda pid, token: (pid, token) == (42, 'native'))
+    state = dict(status='running', launches=2, pid=42, pid_token='native',
+                 launch_route_id='Initial', route_current='Queued')
+    runtime = write_worker(tmp_path, family, 'worker', state)
+    (tmp_path / 'agent_data' / 'providers.env').touch()
+
+    def current_provider():
+        row, = collect([tmp_path], 'fleet-a.example')['workers']
+        return row['provider_key_id'], row['provider_key_source']
+
+    route = runtime / 'launch_000002' / 'provider-route.json'
+    route.parent.mkdir()
+    for launch in ('launch_000001', 'launch_000003'):
+        inactive = runtime / launch / route.name
+        inactive.parent.mkdir()
+        inactive.write_text('{"provider":"Inactive"}')
+    initial = (f'named:{family}:Initial', 'named launch record')
+    assert current_provider() == initial
+    route.write_text('{"provider":"Switched"}')
+    assert current_provider() == (f'named:{family}:Switched', 'native provider route')
+    for payload in ('{"provider":null}', '{"provider":42}', '[]', 'invalid'):
+        route.write_text(payload)
+        assert current_provider() == (None, None)
+    route.write_text('{"provider":"Switched"}')
+    write_worker(tmp_path, family, 'worker', dict(state, launches=True))
+    assert current_provider() == initial
+    write_worker(tmp_path, family, 'worker', dict(state, status='stopped'))
+    assert current_provider() == initial
+    write_worker(tmp_path, family, 'worker', dict(state, pid_token='expired'))
+    assert current_provider() == initial
+
+
+def test_live_provider_switch_preserves_attributed_history(tmp_path, monkeypatch):
+    monkeypatch.setattr('fleet_collect.alive', lambda pid, token: (pid, token) == (42, 'native'))
+    now = time.time()
+    state = dict(status='running', launches=1, pid=42, pid_token='native',
+                 launch_route_id='Initial', started=now - 60, last_response=now - 10)
+    runtime = write_worker(tmp_path, 'gemini', 'worker', state)
+    (tmp_path / 'agent_data' / 'providers.env').write_text(
+        'GEMINI_PROVIDERS=Initial,Backup\n'
+        + definition('GEMINI', 'Initial', 'initial.example')
+        + definition('GEMINI', 'Backup', 'backup.example'))
+    route = runtime / 'launch_000001' / 'provider-route.json'
+    route.parent.mkdir()
+    store = Store(tmp_path / 'history.sqlite3')
+
+    def sample(at):
+        monkeypatch.setattr('fleet_collect.time.time', lambda: at)
+        store.record(collect([tmp_path], 'fleet-a.example'))
+        return {k['display_name']: k for k in store.view(now=at)['provider_keys']}
+
+    assert sample(now)['Initial']['recent_successes'] == 1
+    route.write_text('{"provider":null}')
+    assert sample(now + 1)['Initial']['workers'] == 0
+    route.write_text('{"provider":"Backup"}')
+    sample(now + 2)
+    keys = sample(now + 3)
+    assert keys['Initial']['recent_successes'] == 1
+    assert keys['Backup']['workers'] == 1
+    assert keys['Backup']['last_response'] is None
+    assert keys['Backup']['recent_successes'] == 0
+    write_worker(tmp_path, 'gemini', 'worker', dict(state, last_response=now + 4))
+    keys = sample(now + 5)
+    assert keys['Initial']['recent_successes'] == 1
+    assert keys['Backup']['recent_successes'] == 1
+
+
+def test_full_gemini_order_takes_precedence_over_restricted_roots(tmp_path):
+    roots = []
+    for index, order in enumerate((('Alpha', 'Middle'), ('Zulu', 'Alpha', 'Middle'), ('Middle',))):
+        root = tmp_path / f'account-{index}'
+        (root / 'agent_data').mkdir(parents=True)
+        (root / 'agent_data' / 'providers.env').write_text(
+            'GEMINI_PROVIDERS=' + ','.join(order) + '\n'
+            + ''.join(definition('GEMINI', name, f'{name.lower()}.example') for name in order))
+        roots.append(root)
+    store = Store(tmp_path / 'history.sqlite3')
+    for index, root in enumerate(roots):
+        sample = collect([root], f'fleet-{index}.example')
+        assert [key['name'] for key in sample['provider_keys']] == [
+            ['Alpha', 'Middle'], ['Zulu', 'Alpha', 'Middle'], ['Middle'],
+        ][index]
+        store.record(sample)
+    snapshot = store.view()
+    assert [(key['display_name'], key['order']) for key in snapshot['provider_keys']] == [
+        ('Zulu', 0), ('Alpha', 1), ('Middle', 2),
+    ]
+    assert [route['name'] for route in render_snapshot(snapshot)['routes']] == [
+        'Zulu', 'Alpha', 'Middle',
+    ]
 
 
 def test_named_inventory_order_and_endpoint_are_deterministic_across_hosts(tmp_path):

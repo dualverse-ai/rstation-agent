@@ -11,9 +11,10 @@ from types import SimpleNamespace
 
 from common import ROOT, alive, lock, pid_token, read, save
 from council import Store, TERMINAL, directory
-from recovery import BACKOFF, ClaudeResume, ResearchManager, executable, routes
+from recovery import BACKOFF, ClaudeResume, ResearchManager, executable
 from antigravity import AntigravityResume, prepare_profile
-from gemini_stream import wrap_neon_launch
+from provider_relay import ProviderRelay
+import providers
 from station.workers.cli import CodexCliWorkerBackend, PreparedCliWorkerLaunch
 from station.workers.job_manager import CliJobManager, CliJobState, CliJobLaunchSpec
 from subagents import reasoning_effort
@@ -22,6 +23,11 @@ from messages import Messages
 MISSING = ('no conversation found', 'session not found', 'no session found', 'conversation not found',
            'failed to load session', 'could not find session', 'no rollout found for thread',
            'selected model cannot continue this conversation')
+
+
+class MissingProvider(ValueError):
+    def __init__(self, family):
+        super().__init__(f'No {family} providers configured for this worker in providers.env.')
 
 
 class CouncilClaude(ClaudeResume):
@@ -42,7 +48,7 @@ class CouncilGemini(AntigravityResume):
         # human prompt, including absolute paths in the researcher's workspace.
         command=list(launch.command)
         command[command.index('--agent')+1]='rstation-council'
-        return wrap_neon_launch(replace(launch,command=command), kwargs.get('model_name'))
+        return replace(launch, command=command)
 
 
 class CouncilCodex(CodexCliWorkerBackend):
@@ -131,7 +137,7 @@ class CouncilJob(CliJobManager):
         self.root.mkdir(parents=True,exist_ok=True)
         self.path=self.root/'native.json'
         self.state=read(self.path,{})
-        self.route_list=routes(self.kind,env)
+        self.relay=None
         self.binary,self.bin_path=executable(self.kind,env)
         if self.state:
             self.capture_token()
@@ -188,7 +194,8 @@ class CouncilJob(CliJobManager):
                 raise
             # Invalid migrated workspace/configuration must fail one advice
             # turn, not kill the helper engine or retry a paid request forever.
-            reason = ('Council launch setup failed (' + type(exc).__name__ +
+            reason = str(exc) if isinstance(exc, MissingProvider) else (
+                      self.store.capability.title() + ' launch setup failed (' + type(exc).__name__ +
                       '); ask the human operator to inspect private configuration.')
             self.stop()
             self.fail(reason)
@@ -210,26 +217,39 @@ class CouncilJob(CliJobManager):
         self.store.update_turn(self.key,self.turn['number'],status='running',started=self.state['started'])
         return True
 
+    def _relay_environment(self, session_id, env):
+        self._close_relay()
+        if not providers.path_for(self.store.run).is_file():
+            raise MissingProvider(self.kind)
+        pool = providers.for_worker(self.store.run, self.session['worker'], self.kind)
+        if not pool:
+            raise MissingProvider(self.kind)
+        # New turns start on primary. Preserve the two-attempt retry cadence.
+        index = ((self.state['attempts'] - 1) // 2) % len(pool)
+        self.state['route_index'] = index
+        self.persist()
+        self.relay = ProviderRelay(
+            self.store.run, self.session['worker'], self.kind, self.config, self.session['model'],
+            pool=pool, preferred=pool[index].name if index else None,
+            route_path=self.root/session_id/'provider-route.json', environment=self.env,
+        ).__enter__()
+        return self.relay.environment(env)
+
+    def _close_relay(self):
+        relay, self.relay = self.relay, None
+        if relay is not None:
+            relay.__exit__(None, None, None)
+
     def _build_cli_job_launch_spec(self,_,session_id,decision,claimed):
-        # Start every new turn on primary; failures rotate after two attempts.
-        # This prevents a successful backup becoming permanently sticky.
-        index=((self.state['attempts']-1)//2)%len(self.route_list)
-        route=self.route_list[index]
-        self.state['route_index']=index;self.persist()
         work=self.root/'workspace';work.mkdir(exist_ok=True)
         for part in ('.home','.codex','.claude','.cache','.tmp'):(self.root/part).mkdir(exist_ok=True)
         env={k:v for k,v in self.env.items() if k in {'PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS'}}
         env.update(HOME=str(self.root/'.home'),CODEX_HOME=str(self.root/'.codex'),CLAUDE_CONFIG_DIR=str(self.root/'.claude'),
             XDG_CONFIG_HOME=str(self.root/'.home/.config'),XDG_CACHE_HOME=str(self.root/'.cache'),TMPDIR=str(self.root/'.tmp'),
             PATH=self.bin_path,CUDA_VISIBLE_DEVICES='',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',PYTHONUNBUFFERED='1')
-        proxy=self.config.get('model_api_proxy')
-        if proxy and proxy!='direct':env.update(HTTP_PROXY=proxy,HTTPS_PROXY=proxy,http_proxy=proxy,https_proxy=proxy)
         env.update(NO_PROXY='localhost,127.0.0.1,::1',no_proxy='localhost,127.0.0.1,::1')
-        if self.kind=='codex':env.update(CODEX_API_KEY=route['api_key'],CODEX_BASE_URL=route['base_url'])
-        elif self.kind=='claude':env.update(ANTHROPIC_API_KEY=route['api_key'],ANTHROPIC_BASE_URL=route['base_url'])
-        else:
-            env.update(GEMINI_API_KEY=route['api_key'],GOOGLE_GEMINI_BASE_URL=route['base_url'])
-            prepare_profile(self.root,True,self.session['model'],self.config.get('gemini_context_tokens',500000),adviser=True)
+        if self.kind=='gemini':
+            prepare_profile(self.root,True,self.session['model'],self.config.get('gemini_context_tokens',300000),adviser=True)
         role=(ROOT/'prompts/council_adviser.md').read_text()
         roots=research_roots(self.store.run,self.config,self.session['worker'])
         research=roots[0]
@@ -252,6 +272,7 @@ class CouncilJob(CliJobManager):
             'features.unified_exec=false','features.multi_agent=false','agents.enabled=false','features.apps=false',
             'features.browser_use=false','features.computer_use=false',mcp,
             'web_search="disabled"','model_reasoning_effort='+json.dumps(reasoning_effort('codex',self.session['model'])))
+        env = self._relay_environment(session_id, env)
         return CliJobLaunchSpec(self.binary,str(self.root/session_id),self.kind,self.session['model'],str(work),str(work),prompt,env,
                                 network_access=False,codex_config_overrides=overrides)
 
@@ -266,6 +287,12 @@ class CouncilJob(CliJobManager):
 
     def complete(self):
         self.capture_token()
+        if self.relay is not None:
+            with self.relay.lock:
+                for index, provider in enumerate(self.relay.pool):
+                    if provider.name == self.relay.last_route:
+                        self.state['route_index'] = index
+                        break
         answer=assemble_responses(self.root/f'attempt-{number:06d}'/'transcript.jsonl'
                                   for number in range(self.state['answer_start'],self.state['launches']+1))
         self.store.update_turn(self.key,self.turn['number'],status='complete',answer=answer,finished=time.time(),
@@ -300,6 +327,12 @@ class CouncilJob(CliJobManager):
         self.fail('session_unavailable' if failure.category=='session_unavailable' else 'retry_limit_exhausted')
 
     def stop(self, *, cancelled=False):
+        try:
+            self._stop_native(cancelled)
+        finally:
+            self._close_relay()
+
+    def _stop_native(self, cancelled):
         for session in list(self.active_sessions.values()):
             self._abort_cli_job_process(session)
             self._close_cli_job_session_handles(session)

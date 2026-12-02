@@ -140,7 +140,7 @@ def test_deadline_clock_refreshes_after_waiting_for_writer(tmp_path):
     # Hold a writer slot while the fallback deadline expires.
     with box.transaction() as con:
         con.execute('UPDATE messages SET deadline=? WHERE id=?',(time.time()+.2,row['id']))
-        child.start(); assert started.wait(15); time.sleep(.4)
+        child.start(); assert started.wait(3); time.sleep(.4)
     child.join(10); assert child.exitcode==0
     assert output.get(timeout=1)=='already accepted'
     assert box.read('alice',row['id'])['outcome']=='autoaccepted'
@@ -194,7 +194,7 @@ def test_reflection_schedule_persistent_draw_and_completion(tmp_path):
 
 
 def test_unsupervised_defaults_have_no_mail_or_wait_and_unchanged_prompt(tmp_path):
-    args = parser().parse_args(['start','math_rlvr','--codex','1','--claude','0','--gemini','0'])
+    args = parser().parse_args(['start','math_rlvr','--codex','1','--claude','0'])
     assert args.supervisor is False
     config = build_config(args, {'category':'open_ended'})
     assert 'role' not in config and 'supervision_database' not in config
@@ -304,7 +304,7 @@ def test_invite_only_attachment_delivers_supervisor_codes_without_researcher_cha
     import main
     monkeypatch.setenv('RSTATION_AGENT_DATA', str(tmp_path))
     monkeypatch.setattr(common, 'problem_info', lambda *a: {'access_mode':'invite_only'})
-    args = parser().parse_args(['start', 'math_rlvr', '--name','research', '--codex','1', '--claude','0','--gemini','0'])
+    args = parser().parse_args(['start', 'math_rlvr', '--name','research', '--codex','1', '--claude','0'])
     config = build_config(args, {'category':'open_ended'})
     config['workers'][0]['invitation_code'] = 'researcher-only'
     run = tmp_path/'research'

@@ -3,8 +3,9 @@
 Only a running/explicitly launched run is enrolled. Explicit STOP exits
 are terminal. Paused workers, saved conversations and live experiments survive.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -16,16 +17,23 @@ import time
 
 from common import ROOT, alive, lock, pid_token, read, save
 import controller_upgrade
+import startup_environment
 from live_watchdog import descendants, group_has_work, process
 
 
 def code_revision():
     digest = hashlib.sha256()
-    for name in ('main.py', 'recovery.py', 'gemini_failover.py', 'gemini_compaction.py', 'gemini_stream.py', 'claude_compaction.py', 'worker_control.py', 'fresh_approval.py', 'provider_control.py', 'live_cli.py', 'messages.py', 'controller_guard.py', 'capabilities.py', 'coder.py', 'coder_service.py', 'coder_workspace.py', 'council.py', 'council_service.py', 'antigravity.py'):
+    for name in ('main.py', 'recovery.py', 'gemini_failover.py', 'gemini_compaction.py', 'gemini_stream.py', 'claude_compaction.py', 'worker_control.py', 'fresh_approval.py', 'providers.py', 'live_cli.py', 'messages.py', 'controller_guard.py', 'capabilities.py', 'coder.py', 'coder_service.py', 'coder_workspace.py', 'council.py', 'council_service.py', 'antigravity.py'):
         digest.update((ROOT/name).read_bytes())
-    digest.update((ROOT/'gemini_saved_approval.py').read_bytes())
     digest.update((ROOT/'gemini_outage.py').read_bytes())
+    digest.update((ROOT/'provider_relay.py').read_bytes())
+    digest.update((ROOT/'provider_editor.py').read_bytes())
+    digest.update((ROOT/'route_success.py').read_bytes())
+    digest.update((ROOT/'site_config.py').read_bytes())
     digest.update((ROOT/'controller_upgrade.py').read_bytes())
+    digest.update((ROOT/'startup_environment.py').read_bytes())
+    digest.update((ROOT/'gpu.py').read_bytes())
+    digest.update((ROOT/'common.py').read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -80,7 +88,19 @@ def stopped(pid, token):
     return False
 
 
-def reclaim_idle_clis(run, config, *, expected_process=None):
+def reclaim_idle_clis(run, config, *, expected_process=None, preserve_registered_jobs=False):
+    from gpu import idle_gpu_slots
+    try:
+        if preserve_registered_jobs:
+            return _reclaim_idle_clis(run, config, expected_process=expected_process,
+                                      preserve_registered_jobs=True)
+        with idle_gpu_slots(run, config) as idle:
+            return idle and _reclaim_idle_clis(run, config, expected_process=expected_process)
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return False
+
+
+def _reclaim_idle_clis(run, config, *, expected_process=None, preserve_registered_jobs=False):
     """Fence orphan CLIs together, and never signal a live research tool."""
     frozen = []
     try:
@@ -131,7 +151,9 @@ def reclaim_idle_clis(run, config, *, expected_process=None):
                 return False
             if pending_tools(run, worker, state):
                 return False
-        from gpu import stop_group
+        from gpu import live_registered_job, stop_group
+        if not preserve_registered_jobs and live_registered_job(run/worker['name'] for worker in config['workers']):
+            return False
         if expected_process is not None and (expected_process not in frozen or not alive(*expected_process)):
             return False
         for pid, token in frozen:
@@ -185,17 +207,21 @@ def controller_signals(pid, token):
 
 def reload_when_idle(run, ctl):
     """Replace old Python code without running its destructive shutdown path."""
+    from gpu import idle_gpu_slots
     pid, token = ctl.get('pid'), ctl.get('token')
     if not alive(pid, token):
         return False
     try:
-        with controller_signals(pid, token) as send:
+        config = read(run/'run.json')
+        with idle_gpu_slots(run, config) as idle, controller_signals(pid, token) as send:
+            if not idle:
+                return False
             send(signal.SIGSTOP)
             killed = False
             try:
                 if not stopped(pid, token) or (run/'STOP').exists():
                     return False
-                if not reclaim_idle_clis(run, read(run/'run.json', {})) or (run/'STOP').exists():
+                if not _reclaim_idle_clis(run, config) or (run/'STOP').exists():
                     return False
                 send(signal.SIGKILL)
                 killed = True
@@ -208,9 +234,10 @@ def reload_when_idle(run, ctl):
 
 
 class ControllerGuard:
-    def __init__(self, run, env, command=None):
+    def __init__(self, run, env=None, command=None):
         self.run = Path(run)
-        self.env = dict(env)
+        self.env = None if env is None else dict(env)
+        self.custom_command = command is not None
         self.command = command or [sys.executable, str(ROOT/'main.py'), '_controller', str(self.run), '--keep-experiments']
         self.child = None
         self.next_start = 0
@@ -236,6 +263,14 @@ class ControllerGuard:
             return 'deployment_review'
         if now >= self.next_reload_check:
             self.next_reload_check = now+30
+            if 'startup' in record:
+                try:
+                    if record['startup'][0] is None:
+                        startup_environment.check_protected_config(self.run, record['run'], record['startup'][1])
+                    else:
+                        startup_environment.protected_profile(self.run, record['run'], record['startup'])
+                except (OSError, startup_environment.EnvironmentError):
+                    return 'startup_environment_blocked'
             if reload_when_idle(self.run, source):
                 self.handoff = record['id']
                 return 'replacing'
@@ -294,8 +329,18 @@ class ControllerGuard:
                 return False
             self.failures += 1
             self.next_start = now+min(300, 5*2**min(self.failures-1, 6))
+            try:
+                if self.custom_command and self.env is not None:
+                    env = self.env
+                else:
+                    env = startup_environment.guardian_runtime(self.run, self.env)
+            except startup_environment.EnvironmentError as exc:
+                state.update(status='startup_environment_blocked', environment_status=exc.status,
+                             attempts=self.failures, next_start=self.next_start)
+                save(self.run/'guardian.json', state)
+                return True
             with (self.run/'controller.log').open('ab') as log:
-                self.child = subprocess.Popen(self.command, env=self.env, stdin=subprocess.DEVNULL,
+                self.child = subprocess.Popen(self.command, env=env, stdin=subprocess.DEVNULL,
                     stdout=log, stderr=log, start_new_session=True, close_fds=True)
             save(self.run/'controller-recovery.json', dict(at=now, status='awaiting_response',
                  previous_controller=ctl.get('pid'), previous_reason=ctl.get('reason'), pid=self.child.pid))
@@ -307,6 +352,7 @@ class ControllerGuard:
 def ensure_guardian(run, env):
     """Enrol only an already active run, without restarting any researcher."""
     run = Path(run).resolve()
+    startup_environment.require_runtime_account(run)
     with lock(run/'guardian-start.lock'):
         ctl = read(run/'controller.json', {})
         if (run/'STOP').exists() or not alive(ctl.get('pid'), ctl.get('token')):
@@ -329,16 +375,56 @@ def ensure_guardian(run, env):
         raise RuntimeError('Controller guardian startup timed out')
 
 
-def main():
+def claim_guardian_lock(run, takeover):
+    """Queue the new guardian for the same lock before retiring its incumbent."""
+    if takeover is None:
+        return lock(run/'guardian.lock', True)
+
+    pid, token, revision = takeover
+    handle = (run/'guardian.lock').open('a+')
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            guard = read(run/'guardian.json', {})
+            old_pid, old_token = guard.get('pid'), guard.get('token')
+            ctl = read(run/'controller.json', {})
+            if ((ctl.get('pid'), ctl.get('token'), ctl.get('code_revision')) != (pid, token, revision)
+                    or not alive(pid, token) or (run/'STOP').exists()
+                    or not controller_upgrade.has_startup_lock(pid, (run/'controller.lock').stat())):
+                raise ValueError('Verified bundle controller left the run.')
+            if not alive(old_pid, old_token):
+                raise ValueError('Guardian lock holder could not be identified.')
+            with controller_signals(old_pid, old_token) as send:
+                if not controller_upgrade.has_startup_lock(old_pid, os.fstat(handle.fileno())):
+                    raise ValueError('Guardian lock holder changed.')
+                send(signal.SIGTERM)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            while alive(old_pid, old_token):
+                time.sleep(.2)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
+
+
+def main(takeover=None, witness=None):
     run = Path(sys.argv[1]).resolve()
+    startup_environment.require_runtime_account(run)
     stopping = False
     def halt(*_):
         nonlocal stopping
         stopping = True
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, halt)
-    with lock(run/'guardian.lock', True):
+    if witness is not None:
+        os.set_inheritable(witness, False)
+    with ExitStack() as stack:
         service = ControllerGuard(run, os.environ)
+        if takeover is not None and service.revision != takeover[2]:
+            raise ValueError('Guardian revision differs from the verified controller.')
+        starting = stack.enter_context(lock(run/'guardian-start.lock')) if takeover is not None else None
+        stack.enter_context(claim_guardian_lock(run, takeover))
         try:
             while not stopping:
                 try:
@@ -347,6 +433,10 @@ def main():
                 except (OSError, ValueError) as exc:
                     # No exception text/locals: they can contain API credentials.
                     print('Guardian state unavailable: '+type(exc).__name__, flush=True)
+                if starting is not None:
+                    fcntl.flock(witness, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    starting.close()
+                    starting = None
                 time.sleep(2)
         finally:
             save(run/'guardian.json', dict(pid=None, token=None, status='stopped'))

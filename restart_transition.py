@@ -380,6 +380,7 @@ while pending:
 
     def stop_predecessor(self, record):
         verify_workspace(record)
+        self._check_successor_startup(record)
         from gpu import stop_group, reap_orphan_gpu_jobs
         work = Path(record['workspace']); run = Path(record['run'])
         pause = work / '.runtime/PAUSE'
@@ -491,20 +492,28 @@ while pending:
             path.write_text(text)
             os.chown(path, account.pw_uid, account.pw_gid)
 
+    def _check_successor_startup(self, record):
+        run = Path(record['successor_run'])
+        try:
+            command(as_user(record['unix_user']) + [sys.executable, str(ROOT / 'main.py'),
+                    '_controller', str(run), '--check-startup'], cwd=ROOT, env={}, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError('Successor startup profile unavailable or conflicting. Check it as the successor account.') from None
+
     def start(self, record):
         run = Path(record['successor_run'])
         info = read(run / 'controller.json', {})
         guard_path = run / 'replacement-controller.json'
         guard = read(guard_path, {})
-        env, _ = self._environment(record)
         if not alive(info.get('pid'), info.get('token')) and not alive(guard.get('pid'), guard.get('token')):
+            self._check_successor_startup(record)
             (run / 'STOP').unlink(missing_ok=True)
             with (run / 'controller.log').open('ab') as log:
                 # The unprivileged guardian reopens this log on recovery.
                 owner = run.stat()
                 os.fchown(log.fileno(), owner.st_uid, owner.st_gid)
                 process = subprocess.Popen(as_user(record['unix_user']) + [sys.executable,
-                    str(ROOT / 'main.py'), '_controller', str(run)], cwd=ROOT, env=env,
+                    str(ROOT / 'main.py'), '_controller', str(run)], cwd=ROOT, env={},
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
             save(guard_path, {'pid': process.pid, 'token': pid_token(process.pid)})
         until = time.monotonic() + 30

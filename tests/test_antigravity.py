@@ -47,6 +47,74 @@ def environment(tmp_path):
                 RSTATION_WORKER_GEMINI_BASE_URL='http://127.0.0.1:1')
 
 
+def test_legacy_gemini_wrapper_finishes_before_same_session_resume(tmp_path, detached_job):
+    import subprocess
+    from common import pid_token
+    from recovery import legacy_gemini_session
+
+    c = config(tmp_path)
+    worker = c['workers'][0]
+    worker['model'] = 'fixture-model'
+    name = worker['name']
+    saved_session = 'retained-gemini'
+    work = tmp_path / name
+    runtime = work / '.runtime'
+    launch = runtime / 'launch_000001'
+    launch.mkdir(parents=True)
+    save(tmp_path / 'run.json', c)
+    e = environment(tmp_path)
+    Path(e['ANTIGRAVITY_BIN_PATH']).write_text(f'''#!{sys.executable}
+import json, sys
+sid = sys.argv[sys.argv.index('--conversation') + 1]
+assert sid == {saved_session!r}
+assert sys.argv[sys.argv.index('--model') + 1] == 'gemini-api://fixture-model'
+print(json.dumps(dict(event='result', result=dict(
+    status='SUCCESS', conversation_id=sid, response='Resumed.'))))
+''')
+    tool, registration = detached_job(runtime)
+    before = registration.read_bytes()
+    with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                          start_new_session=True) as wrapper:
+        receipt = dict(pid=wrapper.pid, token=pid_token(wrapper.pid), backend='gemini',
+                       launch=launch.name, session=saved_session, started=time.time())
+        save(runtime / 'state.json', dict(wrapper_owned=True, status='running', token=saved_session,
+             pid=wrapper.pid, pid_token=receipt['token'], launches=1, resumes=1, spawn=1, next=0))
+        transcript = launch / 'transcript.jsonl'
+        transcript.write_text(json.dumps(dict(event='init', conversation_id=saved_session)) + '\n')
+        try:
+            save(launch / 'wrapper.json', {**receipt, 'session': 'foreign-session'})
+            assert legacy_gemini_session(tmp_path, worker) is None
+            save(launch / 'wrapper.json', receipt)
+            session = legacy_gemini_session(tmp_path, worker)
+            assert session is not None
+            manager = ResearchManager(tmp_path, c, e, adopted={name: session})
+            try:
+                manager.poll_cli_jobs()
+                assert not manager.launch_cli_job(name)
+                assert wrapper.poll() is None and tool.poll() is None
+                assert manager.states[name]['token'] == saved_session
+                with transcript.open('a') as stream:
+                    stream.write(json.dumps(dict(event='result', result=dict(
+                        status='SUCCESS', conversation_id=saved_session, response='Finished.'))) + '\n')
+                save(launch / 'wrapper.json', {**receipt, 'returncode': 0})
+                wrapper.terminate()
+                wrapper.wait(timeout=5)
+                drain(manager)
+                assert manager.states[name]['launches'] == 1
+                manager.states[name]['next'] = 0
+                assert manager.launch_cli_job(name)
+                drain(manager)
+                assert manager.states[name]['status'] == 'continuing'
+                assert manager.states[name]['token'] == saved_session
+                assert manager.states[name]['launches'] == 2
+                assert tool.poll() is None and registration.read_bytes() == before
+            finally:
+                manager.close()
+        finally:
+            if wrapper.poll() is None:
+                wrapper.terminate()
+
+
 def drain(m):
     end=time.monotonic()+5
     while m.active_sessions and time.monotonic()<end:m.poll_cli_jobs();time.sleep(.02)
@@ -62,12 +130,14 @@ def test_account_error_text_is_not_success_or_research_progress(tmp_path):
             {'step_update':{'step_type':'agent_response','step_index':4,'state':'DONE','text_delta':notice[7:]}},
             {'event':'result','result':{'status':'SUCCESS','response':notice}}]
     try:
-        m.states[name].update(last_response=1,last_response_excerpt='Research answer',route_index=0)
+        primary, backup = m.provider_pool(name)
+        m.states[name].update(last_response=1,last_response_excerpt='Research answer',launch_route_id=primary.name)
         for event in events:m._record_gemini_event(name,event,100)
         assert not completed_turn(events)
         assert m.states[name]['last_response']==1
         assert m.states[name]['last_response_excerpt']=='Research answer'
-        assert m.states[name]['gemini_recovery_route']==1
+        assert m.states[name]['gemini_recovery_route']==primary.name
+        assert backup.name != primary.name
         assert completed_turn([{'event':'result','result':{'status':'SUCCESS','response':'The calibration result is ready.'}}])
     finally:m.close()
 
@@ -148,16 +218,14 @@ def test_invalid_gemini_route_defers_claim_and_uses_repaired_snapshot(tmp_path, 
     manager = ResearchManager(tmp_path, config_data, env)
     monkeypatch.setattr(gemini_failover, 'ROOT', tmp_path)
     runtime = tmp_path / name / '.runtime'
-    added = {'base_url': 'https://added.invalid', 'api_key': 'added-fixture-key'}
-    added_key = gemini_failover.key_id(added)
-    enabled = [gemini_failover.key_id(manager.provider_pool(name)[0]), added_key]
-    policy_path = tmp_path / 'gemini-routing.json'
-    policy = {'enabled': enabled, 'include_installation_profile': False}
-    save(policy_path, policy)
-    (tmp_path / '.env').write_text(
-        f"RSTATION_WORKER_GEMINI_BASE_URL={added['base_url']}\n"
-        f"RSTATION_WORKER_GEMINI_API_KEY={added['api_key']}\n"
-    )
+    from providers import path_for
+    added_key = 'added'
+    enabled = ['primary', added_key]
+    policy_path = tmp_path / 'providers.env'
+    policy = 'GEMINI_PROVIDERS=primary,added\n'
+    policy_path.write_text(policy)
+    source = path_for(tmp_path)
+    original = source.read_text()
     state = manager.states[name]
     state.update(token=sid, status='retrying', spawn=1, resumes=3, launches=7,
                  route_count=4, retry_total=2,
@@ -181,7 +249,8 @@ def test_invalid_gemini_route_defers_claim_and_uses_repaired_snapshot(tmp_path, 
             assert not manager.launch_cli_job(name)
             assert len(log_path.read_text().splitlines()) == 2
 
-        save(policy_path, {**policy, 'include_installation_profile': True})
+        source.write_text(original + 'GEMINI_added_BASE_URL=https://added.invalid\n'
+                          'GEMINI_added_API_KEY=added-fixture-key\n')
         # Change policy immediately after the claim. The spec must still use
         # the same eligible routes that were used to validate this claim.
         persist = manager.persist
@@ -189,7 +258,7 @@ def test_invalid_gemini_route_defers_claim_and_uses_repaired_snapshot(tmp_path, 
         def change_policy_after_claim(worker):
             persist(worker)
             if manager.states[worker]['status'] == 'starting':
-                save(policy_path, policy)
+                source.write_text(original)
 
         monkeypatch.setattr(manager, 'persist', change_policy_after_claim)
         (tmp_path / name / 'count').write_text('1')
@@ -200,15 +269,16 @@ def test_invalid_gemini_route_defers_claim_and_uses_repaired_snapshot(tmp_path, 
         assert manager._endpoint_resume_counts[name] == 5
         assert claimed['gemini_rotation']['key'] == added_key
         assert claimed['gemini_rotation']['enabled'] == enabled
-        assert read(policy_path) == policy
+        assert policy_path.read_text() == policy
+        assert source.read_text() == original
         drain(manager)
         args = read(tmp_path / name / 'args2.json')
         assert args[args.index('--conversation') + 1] == sid
         assert manager.states[name]['token'] == sid
         assert (tmp_path / name / 'count').read_text() == '2'
         logs = log_path.read_text()
-        assert logs.count('Gemini launch deferred.') == 2
-        for private_value in (added['api_key'], added['base_url'], env['RSTATION_WORKER_GEMINI_API_KEY']):
+        assert logs.count('Launch deferred.') == 2
+        for private_value in ('added-fixture-key', 'https://added.invalid', env['RSTATION_WORKER_GEMINI_API_KEY']):
             assert private_value not in logs
             assert private_value not in (runtime / 'state.json').read_text()
     finally:
@@ -240,7 +310,7 @@ def test_gemini_route_preflight_respects_existing_launch_gates(tmp_path, monkeyp
     def unexpected_route_lookup(*args):
         pytest.fail('Ineligible workers must not resolve routes for a launch.')
 
-    monkeypatch.setattr(gemini_failover, 'eligible', unexpected_route_lookup)
+    monkeypatch.setattr(manager, 'provider_pool', unexpected_route_lookup)
     try:
         assert not manager.launch_cli_job(name)
         assert manager.states[name] == read(tmp_path / name / '.runtime/state.json') == snapshot
@@ -276,9 +346,8 @@ def test_dedicated_routes_rotate_without_station_fallback(tmp_path):
         for count in [0,1,2,3,4]:
             # Exercise both explicit controller selections; endpoint retry budget
             # changes alone cannot move a healthy conversation to another route.
-            from gemini_failover import key_id
             expected = count // 2 % 2
-            m.states['gemini_1'].setdefault('gemini_rotation', {})['next_key'] = key_id(m.provider_pool('gemini_1')[expected])
+            m.states['gemini_1'].update(route_current=m.provider_pool('gemini_1')[expected].name, route_failed_at=time.time())
             d=CliJobLaunchDecision('resume',1,count,'saved',count)
             spec=m._build_cli_job_launch_spec('gemini_1','launch_test',d,m.states['gemini_1'])
             assert spec.env['GEMINI_API_KEY']==('gemini-test-key' if count//2%2==0 else 'backup')
@@ -366,7 +435,7 @@ def test_native_context_refresh_rejects_output_reserve_without_changing_profile(
 
 
 def test_gemini_has_no_delegation_mode(tmp_path):
-    a=parser().parse_args(['start','p','--gemini','1','--subagents','1'])
+    a=parser().parse_args(['start','p','--codex','0','--claude','0','--gemini','1','--subagents','1'])
     with pytest.raises(ValueError,match='without subagents'):build_config(a,{'category':'open_ended'})
 
 
@@ -471,8 +540,9 @@ def test_direct_model_bypasses_router_with_platform_proxy(tmp_path,model_proxy):
 
 
 @pytest.mark.parametrize('live_input',[False,True])
-def test_stalled_gemini_retries_once_on_same_route_and_resumes_same_conversation(tmp_path,monkeypatch,live_input):
+def test_stalled_gemini_retries_once_on_same_route_and_resumes_same_conversation(tmp_path,live_input):
     c=config(tmp_path);c.update(idle_seconds=1,live_input=live_input)
+    c['workers'][0]['model']='fixture-model'
     e=environment(tmp_path)
     e.update(RSTATION_WORKER_GEMINI_BACKUP_API_KEY='backup',
              RSTATION_WORKER_GEMINI_BACKUP_BASE_URL='http://127.0.0.1:2')
@@ -493,12 +563,11 @@ print(json.dumps({'event':'result','result':{'conversation_id':'retained-gemini'
     save(tmp_path/'run.json',c);prepare_workspaces(tmp_path,c)
     work=tmp_path/'gemini_1';(work/'research.txt').write_text('preserved')
     m=ResearchManager(tmp_path,c,e)
-    monkeypatch.setattr(m,'_probe_primary',lambda worker:False)
     try:
         assert m.launch_cli_job('gemini_1');drain(m)
         assert m.states['gemini_1']['status']=='retrying'
         assert m.states['gemini_1']['token']=='retained-gemini'
-        assert m.states['gemini_1']['gemini_recovery_route']==1
+        assert m.states['gemini_1']['gemini_recovery_route']=='primary'
         m.states['gemini_1']['next']=0
         assert m.launch_cli_job('gemini_1');drain(m)
         args=read(work/'args2.json')
@@ -556,6 +625,7 @@ def test_gemini_idle_check_distinguishes_pending_tool_from_detached_job(tmp_path
 def test_gemini_retry_chatter_recovers_only_without_live_work(tmp_path,protection,monkeypatch,detached_job):
     import controller_guard
     c=config(tmp_path);c['idle_seconds']=30
+    c['workers'][0]['model']='fixture-model'
     save(tmp_path/'run.json',c);prepare_workspaces(tmp_path,c)
     e=environment(tmp_path)
     native_child = controller_guard.native_child
@@ -602,12 +672,12 @@ while True:
             drain(m)
             assert m.states[name]['status']=='retrying'
             assert m.states[name]['token']=='retry-gemini'
-            assert m.states[name]['gemini_recovery_route']==1
+            assert m.states[name]['gemini_recovery_route']=='primary'
             # Bypass backoff only in this fixture; verify next real launch
             # retries this provider once without replacing the conversation.
             m.states[name]['next']=0
             assert m.launch_cli_job(name)
-            assert m.states[name]['route_index']==0
+            assert m.states[name]['launch_route_id']=='primary'
             assert m.states[name]['token']=='retry-gemini'
             assert m.states[name]['api_retries']==0
             if protection=='gpu':
@@ -752,19 +822,25 @@ def test_model_host_proxy_rejects_invalid_config(tmp_path,mapping):
     finally:m.close()
 
 
-def test_primary_probe_uses_current_host_proxy_map(tmp_path):
+def test_primary_probe_uses_current_host_proxy_map(tmp_path, monkeypatch):
+    from proxy import Router
+
     c=config(tmp_path);e=environment(tmp_path)
     e['RSTATION_WORKER_GEMINI_BASE_URL']='https://blocked.example'
-    Path(e['ANTIGRAVITY_BIN_PATH']).write_text('#!'+sys.executable+'\n'+'''
-import json,os
-assert 'HTTPS_PROXY' in os.environ
-assert 'blocked.example' not in os.environ['NO_PROXY'].split(',')
-print(json.dumps({'event':'result','result':{'status':'SUCCESS','response':'Hello'}}),flush=True)
-''')
+    # The launch reads the current map. Probing a provider at startup was retired.
+    monkeypatch.setattr(Router, '__enter__', lambda self: self)
+    monkeypatch.setattr(Router, '__exit__', lambda *args: None)
+    monkeypatch.setattr(Router, 'url', 'http://127.0.0.1:49153', raising=False)
     m=ResearchManager(tmp_path,c,e)
     try:
-        save(tmp_path/'run.json',{**c,'model_api_host_proxies':{'blocked.example':'http://127.0.0.1:49152'}})
-        assert m._probe_primary(m.worker('gemini_1'))
+        proxy='http://127.0.0.1:49152'
+        save(tmp_path/'run.json',{**c,'model_api_host_proxies':{'blocked.example':proxy}})
+        name='gemini_1'
+        decision=CliJobLaunchDecision('fresh',1,0,None)
+        spec=m._build_cli_job_launch_spec(name,'launch_000001',decision,m.states[name])
+        assert spec.env['HTTPS_PROXY']==m.routers[name].url
+        assert 'blocked.example' not in spec.env['NO_PROXY'].split(',')
+        assert m.routers[name].upstream('blocked.example')==proxy
         assert not m.active_sessions
     finally:m.close()
 

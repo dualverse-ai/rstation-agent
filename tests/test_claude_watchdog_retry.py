@@ -24,8 +24,8 @@ def worker(tmp_path, monkeypatch, request):
     config['live_input'] = True
     config['idle_seconds'] = getattr(request, 'param', .2)
     save(tmp_path / 'run.json', config)
-    queue_request(tmp_path, NAME, expected_revision=0, model='fixture-model',
-                  provider_route=2, change_route=True, environment=env)
+    (tmp_path / 'providers.env').write_text('CLAUDE_PROVIDERS=backup\n')
+    queue_request(tmp_path, NAME, expected_revision=0, model='fixture-model', environment=env)
     process_requests(manager)
     wrapper = tmp_path / 'fast_watchdog.py'
     wrapper.write_text(
