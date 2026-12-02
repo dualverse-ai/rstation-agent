@@ -131,9 +131,10 @@ def test_http_snapshot_shares_cold_and_warm_builds_and_refreshes_health(tmp_path
  monkeypatch.setattr(f,'time',clock)
  store=Store(tmp_path/'db')
  sampled_at=now-299
+ route=dict(id='fixture-route',name='Fixture route',family='gemini',enabled=True)
  store.record({'host':'test-host-4','sampled_at':sampled_at,'workers':[
-     row(sampled_at=sampled_at,last_response=now-320),
-     row(id='two',sampled_at=sampled_at,last_response=now-f.ATTENTION_SECONDS+1)]})
+     row(sampled_at=sampled_at,started_at=now-700,last_response=now-599,provider_key_id=route['id']),
+     row(id='two',sampled_at=sampled_at,last_response=now-f.ATTENTION_SECONDS+1)],'provider_keys':[route]})
  build_started=threading.Event()
  release_build=threading.Event()
  builds=[]
@@ -177,13 +178,75 @@ def test_http_snapshot_shares_cold_and_warm_builds_and_refreshes_health(tmp_path
    assert snapshot['gpu_pool_url']==gpu_url
    assert not snapshot['hosts'][0]['stale'] and snapshot['counts']['working']==1
    assert snapshot['need_attention']==0
+   outcome=snapshot['provider_keys'][0]['latest_outcome']
+   assert outcome==dict(at=now-599,expires_at=now+1,status='working')
+   assert snapshot['now']<=outcome['expires_at']
    now+=f.SNAPSHOT_CACHE_SECONDS+1
    refreshed=json.loads(get('/api/snapshot'))
    assert len(builds)==2 and refreshed['now']==now
    assert refreshed['hosts'][0]['stale'] and refreshed['counts']['working']==0
    assert refreshed['need_attention']==1
+   assert refreshed['provider_keys'][0]['latest_outcome']==outcome
+   assert refreshed['now']>outcome['expires_at']
  finally:
   server.shutdown();server.server_close();thread.join()
+
+
+@pytest.fixture
+def snapshot_poll(tmp_path,monkeypatch):
+ import fleet_dashboard as f
+ monkeypatch.setattr(f,'time',SimpleNamespace(time=lambda:20000,monotonic=lambda:100))
+ store=Store(tmp_path/'db')
+ with ThreadingHTTPServer(('127.0.0.1',0),handler(store)) as server:
+  thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01})
+  thread.start()
+  def get():
+   with urllib.request.urlopen(f'http://127.0.0.1:{server.server_port}/api/snapshot',timeout=10) as response:
+    return json.load(response)
+  try:yield store,get
+  finally:server.shutdown();thread.join()
+
+
+def test_snapshot_cache_invalidates_after_record_profile_and_failed(snapshot_poll):
+ store,get=snapshot_poll
+ assert get()['workers']==[]
+ store.record({'host':'test-host-4','sampled_at':20000,'workers':[row(handle='fixture-user')]})
+ recorded=get()
+ assert recorded['workers'][0]['handle']=='fixture-user'
+ assert recorded['workers'][0]['papers_total'] is None
+ store.profile('fixture-user',{'papers_total':2})
+ profiled=get()
+ assert profiled['workers'][0]['papers_total']==2
+ assert profiled['hosts'][0]['error'] is None
+ store.failed('test-host-4')
+ assert get()['hosts'][0]['error']=='collection_failed'
+
+
+def test_snapshot_cache_cannot_reuse_a_build_racing_a_write(snapshot_poll,monkeypatch):
+ import fleet_dashboard as f
+ store,get=snapshot_poll
+ host='test-host-4'
+ store.record({'host':host,'sampled_at':20000,'workers':[row()]})
+ serializing=threading.Event()
+ release=threading.Event()
+ def dumps(value):
+  if 'counts' in value and not serializing.is_set():
+   serializing.set()
+   assert release.wait(10)
+  return json.dumps(value)
+ monkeypatch.setattr(f,'json',SimpleNamespace(dumps=dumps,loads=json.loads))
+ with ThreadPoolExecutor(max_workers=3) as pool:
+  first=pool.submit(get)
+  try:
+   assert serializing.wait(5)
+   # Commit while the handler still holds its snapshot build lock.
+   pool.submit(store.failed,host).result(5)
+   second=pool.submit(get)
+  finally:
+   release.set()
+  first.result(5)
+  assert second.result(5)['hosts'][0]['error']=='collection_failed'
+ assert get()['hosts'][0]['error']=='collection_failed'
 
 
 def test_snapshot_history_hour_and_daily_interval_boundaries(tmp_path):

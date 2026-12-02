@@ -349,6 +349,7 @@ def gemini_inventory_order(inventory):
 class Store:
  def __init__(self,path):
   self.path=Path(path);self.path.parent.mkdir(parents=True,exist_ok=True)
+  self.snapshot_generation=object()
   with self.connect() as con:
    con.executescript('''PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS samples(worker TEXT,at REAL,health TEXT,response REAL,tool REAL,gpus INTEGER,PRIMARY KEY(worker,at));
@@ -364,10 +365,12 @@ CREATE INDEX IF NOT EXISTS key_attempts_at ON key_attempts(at);
 CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
 ''')
  @contextmanager
- def connect(self):
+ def connect(self,*,write=False):
   con=sqlite3.connect(self.path,timeout=10)
   try:
    with con:yield con
+   # Publish a unique generation after commit, independently of the HTTP build lock.
+   if write:self.snapshot_generation=object()
   finally:con.close()
  def record_inventory(self,con,snapshot):
   host,now=snapshot['host'],snapshot['sampled_at']
@@ -412,7 +415,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
 
  def record(self,snapshot):
   now=snapshot['sampled_at']
-  with self.connect() as con:
+  with self.connect(write=True) as con:
    host_before=con.execute('SELECT at,error FROM hosts WHERE host=?',(snapshot['host'],)).fetchone()
    con.execute('INSERT OR REPLACE INTO hosts VALUES(?,?,?)',(snapshot['host'],now,';'.join(snapshot.get('errors',[])) or None))
    observed_rows=[]
@@ -470,9 +473,9 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    attempts.setdefault(ident,[]).append((ident,family,model,worker,item))
   return attempts
  def failed(self,host):
-  with self.connect() as con:con.execute('INSERT INTO hosts VALUES(?,?,?) ON CONFLICT(host) DO UPDATE SET error=excluded.error',(host,0,'collection_failed'))
+  with self.connect(write=True) as con:con.execute('INSERT INTO hosts VALUES(?,?,?) ON CONFLICT(host) DO UPDATE SET error=excluded.error',(host,0,'collection_failed'))
  def profile(self,handle,data):
-  with self.connect() as con:con.execute('INSERT OR REPLACE INTO profiles VALUES(?,?,?)',(handle,time.time(),json.dumps(data)))
+  with self.connect(write=True) as con:con.execute('INSERT OR REPLACE INTO profiles VALUES(?,?,?)',(handle,time.time(),json.dumps(data)))
  def profile_handles(self):
   now=time.time()
   with self.connect() as con:
@@ -713,15 +716,20 @@ def handler(store,gpu_pool_url=None,provider_editor=None):
  editor_route='/api/providers'
  snapshot_lock=threading.Lock()
  snapshot_body=None
+ snapshot_generation=None
  snapshot_expires=0
 
  def get_snapshot_body():
-  nonlocal snapshot_body,snapshot_expires
+  nonlocal snapshot_body,snapshot_generation,snapshot_expires
   with snapshot_lock:
-   if snapshot_body is None or time.monotonic()>=snapshot_expires:
+   generation=store.snapshot_generation
+   if snapshot_generation is not generation or time.monotonic()>=snapshot_expires:
     snapshot=store.view()
     if gpu_pool_url:snapshot['gpu_pool_url']=gpu_pool_url
     snapshot_body=json.dumps(snapshot).encode()
+    # Tag the body with the generation read before the build. A concurrent
+    # commit makes this body ineligible for reuse by the next request.
+    snapshot_generation=generation
     # Freshness changes with the clock, including when collection is idle.
     snapshot_expires=time.monotonic()+SNAPSHOT_CACHE_SECONDS
    return snapshot_body
