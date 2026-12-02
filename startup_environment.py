@@ -81,8 +81,7 @@ def startup_settings(values):
         if key in SETTINGS or key.startswith(OPERATIONAL_PREFIXES)
         and not any(token in key.upper() for token in ('TOKEN', 'SECRET', 'PASSWORD', 'API_KEY', 'ACCESS_KEY'))
     }
-    # Legacy link/import paths are valid for an ordinary same-UID runtime.
-    # Retain bootstrap overrides as a protected-handoff incompatibility.
+    # Preserve legacy same-UID settings so protected startup can validate them.
     selected.update({key: value for key, value in values.items()
                      if bootstrap_override(key) and not key.startswith('BASH_FUNC_')
                      and not any(token in key.upper() for token in ('TOKEN', 'SECRET', 'PASSWORD', 'API_KEY', 'ACCESS_KEY'))})
@@ -106,6 +105,11 @@ def from_shell(values):
 
 def bootstrap_override(key):
     return key.upper().startswith(LOADER_PREFIXES) or key.upper() in LOADER_NAMES
+
+
+def retained_bootstrap_override(key):
+    # Protected handoff reads this value after exec under the run account.
+    return key != 'LD_LIBRARY_PATH' and bootstrap_override(key)
 
 
 def _path(path):
@@ -233,7 +237,7 @@ def load(run, *, uid=None, expected=None, expected_run=None, protected=False):
         if expected_run is not None and identity != expected_run:
             raise EnvironmentError('stale')
         values, info = _load(fd, identity, uid, expected)
-        if protected and any(map(bootstrap_override, values)):
+        if protected and any(map(retained_bootstrap_override, values)):
             raise EnvironmentError('loader_override', info)
     return values, _stamp(info)
 
@@ -251,7 +255,7 @@ def check_protected_config(run, identity, expected):
 
 
 def protected_profile(run, identity, expected=None, *, explicit=None):
-    """Validate a protected handoff's environment and read the exact run configuration."""
+    """Validate the run and profile from an already-started, account-owned interpreter."""
     uid = os.geteuid()
     with _directory(run, uid, private=explicit is None) as (fd, actual):
         if actual != identity or os.fstat(fd).st_uid != uid:
@@ -261,7 +265,8 @@ def protected_profile(run, identity, expected=None, *, explicit=None):
             env_stamp = _stamp(env_info)
         else:
             values, env_stamp = explicit, None
-        if any(map(bootstrap_override, values)):
+        blocked = retained_bootstrap_override if explicit is None else bootstrap_override
+        if any(map(blocked, values)):
             raise EnvironmentError('loader_override')
         config, config_info = _protected_config(fd, uid, expected[1] if expected else None)
         # Providers come from providers.env at each launch; only check the CLIs exist.
@@ -288,7 +293,7 @@ def check(run, *, protected=False):
     try:
         with _directory(run, uid, private=True) as (fd, identity):
             values, info = _load(fd, identity, uid)
-        status = 'loader_override' if protected and any(map(bootstrap_override, values)) else 'ready'
+        status = 'loader_override' if protected and any(map(retained_bootstrap_override, values)) else 'ready'
     except EnvironmentError as exc:
         status, info = exc.status, exc.info
     except OSError:

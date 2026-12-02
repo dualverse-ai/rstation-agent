@@ -44,6 +44,33 @@ def live_registered_job(workers):
     return any(alive(job.get("helper_pid"), job.get("helper_token"))
                for work in workers for job in registered_jobs(work))
 
+def live_gpu_helper(work):
+    """A helper can be waiting before it has a reservation or a job record."""
+    from live_watchdog import process
+
+    owner = work.stat().st_uid
+    run_dir = work.parent.resolve()
+    for directory in Path('/proc').iterdir():
+        if not directory.name.isdecimal():
+            continue
+        try:
+            if directory.stat().st_uid != owner:
+                continue
+            entry = process(int(directory.name))
+            args = entry['args']
+            if (entry['state'] in {'Z', 'X'} or len(args) < 5
+                    or Path(args[1]).name != 'main.py' or args[2] != '_gpu'
+                    or args[4] != work.name):
+                continue
+            run = Path(args[3])
+            if not run.is_absolute():
+                run = directory.joinpath('cwd').resolve(strict=True) / run
+            if run.resolve() == run_dir and alive(entry['pid'], entry['start']):
+                return True
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return False
+
 @contextlib.contextmanager
 def idle_gpu_slots(run, config):
     """Exclude GPU starts across a controller replacement without signaling jobs."""

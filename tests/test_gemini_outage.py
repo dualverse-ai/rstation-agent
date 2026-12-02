@@ -1,5 +1,8 @@
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
+import time
 
 import pytest
 
@@ -43,6 +46,61 @@ def result(error, **fields):
 
 def journal(session, *events):
     session.transcript_path.write_text(''.join(json.dumps(event) + '\n' for event in events))
+
+
+@pytest.mark.parametrize('work', ['dead-launch', 'detached-group', 'queued-helper'])
+def test_same_session_outage_retry_requires_absent_processes(worker, work):
+    from common import ROOT, lock
+    from gpu import registered_jobs
+
+    manager, state, session = worker
+    folder = session.transcript_path.parent.parent
+    state.update(status='blocked', blocked_reason='gemini_unclassified_failure')
+    state.pop('gemini_rotation')
+    manager.pending_tools['w'] = {1}
+    journal(session, result(UNAVAILABLE))
+    child = None
+    occupied = None
+    try:
+        if work == 'detached-group':
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                     start_new_session=True)
+            state['last_process_group'] = child.pid
+        elif work == 'queued-helper':
+            ledger = manager.run / 'gpu.json'
+            save(manager.run / 'run.json', dict(name='fixture', workers=[dict(name='w', gpus=[0])],
+                 gpu_per_agent=1, gpu_coord_file=str(ledger), gpu_job_seconds=30))
+            occupied = lock(folder / 'gpu-slot-0.lock')
+            output = manager.run / 'gpu.log'
+            with output.open('w') as log:
+                child = subprocess.Popen([sys.executable, str(ROOT / 'main.py'), '_gpu', str(manager.run),
+                                          'w', '--', sys.executable, '-c', 'raise SystemExit(1)'],
+                                         stdout=log, start_new_session=True)
+            deadline = time.monotonic() + 5
+            while 'Waiting for a shared GPU' not in output.read_text():
+                assert child.poll() is None and time.monotonic() < deadline
+                time.sleep(.02)
+            assert child.poll() is None
+            assert not list(registered_jobs(folder.parent))
+            assert not read(ledger, {}).get('allocations')
+        if child is not None:
+            assert not failover.outage_idle(manager, 'w', state, same_session_retry=True)
+            assert manager.pending_tools['w'] == {1}
+            assert child.poll() is None
+            child.terminate()
+            child.wait(timeout=5)
+        assert failover.outage_idle(manager, 'w', state, same_session_retry=True)
+        assert 'w' not in manager.pending_tools
+        assert failover.schedule(manager, 'w', session, SimpleNamespace(category='infra_transient'),
+                                 rearm_outage=True)
+        assert state['status'] == 'retrying'
+        assert state['token'] == 'saved'
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+        if occupied is not None:
+            occupied.close()
 
 
 @pytest.mark.parametrize(('diagnostic', 'rotate'), [

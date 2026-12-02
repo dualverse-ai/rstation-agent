@@ -9,6 +9,7 @@ from pathlib import Path
 import pwd
 import re
 import select
+import signal
 import stat
 import subprocess
 import tempfile
@@ -16,6 +17,8 @@ import threading
 import time
 import uuid
 
+
+REPLACEMENT_TIMEOUT = 110
 
 STORE = os.environ.get('RSTATION_UPGRADE_STORE')
 OWNER = 0
@@ -561,6 +564,8 @@ environment_stamp, config_stamp, device, inode = sys.argv[1:5]
 del sys.argv[1:5]
 run = sys.argv[2]
 values, _ = retained.protected_profile(run, [run, int(device), int(inode)], [environment_stamp, config_stamp])
+# The interpreter has already started with a clean environment under the
+# runtime account. The retained library search path is for worker child execs.
 os.environ.update(values)
 """
 
@@ -671,12 +676,90 @@ def transfer_guardian(command, env, credentials, run, controller, revision):
                                 lambda: has_startup_lock(guardian.pid, info) and live(controller))
 
 
+ADOPTION_PROBE = """
+import os
+from common import read
+from live_adoption import discover, independent_transport
+run = Path(sys.argv[1])
+source, uid = map(int, sys.argv[2:4])
+if os.geteuid() != uid or (run/'STOP').exists():
+    sys.exit(2)
+sessions = discover(run, read(run/'run.json'), parent=source)
+sys.exit(0 if sessions and all(independent_transport(s) for s in sessions.values()) else 2)
+"""
+
+
+@contextmanager
+def fence_for_adoption(run, source, uid, source_lock, validate):
+    from common import read
+    from controller_guard import controller_signals, stopped
+
+    entry = read(run/'guardian.json', {})
+    guardian = process_identity(entry.get('pid'), entry.get('token'), source['boot'])
+    guard_lock = (run/'guardian.lock').lstat()
+    if source_uid(guardian) != uid or not has_startup_lock(guardian['pid'], guard_lock):
+        raise ValueError('Could not verify guardian ownership.')
+    with ExitStack() as stack:
+        signals = []
+        for owner in (guardian, source):
+            pid, token = owner['pid'], owner['token']
+            send = stack.enter_context(controller_signals(pid, token))
+            if stopped(pid, token, timeout=0):
+                raise ValueError('Existing owner is already stopped.')
+            send(signal.SIGSTOP)
+            stack.callback(resume_adoption_owner, owner, send)
+            if not stopped(pid, token):
+                raise ValueError('Could not fence existing owner.')
+            signals.append(send)
+        if (not same_controller_lock(run, source_lock)
+                or not has_startup_lock(source['pid'], source_lock)
+                or not has_startup_lock(guardian['pid'], guard_lock)):
+            raise ValueError('Controller or guardian lock changed.')
+        validate()
+        yield signals[1], signals[0], guardian
+
+
+def resume_adoption_owner(owner, send):
+    if live(owner):
+        try:
+            send(signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+
+
+def start_adoption_guardian(command, env, credentials, run, previous):
+    from common import read
+    deadline = time.monotonic() + 15
+    while live(previous):
+        if time.monotonic() >= deadline:
+            raise ValueError('Previous guardian did not exit.')
+        time.sleep(.05)
+    with startup_child(command, checkpoint=True, env=env, cwd='/', start_new_session=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       **credentials) as (child, fail):
+        def verified():
+            receipt = read(run/'guardian.json', {})
+            return (receipt.get('pid') == child.pid
+                    and has_startup_lock(child.pid, (run/'guardian.lock').stat()))
+        try:
+            wait_for_checkpoint(child, fail, 'Adoption guardian', 15, verified)
+        except (OSError, ValueError):
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            raise
+
+
 def handoff(args):
     if os.geteuid() != OWNER:
         raise ValueError('Controller upgrade issuance requires root.')
     bundle, python = probe(args.bundle)
     environment = getattr(args, 'environment', None)
+    adoption = getattr(args, 'adopt_live', False)
     expected = ['gpu.py']
+    if adoption:
+        expected += ['live_adoption.py', 'checkpoint_retirement.py',
+                     'worker_control.py', 'recovery.py', 'provider_relay.py']
     if environment is None or (bundle/'startup_environment.py').is_file():
         expected += ['startup_environment.py', 'providers.py', 'common.py']
     args.release = verified_manifest(bundle, args.manifest, expected=expected)
@@ -728,9 +811,38 @@ def handoff(args):
         env['RSTATION_UPGRADE_STORE'] = str(STORE)
     deadline = time.monotonic() + args.wait
     with ExitStack() as stack:
-        stack.enter_context(gpu_fence(bundle, python, run, credentials, deadline))
+        if adoption:
+            def validate():
+                probe = subprocess.run(
+                    [str(python), '-I', '-S', '-B', '-c', BOOTSTRAP + ADOPTION_PROBE,
+                     str(bundle), str(run), str(source['pid']), str(uid)], env={}, cwd='/',
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=20, **credentials)
+                if probe.returncode or source_uid(source) != uid:
+                    raise ValueError('Could not verify live wrappers and independent transport.')
+
+            validate()
+            signal_source, signal_guard, guardian = stack.enter_context(
+                fence_for_adoption(run, source, uid, source_lock, validate))
+        else:
+            stack.enter_context(gpu_fence(bundle, python, run, credentials, deadline))
         record = issue(args, expected_run=run_id, expected_uid=uid, source_lock=source_lock, startup=startup)
         print(json.dumps(record), flush=True)
+        if adoption:
+            from common import save
+            info = run.stat()
+            save(run/'live-adoption.json', {'request': record['id']}, owner=(info.st_uid, info.st_gid))
+            if (run/'STOP').exists():
+                raise ValueError('Run stopped before adoption.')
+            signal_guard(signal.SIGKILL)
+            entry = ('import runpy; sys.argv.pop(1); '
+                     'runpy.run_module("controller_guard", run_name="__main__")')
+            guard_command = [str(python), '-I', '-S', '-B', '-c', BOOTSTRAP + startup_code + entry,
+                             str(bundle), *inputs, '_guardian', str(run)]
+            start_adoption_guardian(guard_command, env, credentials, run, guardian)
+            if (run/'STOP').exists():
+                raise ValueError('Run stopped before releasing the source controller.')
+            signal_source(signal.SIGKILL)
         while live(record['source']):
             if (run/'STOP').exists() or time.monotonic() >= deadline:
                 raise ValueError('Handoff ended before source exit.')
@@ -757,6 +869,8 @@ def handoff(args):
                         + 'import runpy; runpy.run_module("main", run_name="__main__")',
                         str(bundle), *inputs, '_controller', str(run), '--keep-experiments',
                         '--upgrade-witness-fd', str(child_witness.fileno()), '--upgrade-revision', args.revision]
+                    if adoption:
+                        command.append('--adopt-live')
                     child, fail = startup_scope.enter_context(startup_child(command, checkpoint=True,
                         cancel_witness=witness, env=env, cwd='/', start_new_session=True,
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -781,13 +895,14 @@ def handoff(args):
             fail('Replacement controller', status)
         start.close()
         info = os.fstat(witness.fileno())
-        wait_for_checkpoint(child, fail, 'Replacement controller', 110,
+        wait_for_checkpoint(child, fail, 'Replacement controller', REPLACEMENT_TIMEOUT,
                             lambda: has_startup_lock(child.pid, info) and has_startup_lock(child.pid, source_lock),
                             cancel_witness=witness)
         startup_scope.close()
         guardian_command = [str(python), '-I', '-S', '-B', '-c',
             BOOTSTRAP + startup_code + GUARDIAN_START, str(bundle), *inputs]
-        transfer_guardian(guardian_command, env, credentials, run, started, args.revision)
+        if not adoption:
+            transfer_guardian(guardian_command, env, credentials, run, started, args.revision)
         return launched(args, record, started, ready=True)
 
 
@@ -808,6 +923,7 @@ def main():
     start.add_argument('--pid', type=int, required=True)
     start.add_argument('--token', required=True)
     start.add_argument('--boot', required=True)
+    start.add_argument('--adopt-live', action='store_true')
     start.add_argument('--wait', type=int, default=3600, metavar='SECONDS')
     try:
         args = parser.parse_args()

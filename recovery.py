@@ -132,39 +132,7 @@ class ClaudeResume(ClaudeCliWorkerBackend):
 from worker_control import (bind_fresh_session, control_lock, fresh_process_absent, fresh_start_failed, fresh_state_record,
                             recover_fresh_session, serialize_failure, sync_directory)
 
-class AdoptedGeminiWrapper:
-    def __init__(self, directory, pid, token, native):
-        self.directory, self.pid, self.token = directory, pid, token
-        self.native = native
-        self.returncode = None
-
-    def poll(self):
-        from live_watchdog import group_has_work
-        if self.returncode is not None:
-            return self.returncode
-        if (alive(self.pid, self.token) or alive(*self.native)
-                or group_has_work(self.pid, set())):
-            return None
-        receipt = read(self.directory/'wrapper.json', {})
-        if (receipt.get('pid'), receipt.get('token')) == (self.pid, self.token):
-            code = receipt.get('returncode')
-            self.returncode = code if type(code) is int else -1
-        else:
-            self.returncode = -1
-        return self.returncode
-
-    def wait(self, timeout):
-        deadline = time.monotonic() + timeout
-        while self.poll() is None:
-            if time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired('adopted Gemini wrapper', timeout)
-            time.sleep(.05)
-        return self.returncode
-
-    def signal(self, sig):
-        from controller_guard import controller_signals
-        with controller_signals(self.pid, self.token) as send:
-            send(sig)
+from live_adoption import AdoptedWrapper
 
 
 def legacy_gemini_session(run, worker):
@@ -193,7 +161,7 @@ def legacy_gemini_session(run, worker):
     except (OSError, ValueError, StopIteration):
         return None
     native = read(runtime/'live_input.json', {})
-    process = AdoptedGeminiWrapper(directory, pid, token, (native.get('pid'), native.get('token')))
+    process = AdoptedWrapper((pid, token), (native.get('pid'), native.get('token')), directory)
     transcript = directory/'transcript.jsonl'
     if not transcript.is_file():
         return None
@@ -225,7 +193,10 @@ class ResearchManager(CliJobManager):
                 cursor = state.get('transcript_cursor', {})
                 offset = cursor.get('offset')
                 tools = cursor.get('pending_tools')
-                if (cursor.get('launch') == session.session_id and type(offset) is int
+                if session.process.offset is not None:
+                    self.log_offsets[session.transcript_path] = session.process.offset
+                    self.pending_tools[name] = session.process.pending.copy()
+                elif (cursor.get('launch') == session.session_id and type(offset) is int
                         and 0 <= offset <= Path(session.transcript_path).stat().st_size
                         and isinstance(tools, list) and all(type(key) is int for key in tools)):
                     self.log_offsets[session.transcript_path] = offset
@@ -245,7 +216,7 @@ class ResearchManager(CliJobManager):
                         save(path, state)
                 elif recovered:state["token"]=recovered
             self.states[name]=state
-            if self._migrate_provider_state(state) and not probe:
+            if name not in self.active_sessions and self._migrate_provider_state(state) and not probe:
                 self.persist(name)
             self._endpoint_resume_counts[name]=state.get("route_count",0)
             (self.run/name/".runtime").mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -600,7 +571,7 @@ class ResearchManager(CliJobManager):
         self.states[name].update(pid=pid,pid_token=pid_token(pid),last_process_group=pid,status="running",started=time.time())
         self.persist(name)
     def _terminate_cli_job_process(self,session,*,force=False):
-        if isinstance(session.process, AdoptedGeminiWrapper):
+        if isinstance(session.process, AdoptedWrapper):
             try:
                 session.process.signal(signal.SIGKILL if force else signal.SIGTERM)
             except ProcessLookupError:
@@ -1043,7 +1014,14 @@ class ResearchManager(CliJobManager):
 
     def _check_cli_job_transcript_idle_timeouts(self):
         self._check_provider_retry_stalls()
-        super()._check_cli_job_transcript_idle_timeouts()
+        adopted = {name: session for name, session in self.active_sessions.items()
+                   if isinstance(session.process, AdoptedWrapper)}
+        for name in adopted:
+            self.active_sessions.pop(name)
+        try:
+            super()._check_cli_job_transcript_idle_timeouts()
+        finally:
+            self.active_sessions.update(adopted)
         # Keep Station's shared lifecycle unchanged; Gemini has its own native
         # stream and must also recover when it never emits a terminal result.
         limit=self.config.get("idle_seconds",1800)
@@ -1051,7 +1029,7 @@ class ResearchManager(CliJobManager):
         now=time.time()
         for name,session in list(self.active_sessions.items()):
             if (session.backend!="gemini" or session.transcript_idle_timeout_triggered
-                    or isinstance(session.process, AdoptedGeminiWrapper)):
+                    or isinstance(session.process, AdoptedWrapper)):
                 continue
             if session.process.poll() is not None:continue
             try:size=Path(session.transcript_path).stat().st_size
@@ -1094,7 +1072,7 @@ class ResearchManager(CliJobManager):
         from controller_guard import reclaim_idle_clis
         for name,session in list(self.active_sessions.items()):
             state=self.states[name]
-            if isinstance(session.process, AdoptedGeminiWrapper):continue
+            if isinstance(session.process, AdoptedWrapper):continue
             if session.process.poll() is not None or session.transcript_idle_timeout_triggered:continue
             if not state.get("api_retries"):continue
             if now-max(state.get("started",now),self._research_progress(state))<limit:continue
@@ -1131,7 +1109,7 @@ class ResearchManager(CliJobManager):
         # Graceful termination above gets a bounded cleanup period. Claude's
         # native retry/wait behavior remains managed by the shared lifecycle.
         for name,session in self.active_sessions.items():
-            if isinstance(session.process, AdoptedGeminiWrapper):continue
+            if isinstance(session.process, AdoptedWrapper):continue
             deadline=self.states[name].get("kill_after")
             if deadline and time.time()>=deadline and session.process.poll() is None:
                 self._terminate_cli_job_process(session,force=True)
@@ -1144,7 +1122,7 @@ class ResearchManager(CliJobManager):
         self.persist(name)
     def _before_cli_job_poll(self):
         for name,session in self.active_sessions.items():
-            adopted_wrapper = isinstance(getattr(session, 'process', None), AdoptedGeminiWrapper)
+            adopted_wrapper = isinstance(getattr(session, 'process', None), AdoptedWrapper)
             path=Path(session.transcript_path);offset=self.log_offsets.get(str(path),0)
             if not path.exists():continue
             state=self.states[name];changed=False
@@ -1177,6 +1155,12 @@ class ResearchManager(CliJobManager):
                             continue
                         token = next(iter(identities), None)
                         self._record_gemini_event(name,e,now)
+                    if adopted_wrapper and token and token != state.get('token'):
+                        session.gemini_identity_conflict = True
+                        state.update(status='blocked', blocked_reason='session_identity_conflict')
+                        self.persist(name)
+                        self._publish_recovery_alert(name)
+                        continue
                     if state.get('fresh_session'):
                         if bind_fresh_session(state,session.session_id,e):
                             self.persist(name)

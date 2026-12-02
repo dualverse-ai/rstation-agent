@@ -655,7 +655,7 @@ def offer_checkpoint(cli):
 
 
 def has_jobs(work):
-    from gpu import registered_jobs
+    from gpu import live_gpu_helper, registered_jobs
     from live_watchdog import group_has_work
     config = read(work.parent / 'run.json', {})
     ledger_path = config.get('gpu_coord_file')
@@ -666,7 +666,8 @@ def has_jobs(work):
         if job.get('pid') and group_has_work(job['pid'], set()): return True
         if job.get('owner') and any(v.get('station_id') == job['owner']
                                    for v in ledger.get('allocations', {}).values()): return True
-    return False
+    return (any(worker['name'] == work.name and worker.get('gpus') for worker in config.get('workers', []))
+            and live_gpu_helper(work))
 
 
 def _reject(folder, request, reason):
@@ -735,9 +736,23 @@ def _process_requests(manager):
                 if (ready.get('request_id') != request['id'] or ready.get('pid') != state.get('pid') or
                         not alive(ready.get('pid'), ready.get('token'))): continue
             # Reuse the guarded process/journal check for this worker alone.
-            from controller_guard import reclaim_idle_clis
-            if not reclaim_idle_clis(manager.run, {**manager.config, 'workers': [original]},
-                                     preserve_registered_jobs=True): continue
+            from live_adoption import AdoptedWrapper
+            adopted = session is not None and isinstance(session.process, AdoptedWrapper)
+            if adopted:
+                from checkpoint_retirement import retire
+                if state_alive:
+                    try:
+                        if not retire(manager.run, original, state, request):
+                            continue
+                    except (OSError, ValueError):
+                        continue
+                elif not fresh_process_absent(folder, state, request.get('process_group')):
+                    continue
+            else:
+                from controller_guard import reclaim_idle_clis
+                if not reclaim_idle_clis(manager.run, {**manager.config, 'workers': [original]},
+                                         preserve_registered_jobs=True):
+                    continue
             if session is not None:
                 session.process.wait(timeout=5)
                 manager._close_cli_job_session_handles(session)
@@ -753,6 +768,8 @@ def _process_requests(manager):
             updated.pop('gemini_recovery_route', None)
             updated.pop('blocked_reason', None)
             updated.pop('worker_control_hold', None)
+            if adopted:
+                manager._migrate_provider_state(updated)
             manager.states[name] = updated
             manager.persist(name)  # Atomic commit; request remains replayable until receipt is written.
             manager._endpoint_resume_counts[name] = 0

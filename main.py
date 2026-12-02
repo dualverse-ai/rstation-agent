@@ -184,7 +184,8 @@ def start_controller(run,config,env,keep_experiments=False):
     ensure_guardian(run,env)
     print(f"Run: {config['name']}\nAttach: tmux attach -t {config['tmux']}\nData: {run}")
 
-def controller(run,keep_experiments=False, *, upgrade_witness_fd=None, upgrade_revision=None):
+def controller(run,keep_experiments=False, *, upgrade_witness_fd=None, upgrade_revision=None,
+               adopt_live=False):
     from gpu import reap_orphan_gpu_jobs
     run=Path(run)
     if upgrade_witness_fd is not None:
@@ -196,16 +197,43 @@ def controller(run,keep_experiments=False, *, upgrade_witness_fd=None, upgrade_r
         revision=code_revision()
         if upgrade_witness_fd is not None and revision != upgrade_revision:
             raise ValueError("Controller startup revision differs from the authorized release.")
+        from live_adoption import discover
         from recovery import legacy_gemini_session
-        while True:
-            adopted = {worker['name']: session for worker in config['workers']
-                       if (session := legacy_gemini_session(run, worker)) is not None}
+        adoption_path = run/'live-adoption.json'
+        adoption = read(adoption_path, {})
+        adopted = None
+        if adopt_live or adoption:
+            scope = config
+            if 'launches' in adoption:
+                scope = {**config, 'workers': [
+                    worker for worker in config['workers']
+                    if (launch := adoption['launches'].get(worker['name'])) is not None
+                    and read(run/worker['name']/'.runtime/state.json', {}).get('launches') == launch
+                ]}
+            adopted = discover(run, scope)
+            if adopted is None:
+                raise ValueError("Live wrapper adoption could not verify every recorded launch.")
+            if adopted:
+                adoption['launches'] = {
+                    name: int(session.session_id.removeprefix('launch_'))
+                    for name, session in adopted.items()
+                }
+                save(adoption_path, adoption)
+            else:
+                adoption_path.unlink(missing_ok=True)
+        while not (run/"STOP").exists():
+            adopted_now = adopted if adopted is not None else {
+                worker['name']: session for worker in config['workers']
+                if (session := legacy_gemini_session(run, worker)) is not None
+            }
             reclaim = {**config, 'workers': [worker for worker in config['workers']
-                                            if worker['name'] not in adopted]}
+                                            if worker['name'] not in adopted_now]}
             if reclaim_idle_clis(run, reclaim, preserve_registered_jobs=keep_experiments and upgrade_witness_fd is None):
+                adopted = adopted_now
                 break
-            if (run/"STOP").exists():return
             time.sleep(2)
+        else:
+            return
         for w in config["workers"]:
             if w['name'] not in adopted:
                 reap_orphan_gpu_jobs(run,w["name"],stop_all=not keep_experiments)
@@ -395,6 +423,7 @@ def parser():
     c.add_argument("--check-startup",action="store_true",help=argparse.SUPPRESS)
     c.add_argument("--upgrade-witness-fd", type=int, help=argparse.SUPPRESS)
     c.add_argument("--upgrade-revision", help=argparse.SUPPRESS)
+    c.add_argument("--adopt-live", action="store_true", help=argparse.SUPPRESS)
     g=sub.add_parser("_gpu")
     g.add_argument("run");g.add_argument("worker");g.add_argument("--count",type=int,default=1)
     g.add_argument("--timeout",type=positive)
@@ -509,7 +538,7 @@ def main(argv=None):
                     executable(worker['kind'], os.environ)
                 return
             controller(args.run,args.keep_experiments,upgrade_witness_fd=args.upgrade_witness_fd,
-                       upgrade_revision=args.upgrade_revision);return
+                       upgrade_revision=args.upgrade_revision,adopt_live=args.adopt_live);return
         if args.command=="_gpu":
             from gpu import run_gpu
             command=experiment

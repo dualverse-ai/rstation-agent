@@ -34,6 +34,8 @@ def code_revision():
     digest.update((ROOT/'startup_environment.py').read_bytes())
     digest.update((ROOT/'gpu.py').read_bytes())
     digest.update((ROOT/'common.py').read_bytes())
+    for name in ('live_adoption.py', 'checkpoint_retirement.py'):
+        digest.update((ROOT/name).read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -79,11 +81,16 @@ def native_child(info):
     return name in {'codex', 'codex-code-mode-host', 'agy', 'claude'}
 
 
-def stopped(pid, token):
-    deadline = time.monotonic()+1
-    while alive(pid, token) and time.monotonic() < deadline:
-        if process(pid)['state'] in {'T', 't'}:
-            return True
+def stopped(pid, token, timeout=1):
+    deadline = time.monotonic() + timeout
+    while alive(pid, token):
+        try:
+            if process(pid)['state'] in {'T', 't'}:
+                return True
+        except ProcessLookupError:
+            return False
+        if time.monotonic() >= deadline:
+            break
         time.sleep(.01)
     return False
 
@@ -257,6 +264,8 @@ class ControllerGuard:
             return 'deployment_review'
         if not controller_upgrade.launcher_live(record):
             return 'deployment_review'
+        if read(self.run/'live-adoption.json', {}).get('request') == record['id']:
+            return 'awaiting_verified_startup'
         if self.handoff == record['id'] or not controller_upgrade.live(source):
             return 'awaiting_verified_startup'
         if (ctl.get('pid'), ctl.get('token')) != (source['pid'], source['token']):
