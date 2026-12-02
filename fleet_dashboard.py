@@ -26,6 +26,7 @@ KEY_WINDOW_SECONDS=3600
 KEY_RETENTION_SECONDS=24*3600
 KEY_SLICE_SECONDS=300
 KEY_HISTORY_SLICES=18
+SNAPSHOT_CACHE_SECONDS=2
 ORDER={'needs_attention':0,'transient_error':1,'working':2,'intentional':3}
 
 
@@ -472,9 +473,17 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
   with self.connect() as con:con.execute('INSERT INTO hosts VALUES(?,?,?) ON CONFLICT(host) DO UPDATE SET error=excluded.error',(host,0,'collection_failed'))
  def profile(self,handle,data):
   with self.connect() as con:con.execute('INSERT OR REPLACE INTO profiles VALUES(?,?,?)',(handle,time.time(),json.dumps(data)))
+ def profile_handles(self):
+  now=time.time()
+  with self.connect() as con:
+   rows=[json.loads(body) for (body,) in con.execute('SELECT body FROM current')]
+  rows.sort(key=lambda row:(ORDER[health(row,now)[0]],row.get('problem') or '',row['id']))
+  return [row['handle'] for row in rows if row.get('handle')]
  def view(self,now=None):
   now=now or time.time()
+  first_hour=int(now//3600)-167
   with self.connect() as con:
+   con.execute('BEGIN')
    rows=[json.loads(x[0]) for x in con.execute('SELECT body FROM current')]
    hosts=[{'host':h,'sampled_at':at,'error':error,'stale':now-at>300} for h,at,error in con.execute('SELECT * FROM hosts')]
    profiles={h:(at,json.loads(body)) for h,at,body in con.execute('SELECT * FROM profiles')}
@@ -484,9 +493,21 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    key_responses=dict(con.execute('SELECT key_id,MAX(response) FROM key_samples GROUP BY key_id'))
    key_samples=list(con.execute('SELECT key_id,at,status FROM key_samples WHERE at>=? ORDER BY at',(now-5400,)))
    attempts=self.key_attempts(con,now)
+   history_start=con.execute('SELECT MIN(at) FROM samples WHERE at>=?',(now-7*86400,)).fetchone()[0]
+   histories={}
+   # Scan the table sequentially and return one row per worker/hour. SQLite
+   # takes the bare health column from the row with the unique maximum at.
+   for worker,hour,state,last_at,working in con.execute('''
+       SELECT worker, CAST(at / 3600 AS INTEGER) - (at < CAST(at / 3600 AS INTEGER) * 3600) AS hour,
+              health, MAX(at), COUNT(CASE WHEN health='working' THEN 1 END)
+       FROM samples NOT INDEXED WHERE at>=? AND at<? GROUP BY worker,hour
+       ''',(first_hour*3600,(first_hour+168)*3600)):
+    if worker not in histories:histories[worker]=[None]*168
+    histories[worker][hour-first_hour]='working' if working else {'transient_error':'degraded','needs_attention':'down'}.get(state,state)
    samples={}
-   for worker,at,state,response,tool,gpus in con.execute('SELECT * FROM samples WHERE at>=? ORDER BY at',(now-7*86400,)):
-    samples.setdefault(worker,[]).append((at,state,response,tool,gpus))
+   # Only a sample within 300 seconds can supply the interval crossing the cutoff.
+   for worker,at,state,gpus in con.execute('SELECT worker,at,health,gpus FROM samples WHERE at>=? ORDER BY at',(now-86400-300,)):
+    samples.setdefault(worker,[]).append((at,state,gpus))
   counts={k:0 for k in ORDER};providers={}
   failed_hosts={h['host'] for h in hosts if h['error']=='collection_failed'}
   coverage=[]
@@ -517,20 +538,15 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    if isinstance(row.get('native_provider_retry'),dict):row['native_provider_retry'].pop('id',None)
    row.update(attention(row,now))
    row['health'],row['health_reason']=health(row,now);counts[row['health']]+=1
-   entries=samples.get(row['id'],[]);history=[None]*168;observed=lost=gpu_hours=0
-   for i,(at,state,response,tool,gpus) in enumerate(entries):
-    index=int(at//3600)-int(now//3600)+167
-    if 0<=index<168:
-     # Preserve sampled status; a completed tool cannot repaint overdue red.
-     color={'transient_error':'degraded','needs_attention':'down'}.get(state,state)
-     if history[index]!='working':history[index]=color
+   entries=samples.get(row['id'],[]);observed=lost=gpu_hours=0
+   for i,(at,_,_) in enumerate(entries):
     if i and at>=now-86400:
      previous=entries[i-1];dt=at-previous[0]
      if 0<dt<=300:
       observed+=dt
       if previous[1] in ('down','degraded','transient_error','needs_attention'):lost+=dt
-      gpu_hours+=previous[4]*dt/3600
-   row.update(history=history,observed_hours=observed/3600,stalled_hours=lost/3600,gpu_hours=gpu_hours,
+      gpu_hours+=previous[2]*dt/3600
+   row.update(history=histories.get(row['id'],[None]*168),observed_hours=observed/3600,stalled_hours=lost/3600,gpu_hours=gpu_hours,
               registered_at=None,papers_total=None,papers_7d=None,last_public_activity=None,profile_sampled_at=None)
    if row.get('handle') in profiles:
     at,profile=profiles[row['handle']];row.update(profile);row['profile_sampled_at']=at
@@ -612,7 +628,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
   key_rows=sorted(keys.values(),key=key_order)
   for row in rows:row.pop('provider_evidence_after',None)
   rows.sort(key=lambda r:(not r['needs_attention'],ORDER[r['health']],r.get('problem') or '',r['id']))
-  return {'now':now,'active_total':len(rows)-counts['intentional'],'need_attention':counts['needs_attention'],'attention_threshold_seconds':ATTENTION_SECONDS,'counts':counts,'hosts':hosts,'workers':rows,'providers':list(providers.values()),'families':family_summary(rows,now),'provider_keys':key_rows,'provider_inventory':coverage,'key_identity_unknown':sum(not r.get('provider_key_id') and r['health']!='intentional' for r in rows),'history_start':min((v[0][0] for v in samples.values() if v),default=None)}
+  return {'now':now,'active_total':len(rows)-counts['intentional'],'need_attention':counts['needs_attention'],'attention_threshold_seconds':ATTENTION_SECONDS,'counts':counts,'hosts':hosts,'workers':rows,'providers':list(providers.values()),'families':family_summary(rows,now),'provider_keys':key_rows,'provider_inventory':coverage,'key_identity_unknown':sum(not r.get('provider_key_id') and r['health']!='intentional' for r in rows),'history_start':history_start}
 
 
 def fetch_public(handle):
@@ -670,9 +686,8 @@ class Collector:
     except Exception:self.store.failed(host)
  def profiles_tick(self):
   pending=[]
-  for row in self.store.view()['workers']:
-   handle=row.get('handle')
-   if handle and time.time()-self.profile_checked.get(handle,0)>3600:
+  for handle in self.store.profile_handles():
+   if time.time()-self.profile_checked.get(handle,0)>3600:
     self.profile_checked[handle]=time.time()
     pending.append(handle)
     if len(pending)>=8:break
@@ -696,6 +711,20 @@ def handler(store,gpu_pool_url=None,provider_editor=None):
   '/favicon.ico':('favicon.ico','image/x-icon'),
  }
  editor_route='/api/providers'
+ snapshot_lock=threading.Lock()
+ snapshot_body=None
+ snapshot_expires=0
+
+ def get_snapshot_body():
+  nonlocal snapshot_body,snapshot_expires
+  with snapshot_lock:
+   if snapshot_body is None or time.monotonic()>=snapshot_expires:
+    snapshot=store.view()
+    if gpu_pool_url:snapshot['gpu_pool_url']=gpu_pool_url
+    snapshot_body=json.dumps(snapshot).encode()
+    # Freshness changes with the clock, including when collection is idle.
+    snapshot_expires=time.monotonic()+SNAPSHOT_CACHE_SECONDS
+   return snapshot_body
 
  class Handler(BaseHTTPRequestHandler):
   def log_message(self,*args):pass
@@ -752,9 +781,9 @@ def handler(store,gpu_pool_url=None,provider_editor=None):
     if not self.editor_request_allowed():self.editor_forbidden();return
     self.editor_response(provider_editor.list)
    elif route=='/api/snapshot':
-    snapshot=store.view()
-    if gpu_pool_url:snapshot['gpu_pool_url']=gpu_pool_url
-    self.json_response(snapshot)
+    body=get_snapshot_body()
+    try:self.respond(body,'application/json')
+    except (BrokenPipeError,ConnectionResetError):pass
    elif route in assets:
     filename,mime=assets[route]
     body=(ROOT/'dashboard'/filename).read_bytes()

@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import threading
+from types import SimpleNamespace
 import urllib.request
 import urllib.error
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -122,6 +124,94 @@ def test_http_read_only_loopback_host_guard_and_no_cors(tmp_path):
  finally:server.shutdown();server.server_close();t.join()
 
 
+def test_http_snapshot_shares_cold_and_warm_builds_and_refreshes_health(tmp_path,monkeypatch):
+ import fleet_dashboard as f
+ now=1_000_000
+ clock=SimpleNamespace(time=lambda:now,monotonic=lambda:now)
+ monkeypatch.setattr(f,'time',clock)
+ store=Store(tmp_path/'db')
+ sampled_at=now-299
+ store.record({'host':'test-host-4','sampled_at':sampled_at,'workers':[
+     row(sampled_at=sampled_at,last_response=now-320),
+     row(id='two',sampled_at=sampled_at,last_response=now-f.ATTENTION_SECONDS+1)]})
+ build_started=threading.Event()
+ release_build=threading.Event()
+ builds=[]
+ original_view=store.view
+ def view():
+  builds.append(now)
+  if len(builds)==1:
+   build_started.set()
+   assert release_build.wait(5)
+  return original_view()
+ monkeypatch.setattr(store,'view',view)
+ gpu_url='http://localhost:12345/'
+ server=ThreadingHTTPServer(('127.0.0.1',0),handler(store,gpu_url))
+ thread=threading.Thread(target=server.serve_forever)
+ thread.start()
+ url=f'http://127.0.0.1:{server.server_port}'
+ def get(path):
+  with urllib.request.urlopen(url+path,timeout=5) as response:
+   return response.read()
+ def burst(pool):
+  start=threading.Barrier(5)
+  def poll():
+   start.wait(5)
+   return get('/api/snapshot')
+  replies=[pool.submit(poll) for _ in range(4)]
+  start.wait(5)
+  return replies
+ try:
+  with ThreadPoolExecutor(max_workers=4) as pool:
+   try:
+    cold=burst(pool)
+    assert build_started.wait(5)
+    assert get('/')
+   finally:
+    release_build.set()
+   body=cold[0].result(5)
+   assert all(reply.result(5)==body for reply in cold)
+   assert all(reply.result(5)==body for reply in burst(pool))
+   assert builds==[now]
+   snapshot=json.loads(body)
+   assert snapshot['gpu_pool_url']==gpu_url
+   assert not snapshot['hosts'][0]['stale'] and snapshot['counts']['working']==1
+   assert snapshot['need_attention']==0
+   now+=f.SNAPSHOT_CACHE_SECONDS+1
+   refreshed=json.loads(get('/api/snapshot'))
+   assert len(builds)==2 and refreshed['now']==now
+   assert refreshed['hosts'][0]['stale'] and refreshed['counts']['working']==0
+   assert refreshed['need_attention']==1
+ finally:
+  server.shutdown();server.server_close();thread.join()
+
+
+def test_snapshot_history_hour_and_daily_interval_boundaries(tmp_path):
+ store=Store(tmp_path/'db')
+ hour=200*3600
+ now=hour+1800
+ cutoff=now-86400
+ store.record({'host':'test-host-4','sampled_at':now,'workers':[row(sampled_at=now,last_response=now-1,state='blocked')]})
+ oldest=now-7*86400
+ with store.connect() as con:
+  con.executemany('INSERT INTO samples(worker,at,health,gpus) VALUES(?,?,?,?)',[
+      ('retired',oldest-1,'working',0),('retired',oldest,'working',0),
+      ('one',hour-167*3600-.001,'working',0),('one',hour-167*3600,'needs_attention',0),
+      ('one',cutoff-300,'needs_attention',2),('one',cutoff,'working',1),
+      ('one',cutoff+120,'transient_error',0),('one',cutoff+421,'working',0),
+      ('one',hour-3600,'transient_error',0),('one',hour-.001,'intentional',0),
+      ('one',hour+3600,'working',0)])
+ snapshot=store.view(now)
+ worker=snapshot['workers'][0]
+ assert snapshot['history_start']==oldest
+ assert len(worker['history'])==168
+ assert worker['history'][0]=='down' and worker['history'][-25]=='working'
+ assert worker['history'][-2:] == ['intentional','degraded']
+ assert worker['observed_hours']==420/3600
+ assert worker['stalled_hours']==300/3600
+ assert worker['gpu_hours']==pytest.approx(720/3600)
+
+
 def test_account_name_and_unknown_route(tmp_path):
  root=tmp_path/'kit';run=root/'agent_data/run';work=run/'gemini_1';(work/'.rstation').mkdir(parents=True)
  (run/'run.json').write_text(json.dumps({'workers':[{'name':'gemini_1','kind':'gemini'}]}))
@@ -188,6 +278,26 @@ def test_profile_fetch_does_not_block_host_tick(tmp_path,monkeypatch):
  monkeypatch.setattr(f,'fetch_public',forbidden)
  collector.tick()
  assert len(store.view(20000)['workers'])==1
+
+
+def test_profile_tick_reads_current_handles_without_building_snapshot(tmp_path,monkeypatch):
+ import fleet_dashboard as f
+ store=Store(tmp_path/'db')
+ store.record({'host':'test-host-4','sampled_at':20000,'workers':[
+     row(handle='aster'),row(id='two',handle='aster'),row(id='three')]})
+ def forbidden():
+  pytest.fail('Profile refresh queried the dashboard snapshot')
+ monkeypatch.setattr(store,'view',forbidden)
+ fetched=[]
+ def fetch(handle):
+  fetched.append(handle)
+  return {'papers_total':2}
+ monkeypatch.setattr(f,'fetch_public',fetch)
+ collector=f.Collector(store,{})
+ collector.profiles_tick()
+ collector.profiles_tick()
+ assert fetched==['aster']
+ assert f.Store.view(store,20000)['workers'][0]['papers_total']==2
 
 
 def test_owned_gpu_job_is_not_assumed_foreground(tmp_path,monkeypatch):
