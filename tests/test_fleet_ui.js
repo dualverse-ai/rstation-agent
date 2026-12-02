@@ -1,7 +1,8 @@
 const vm=require('node:vm'),fs=require('node:fs'),assert=require('node:assert/strict');
-class El{constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.style={};this.value='';this.checked=false;this.open=false;}append(...xs){this.children.push(...xs);}replaceChildren(...xs){this.children=xs;}addEventListener(){}setAttribute(){}get text(){return String(this.textContent??'')+this.children.map(c=>c.text??c).join(' ');}}
+class El{constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.style={};this.attributes={};this.value='';this.checked=false;this.open=false;}append(...xs){this.children.push(...xs);}replaceChildren(...xs){this.children=xs;}addEventListener(){}setAttribute(name,value){this.attributes[name]=value;}get text(){return String(this.textContent??'')+this.children.map(c=>c.text??c).join(' ');}}
 const elements={};let now=100000;
-const context={document:{getElementById:id=>elements[id]??=new El(id),createElement:tag=>new El(tag),documentElement:new El('html')},localStorage:{getItem:()=>null,setItem(){}},setInterval(){},fetch:()=>new Promise(()=>{}),Date:class extends Date{static now(){return now*1000;}}};
+let timer;
+const context={document:{getElementById:id=>elements[id]??=new El(id),createElement:tag=>new El(tag),documentElement:new El('html')},localStorage:{getItem:()=>null,setItem(){}},setInterval(){},setTimeout(callback,delay){timer={callback,delay};},clearTimeout(){timer=undefined;},fetch:()=>new Promise(()=>{}),Date:class extends Date{static now(){return now*1000;}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[2]||'dashboard/app.js','utf8'),context);
 const workers=[];for(const family of ['gemini','claude','codex'])for(const [i,health]of ['working','transient_error','needs_attention','intentional'].entries())workers.push({id:family+i,health,state:i===1?'blocked':i===3?'paused':'running',health_reason:'Reason '+i,needs_attention:i===2,attention_known:true,attention_due_at:i===2?100000:100001,host:'test-host-6',family,model:family,worker:family+i,run:'run',problem:'test',last_response:i===2?78400:78401,error:{category:'infra_transient'}});
 const workerSnapshot={now,hosts:[{host:'test-host-6'}],workers,provider_keys:[],families:['gemini','claude','codex'].map(family=>({family,status:'responding',last_response:99999}))};
@@ -26,30 +27,40 @@ assert.equal(workers.filter(w=>w.health==='intentional').length,3);
 assert.equal(workers.find(w=>w.id==='gemini1').state,'blocked');
 const model='gemini-4-neon-xhigh';
 const key={names:['Gemini backup 1'],families:['gemini'],endpoint:'relay.example',models:[model],hosts:['worker-b'],errors:[],history:[]};
+const outcome=(status,secondsAgo)=>({status,at:now-secondsAgo,expires_at:now-secondsAgo+600});
 context.data={now,hosts:[{host:'worker-b'}],workers:Array.from({length:13},(_,i)=>({
  id:'fallback'+i,worker:'fallback'+i,run:'run',host:'worker-b',family:'gemini',model,health:'working',state:'running',
  sampled_at:now,provider_key_id:'fallback'
 })),provider_keys:[
- {...key,id:'primary',names:['Gemini primary'],status:'mixed',history_counts:[[1,2]],last_response:now-660,workers:0,errors:[model+' HTTP 524']},
- {...key,id:'fallback',display_name:'fixture_backup_gemini_rstation',status:'working',workers:13,history_counts:[[3,3],[3,6],[0,3],[2,3],[0,0],[2,2]]},
- {...key,id:'uk',endpoint:'https://relay-a.example',status:'mixed',recent_attempts:6,recent_successes:3},
- {...key,id:'best',endpoint:'https://relay-b.example',status:'errors',recent_attempts:3,recent_successes:0},
+ {...key,id:'primary',names:['Gemini primary'],status:'mixed',history_counts:[[1,2]],last_response:now-660,workers:0,errors:[model+' HTTP 524'],latest_outcome:outcome('working',601)},
+ {...key,id:'fallback',display_name:'fixture_backup_gemini_rstation',status:'unknown',workers:13,history_counts:[[3,3],[3,6],[0,3],[2,3],[0,0],[2,2]],latest_outcome:outcome('working',310)},
+ {...key,id:'uk',endpoint:'https://relay-a.example',status:'mixed',recent_attempts:6,recent_successes:3,latest_outcome:outcome('mixed',80)},
+ {...key,id:'best',endpoint:'https://relay-b.example',status:'errors',recent_attempts:3,recent_successes:0,latest_outcome:outcome('errors',20)},
  {...key,id:'unused',names:['Gemini primary'],status:'untried',recent_attempts:0,recent_successes:0},
- {...key,id:'disabled',names:['Gemini primary'],status:'errors',enabled:false,history_counts:[[0,8]],errors:['HTTP 524']}
+ {...key,id:'disabled',names:['Gemini primary'],status:'errors',enabled:false,history_counts:[[0,8]],errors:['HTTP 524'],latest_outcome:outcome('errors',1)}
 ]};
 render();
 const [group]=elements.keys.children;
 const primary=elements.keys.children.find(tr=>tr.dataset.route==='primary');
 assert.match(group.text,/All 13 workers running · 13 workers on fixture_backup_gemini_rstation/);
-assert.equal(group.children[0].colSpan,6);
+assert.equal(group.children[0].colSpan,7);
 assert.match(primary.text,/Mixed results/);
 assert.match(primary.text,/HTTP 524/);
 const keyRow=id=>elements.keys.children.find(tr=>tr.dataset.route===id);
 const strip=id=>keyRow(id).children[5].children[0];
+const nowCell=id=>keyRow(id).children[6];
+const nowBadge=id=>nowCell(id).children[0];
 for(const {id} of context.data.provider_keys){
  assert.equal(strip(id).className,'key-history');
  assert.equal(strip(id).children.length,18);
 }
+for(const [id,label,tone] of [['fallback','Working','working'],['primary','Unknown','intentional'],
+ ['unused','Unknown','intentional'],['best','Failing','down'],['uk','Mixed','degraded'],['disabled','Disabled','intentional']]){
+ assert.equal(nowBadge(id).text,label);
+ assert.equal(nowBadge(id).className,'badge '+tone);
+}
+assert.equal(nowBadge('fallback').title,'Now · Working · Last route outcome 5 m ago');
+assert.equal(nowCell('fallback').attributes['aria-label'],nowBadge('fallback').title);
 const boxes=strip('fallback').children;
 const good='color-mix(in oklab, var(--good) 100%, var(--warn))',half='color-mix(in oklab, var(--warn) 100%, var(--bad))',
       bad='color-mix(in oklab, var(--warn) 0%, var(--bad))',twoThirds='color-mix(in oklab, var(--good) 33%, var(--warn))';
@@ -113,3 +124,31 @@ verifyCommandProgress({state:'frozen',step:11,at:100000,freeze_due_at:103600},
 vm.runInContext('ageUnavailableSnapshot();render();detail()',context);
 assert.match(dialog.text,/Foreground command progress unknown/);
 assert.doesNotMatch(dialog.text,/frozen at step/);
+
+async function verifyRouteExpiry(){
+ const serverNow=20125.125;
+ const at=serverNow-599.875;
+ const route={...key,id:'expiry',status:'unknown',workers:0,latest_outcome:{status:'working',at,expires_at:at+600}};
+ const degraded={now:serverNow,hosts:[{host:'worker-b',error:'collection_failed'}],workers:[],provider_keys:[route]};
+ context.fetch=async()=>({ok:true,json:async()=>structuredClone(degraded)});
+ await vm.runInContext('load()',context);
+ assert.match(elements.banner.text,/Collection needs attention/);
+ assert.equal(nowBadge('expiry').text,'Working');
+ const historyTitle=strip('expiry').children[17].title;
+ now+=0.125;
+ context.fetch=async()=>({ok:false});
+ await vm.runInContext('load()',context);
+ assert.equal(elements.updated.text,'Refresh failed');
+ assert.equal(nowBadge('expiry').text,'Working');
+ assert.equal(timer.delay,1);
+ assert.equal(strip('expiry').children[17].title,historyTitle);
+ now+=0.001;
+ timer.callback();
+ assert.equal(nowBadge('expiry').text,'Unknown');
+ assert.equal(elements.updated.text,'Refresh failed');
+ context.fetch=async()=>({ok:true,json:async()=>structuredClone(degraded)});
+ await vm.runInContext('load()',context);
+ assert.equal(nowBadge('expiry').text,'Unknown');
+ console.log('Route outcomes stay independent of the history slices and expire during degraded or failed refreshes.');
+}
+verifyRouteExpiry().catch(error=>{console.error(error);process.exitCode=1;});

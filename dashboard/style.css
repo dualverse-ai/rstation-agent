@@ -80,3 +80,10 @@
 
 .key-table .key-group th{padding:16px 10px 10px;font-size:14px;color:var(--text);background:var(--bg-hover);text-align:left}.key-table tr.key-group{display:table-row}@media(max-width:760px){.key-table tr.key-group{display:block;padding:10px 0}.key-table .key-group th{display:block;padding:4px 0}}
 .key-table .key-inactive td{color:var(--muted)}
+.key-now{white-space:nowrap}
+@media(max-width:760px){
+  .key-table .key-group th{white-space:normal;overflow-wrap:anywhere}
+  .key-table td:nth-child(5){grid-column:1/-1}
+  .key-table .key-now{display:flex;justify-content:flex-end;align-items:center;gap:8px}
+  .key-now::before{content:'Now';color:var(--muted);font-size:11.5px}
+}

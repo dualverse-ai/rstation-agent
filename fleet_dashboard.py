@@ -20,6 +20,7 @@ from site_config import load_site_config
 ROOT=Path(__file__).resolve().parent
 ATTENTION_SECONDS=6*3600
 HOST_FRESH_SECONDS=300
+PROVIDER_FRESH_SECONDS=600
 COMMAND_FREEZE_SECONDS=3600
 KEY_WINDOW_SECONDS=3600
 KEY_RETENTION_SECONDS=24*3600
@@ -130,7 +131,7 @@ def family_summary(rows, now):
   fresh=[r for r in active if 0<=now-r.get('sampled_at',0)<=300]
   responses=[r['last_response'] for r in fresh if r.get('last_response') and r['last_response']<=now]
   latest=max(responses,default=None)
-  if latest and now-latest<=600:status='responding'
+  if latest and now-latest<=PROVIDER_FRESH_SECONDS:status='responding'
   elif not active and selected:status='inactive'
   elif not fresh or not responses:status='unknown'
   else:status='no_recent_response'
@@ -272,13 +273,20 @@ def provider_attempts(rows,now):
 
 
 def route_activity(now,history):
- """Count each persisted turn once, even after a route switch."""
+ """Count each persisted turn once and report the latest terminal outcome."""
  first_slice=int(now//KEY_SLICE_SECONDS)-KEY_HISTORY_SLICES+1
  events={(worker,item['at'],item['status']) for _,_,_,worker,item in history
          if first_slice*KEY_SLICE_SECONDS<=item['at']<=now and item['status'] in ('working','errors')}
  counts=[[0,0] for _ in range(KEY_HISTORY_SLICES)]
  recent_successes=recent_attempts=0
+ latest_at=None
+ latest_statuses=set()
  for _,at,status in events:
+  if latest_at is None or at>latest_at:
+   latest_at=at
+   latest_statuses={status}
+  elif at==latest_at:
+   latest_statuses.add(status)
   ok=status=='working'
   bucket=counts[int(at//KEY_SLICE_SECONDS)-first_slice]
   bucket[0]+=ok
@@ -286,7 +294,11 @@ def route_activity(now,history):
   if now-at<=KEY_WINDOW_SECONDS:
    recent_successes+=ok
    recent_attempts+=1
- return recent_successes,recent_attempts,counts
+ latest=None
+ if latest_at is not None:
+  latest={'at':latest_at,'expires_at':latest_at+PROVIDER_FRESH_SECONDS,
+          'status':'mixed' if len(latest_statuses)>1 else next(iter(latest_statuses))}
+ return recent_successes,recent_attempts,counts,latest
 
 
 class Store:
@@ -449,7 +461,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    enabled=True if True in flags else False if False in flags else None
    k.update(key_observation(ident,rows,now,enabled));k['names']=sorted(k['names']);k['labels']=sorted(k['labels']);k['hosts']=sorted(k['hosts']);k['families']=sorted(k['families']);k['history']=[None]*18
    k['enabled']=enabled
-   k['recent_successes'],k['recent_attempts'],k['history_counts']=route_activity(now,attempts.get(ident,()))
+   k['recent_successes'],k['recent_attempts'],k['history_counts'],k['latest_outcome']=route_activity(now,attempts.get(ident,()))
    k['display_name']=k['labels'][0] if len(k['labels'])==1 else None
    k['name_status']='named' if len(k['labels'])==1 else 'conflict' if k['labels'] else 'missing'
    k['last_response']=max(k['last_response'] or 0,key_responses.get(ident) or 0) or None

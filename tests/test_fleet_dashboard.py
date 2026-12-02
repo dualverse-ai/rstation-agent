@@ -352,6 +352,43 @@ def test_route_turns_count_long_launch_progress_and_short_failures(tmp_path):
  assert Store(tmp_path/'db').view(23706)['provider_keys'][0]['recent_attempts']==0
 
 
+@pytest.mark.parametrize('outcomes,enabled,expected',[
+ ([(310,'working')],True,(310,'working')),
+ ([(600,'working')],True,(600,'working')),
+ ([(600.125,'working')],True,(600.125,'working')),
+ ([(80,'working'),(79.875,'errors')],True,(79.875,'errors')),
+ ([(80,'working'),(80,'errors')],True,(80,'mixed')),
+ ([(20,'errors')],False,(20,'errors')),
+ ([],True,None),
+])
+def test_persisted_route_latest_outcome(tmp_path,outcomes,enabled,expected):
+ now=20125.125
+ host='worker.example'
+ key=dict(id='fixture-route',name='Codex primary',endpoint='https://provider.example',family='codex',enabled=enabled)
+ workers=[]
+ for i,(age,status) in enumerate(outcomes):
+  at=now-age
+  worker=row(id=f'fixture-{i}',host=host,family='codex',provider_key_id=key['id'],sampled_at=now,
+             started_at=at-1,last_response=at if status=='working' else None)
+  if status=='errors':
+   worker.update(state='retrying',last_error_at=at,error={'http_status':503})
+  workers.append(worker)
+ store=Store(tmp_path/'db')
+ store.record(dict(host=host,sampled_at=now,workers=workers,provider_keys=[key]))
+ store.failed(host)
+ result=Store(tmp_path/'db').view(now)['provider_keys'][0]
+ assert result['enabled'] is enabled
+ if expected is None:
+  assert result['latest_outcome'] is None
+ else:
+  age,status=expected
+  assert result['latest_outcome']==dict(at=now-age,expires_at=now-age+600,status=status)
+  if age>=600:
+   assert (now<=result['latest_outcome']['expires_at'])==(age==600)
+ if all(age>=300 for age,_ in outcomes):
+  assert result['history_counts'][-1]==[0,0]
+
+
 def test_installation_profile_inventories_gemini_uk_and_api_best(tmp_path,monkeypatch):
  import fleet_collect as f
  key='fixture-shared-key'
