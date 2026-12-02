@@ -18,8 +18,8 @@ SECRETS = ('dummy-api-key', 'dummy-user', 'dummy-url-password', 'dummy-url-path'
            'dummy-legacy-key', 'proxy.example', ':9443')
 
 
-def write_worker(root, family, name, state):
-    run = root / 'agent_data' / name
+def write_worker(root, family, name, state, *, data_root=None):
+    run = (root / 'agent_data' if data_root is None else data_root) / name
     runtime = run / name / '.runtime'
     runtime.mkdir(parents=True, exist_ok=True)
     (run / 'run.json').write_text(json.dumps({
@@ -60,10 +60,16 @@ assert flags == ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15']
 assert len(sys.argv) == 7
 fixture = Path(__file__).parent
 roots = json.loads((fixture / 'fleet.json').read_text())['hosts'][host]
-assert shlex.split(command) == ['python3', '-', '--host', host, *roots]
+args = shlex.split(command)
+assert args[:4] == ['python3', '-', '--host', host]
+if any(isinstance(root, dict) for root in roots):
+    assert len(args) == 6 and args[4] == '--roots-json'
+    assert json.loads(args[5]) == roots
+else:
+    assert args[4:] == roots
 if (fixture / (host + '.offline')).exists():
     sys.exit(1)
-result = subprocess.run([sys.executable, '-', '--host', host, *roots],
+result = subprocess.run([sys.executable, *args[1:]],
                         input=sys.stdin.buffer.read(), capture_output=True, check=True)
 (fixture / (host + '.json')).write_bytes(result.stdout)
 sys.stdout.buffer.write(result.stdout)
@@ -109,7 +115,9 @@ def test_providers_env_once_and_renderer(tmp_path, order):
         'status': 'blocked', 'route_index': 0,
         'providers': {'pool_sha256': pool_fingerprint(configured_pool(legacy_env, 'codex'))},
     })
-    named_file = named / 'providers.env'
+    (legacy / 'providers.env').write_text('CODEX_PROVIDERS=Decoy\n' +
+                                          definition('CODEX', 'Decoy', 'decoy.example'))
+    named_file = named / 'agent_data' / 'providers.env'
     named_file.write_text(
         "  # GEMINI_PROVIDERS=comment_only\n"
         "GEMINI_blank_API_KEY=''\nGEMINI_blank_BASE_URL=\n"
@@ -118,7 +126,7 @@ def test_providers_env_once_and_renderer(tmp_path, order):
                   for name in ('RightCode_a', 'HAPI', 'UK_Ikun', 'RightCode_b', '4Router'))
         + 'CODEX_PROVIDERS=HAPI\n' + definition('CODEX', 'HAPI', 'codex.example')
     )
-    (other / 'providers.env').write_text(
+    (other / 'agent_data' / 'providers.env').write_text(
         definition('GEMINI', 'HAPI', 'second-hapi.example')
         + 'CLAUDE_PROVIDERS=Example, MissingKey\n'
         + definition('CLAUDE', 'Example', 'claude.example')
@@ -179,6 +187,40 @@ def test_providers_env_once_and_renderer(tmp_path, order):
     assert {worker['id'] for worker in failed['workers']} == {worker['id'] for worker in workers.values()}
 
 
+def test_once_keeps_separate_agent_data_roots_on_the_same_host(tmp_path):
+    launcher = tmp_path / 'shared launcher'
+    launcher.mkdir()
+    (launcher / 'main.py').touch()
+    (launcher / 'providers.env').write_text('GEMINI_PROVIDERS=Decoy\n' +
+                                            definition('GEMINI', 'Decoy', 'decoy.example'))
+    roots = []
+    for route in ('First', 'Second'):
+        data_root = tmp_path / f'{route} data'
+        write_worker(launcher, 'gemini', 'same_worker', {
+            'status': 'blocked', 'launch_route_id': route,
+        }, data_root=data_root)
+        (data_root / 'providers.env').write_text(f'GEMINI_PROVIDERS={route}\n' +
+                                                 definition('GEMINI', route, f'{route.lower()}.example'))
+        roots.append({'root': str(launcher), 'agent_data': str(data_root)})
+
+    host = 'fleet-a.example'
+    command, env = cli_fixture(tmp_path, {host: roots})
+    snapshot = run_once(command, env)
+    assert [(item['root'], item['status']) for item in snapshot['provider_inventory']] == [
+        (1, 'named'), (2, 'named'),
+    ]
+    workers = snapshot['workers']
+    assert len({worker['id'] for worker in workers}) == 2
+    assert {worker['provider_key_id'] for worker in workers} == {
+        'named:gemini:First', 'named:gemini:Second',
+    }
+    assert {(key['id'], key['endpoint'], key['workers']) for key in snapshot['provider_keys']} == {
+        ('named:gemini:First', 'first.example', 1), ('named:gemini:Second', 'second.example', 1),
+    }
+    raw = (tmp_path / f'{host}.json').read_text()
+    assert all(secret not in raw for secret in SECRETS)
+
+
 def test_conversion_replaces_only_the_converted_roots_legacy_keys(tmp_path):
     now = time.time()
     first, second = (tmp_path / name for name in ('first', 'second'))
@@ -198,8 +240,8 @@ def test_conversion_replaces_only_the_converted_roots_legacy_keys(tmp_path):
     assert None not in old_keys.values()
     store.record(old)
 
-    (first / 'providers.env').write_text('GEMINI_PROVIDERS=Example\n' +
-                                        definition('GEMINI', 'Example', 'named.example'))
+    (first / 'agent_data' / 'providers.env').write_text(
+        'GEMINI_PROVIDERS=Example\n' + definition('GEMINI', 'Example', 'named.example'))
     write_worker(first, 'gemini', first.name, {
         'status': 'blocked', 'launch_route_id': 'Example', 'started': now - 60,
         'route_index': 0, 'last_response': now - 10,
@@ -222,10 +264,10 @@ def test_conversion_replaces_only_the_converted_roots_legacy_keys(tmp_path):
 def test_named_inventory_order_and_endpoint_are_deterministic_across_hosts(tmp_path):
     first, second = (tmp_path / name for name in ('first', 'second'))
     for root, order in ((first, ('Zebra', 'Alpha')), (second, ('Alpha', 'Zebra'))):
-        root.mkdir()
-        (root / 'providers.env').write_text('GEMINI_PROVIDERS=' + ','.join(order) + '\n' +
-                                           ''.join(definition('GEMINI', name, f'{root.name}.example')
-                                                   for name in order))
+        (root / 'agent_data').mkdir(parents=True)
+        (root / 'agent_data' / 'providers.env').write_text(
+            'GEMINI_PROVIDERS=' + ','.join(order) + '\n'
+            + ''.join(definition('GEMINI', name, f'{root.name}.example') for name in order))
     samples = [collect([first], 'fleet-b.example'), collect([second], 'fleet-a.example')]
     for index, sequence in enumerate((samples, list(reversed(samples)))):
         store = Store(tmp_path / f'history-{index}.sqlite3')

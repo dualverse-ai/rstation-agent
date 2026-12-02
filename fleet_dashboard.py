@@ -611,7 +611,11 @@ def collect_host(host,roots,script,profile_env_paths=None):
  args=['python3','-','--host',host]
  if profile_env_paths is not None:
   args.extend(['--profile-env-paths',json.dumps(profile_env_paths)])
- command=shlex.join([*args,*roots])
+ if any(isinstance(root,dict) for root in roots):
+  args.extend(['--roots-json',json.dumps(roots)])
+ else:
+  args.extend(roots)
+ command=shlex.join(args)
  proc=subprocess.run(['ssh','-o','BatchMode=yes','-o','ConnectTimeout=15',host,command],input=script,capture_output=True,timeout=55)
  if proc.returncode or len(proc.stdout)>8*1024*1024:raise ValueError('Host collection failed')
  value=json.loads(proc.stdout)

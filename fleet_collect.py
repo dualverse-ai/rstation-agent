@@ -138,14 +138,13 @@ def named_provider_id(family,name):
  return None
 
 
-def named_provider_inventory(root):
+def named_provider_inventory(path,coverage_root):
  try:
-  if not root.is_dir():
+  if not coverage_root.is_dir():
    return 'root_unavailable',[]
  except OSError:
   return 'root_unavailable',[]
 
- path=root/'providers.env'
  try:
   info=path.stat()
  except FileNotFoundError:
@@ -941,10 +940,21 @@ def rotation_observation(rotation):
 
 def collect(roots,host,profile_env_paths=None):
  now=time.time();rows=[];failures=[];inventory=[];coverage=[];host_enabled=set()
- for root in roots:
-  root=Path(root);installation=str(root)
-  root_id=hashlib.sha256(installation.encode()).hexdigest()[:20]
-  inventory_status,named_keys=named_provider_inventory(root)
+ for entry in roots:
+  if isinstance(entry,dict):
+   root=Path(entry['root'])
+   data_root=Path(entry['agent_data']).expanduser()
+   if not data_root.is_absolute():
+    raise ValueError('agent_data must be an absolute path')
+  else:
+   root=Path(entry)
+   data_root=root/'agent_data'
+  installation=str(root)
+  # Preserve history IDs for installations using the default data directory.
+  default_data_root=data_root==root/'agent_data'
+  identity=installation if default_data_root else json.dumps([installation,str(data_root)])
+  root_id=hashlib.sha256(identity.encode()).hexdigest()[:20]
+  inventory_status,named_keys=named_provider_inventory(data_root/'providers.env',root if default_data_root else data_root)
   legacy=inventory_status=='missing'
   legacy_keys={}
   profile_failures=[]
@@ -964,7 +974,7 @@ def collect(roots,host,profile_env_paths=None):
      if canonical:key['label']=canonical
      legacy_keys[(key['id'],key['name'])]=key
   try:
-   configs=sorted(run/'run.json' for run in (root/'agent_data').iterdir())
+   configs=sorted(run/'run.json' for run in data_root.iterdir())
    workers_complete=not profile_failures
   except OSError:
    configs=[]
@@ -1029,7 +1039,7 @@ def collect(roots,host,profile_env_paths=None):
     for name_file in ('registration.json','.rstation.json','.rstation/credentials.json','.rstation/agent.json','rstation_credentials.json'):
      account=read(work/name_file);handle=label(account.get('handle') or account.get('agent_handle') or account.get('agent_name'))
      if handle:break
-    row={'id':hashlib.sha256((host+str(root)+str(run.name)+name).encode()).hexdigest()[:20],
+    row={'id':hashlib.sha256((host+identity+run.name+name).encode()).hexdigest()[:20],
          'host':host,'installation':installation,'root_id':root_id,'run':label(run.name),'worker':name,'problem':label(config.get('problem')),
          'role':'supervisor' if config.get('role')=='supervisor' else 'researcher','model':label(effective.get('model')),
          'family':worker.get('kind') if worker.get('kind') in ('codex','claude','gemini') else 'unknown',
@@ -1091,6 +1101,12 @@ if __name__=='__main__':
  p=argparse.ArgumentParser()
  p.add_argument('--host',required=True)
  p.add_argument('--profile-env-paths',type=profile_env_paths_argument)
- p.add_argument('root',nargs='+')
+ p.add_argument('--roots-json',type=json.loads)
+ p.add_argument('root',nargs='*')
  a=p.parse_args()
- print(json.dumps(collect(a.root,a.host,a.profile_env_paths),separators=(',',':')))
+ if bool(a.root)==(a.roots_json is not None):
+  p.error('Supply positional roots or --roots-json')
+ roots=a.root if a.roots_json is None else a.roots_json
+ if not isinstance(roots,list) or not roots:
+  p.error('Expected a nonempty list of roots')
+ print(json.dumps(collect(roots,a.host,a.profile_env_paths),separators=(',',':')))
