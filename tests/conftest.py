@@ -46,7 +46,7 @@ def mock_provider_file(tmp_path, monkeypatch, request):
     """Materialize legacy fixture inputs before launching the real manager."""
     if request.module.__name__ in {'test_providers_live', 'test_providers',
                                    'test_native_messages', 'test_provider_relay',
-                                   'test_provider_editor'}:
+                                   'test_provider_editor', 'test_native_auth'}:
         return
     from recovery import ResearchManager
     from providers import path_for

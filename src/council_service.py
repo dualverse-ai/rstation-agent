@@ -15,6 +15,7 @@ from recovery import BACKOFF, ClaudeResume, ResearchManager, executable
 from antigravity import AntigravityResume, prepare_profile
 from provider_relay import ProviderRelay
 import providers
+import native_auth
 from station.workers.cli import CodexCliWorkerBackend, PreparedCliWorkerLaunch
 from station.workers.job_manager import CliJobManager, CliJobState, CliJobLaunchSpec
 from subagents import reasoning_effort
@@ -25,16 +26,12 @@ MISSING = ('no conversation found', 'session not found', 'no session found', 'co
            'selected model cannot continue this conversation')
 
 
-class MissingProvider(ValueError):
-    def __init__(self, family):
-        super().__init__(f'No {family} providers configured for this worker in providers.env.')
-
-
 class CouncilClaude(ClaudeResume):
     def prepare_launch(self, *, executable, run_dir, model_name, prompt, **kwargs):
+        model_args = ['--model', model_name] if model_name else []
         return PreparedCliWorkerLaunch('claude',
             [executable, '--print', '--verbose', '--output-format', 'stream-json',
-             '--model', model_name, '--permission-mode', 'default', '--tools', 'Read,Glob,Grep',
+             *model_args, '--permission-mode', 'default', '--tools', 'Read,Glob,Grep',
              '--allowedTools', 'Read', 'Glob', 'Grep', '--bare',
              '--setting-sources', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
              '--effort', reasoning_effort('claude',model_name)], prompt,
@@ -129,6 +126,11 @@ def research_roots(run, config, worker):
 class CouncilJob(CliJobManager):
     _resume_backoff_schedule=staticmethod(lambda: BACKOFF)
 
+    @staticmethod
+    def _prepare_cli_job_launch(spec, decision, backend_getter):
+        prepared = CliJobManager._prepare_cli_job_launch(native_auth.preparation_spec(spec), decision, backend_getter)
+        return native_auth.prepare_command(spec, prepared)
+
     def __init__(self, store, key, session, turn, config, env):
         super().__init__()
         self.store,self.key,self.session,self.turn,self.config=store,key,session,turn,config
@@ -177,11 +179,21 @@ class CouncilJob(CliJobManager):
         return reader
 
     def capture_token(self):
-        token=self._get_cli_job_backend(self.kind).extract_resume_token(str(self.transcript()))
-        if token:
-            if self.state.get('token') and self.state['token']!=token:
-                raise ValueError('Council native session changed unexpectedly; saved state retained.')
-            self.state['token']=token;self.persist()
+        path = str(self.transcript())
+        token = self._get_cli_job_backend(self.kind).extract_resume_token(path)
+        if not token:
+            return
+        if self.state.get('token') and self.state['token'] != token:
+            raise ValueError('Council native session changed unexpectedly; saved state retained.')
+        self.state['token'] = token
+        if self.state.get('auth_mode') == 'native' and not self.state.get('native_model'):
+            identity_key = {'codex': 'thread_id', 'claude': 'session_id', 'gemini': 'conversation_id'}[self.kind]
+            for event in self._read_transcript_events(path):
+                if isinstance(event, dict) and event.get(identity_key) == token:
+                    if model := native_auth.reported_model(self.kind, event):
+                        self.state['native_model'] = model
+                        break
+        self.persist()
 
     def _before_cli_job_poll(self):self.capture_token()
     def _check_cli_job_transcript_idle_timeouts(self):pass  # A whole-turn wall-clock budget is enforced by the engine.
@@ -194,8 +206,7 @@ class CouncilJob(CliJobManager):
                 raise
             # Invalid migrated workspace/configuration must fail one advice
             # turn, not kill the helper engine or retry a paid request forever.
-            reason = str(exc) if isinstance(exc, MissingProvider) else (
-                      self.store.capability.title() + ' launch setup failed (' + type(exc).__name__ +
+            reason = (self.store.capability.title() + ' launch setup failed (' + type(exc).__name__ +
                       '); ask the human operator to inspect private configuration.')
             self.stop()
             self.fail(reason)
@@ -210,20 +221,28 @@ class CouncilJob(CliJobManager):
     def _format_cli_job_session_id(self,*_):return f"attempt-{self.state['launches']+1:06d}"
 
     def _claim_cli_job_launch(self,_,session_id,decision):
+        pool = providers.for_worker(self.store.run, self.session['worker'], self.kind)
+        mode = providers.auth_mode(pool, self.state.get('auth_mode') or self.session.get('auth_mode', 'api'))
+        if mode == 'native':
+            self.state.setdefault('native_model', native_auth.model_selection(
+                self.kind, self.session['model'] if self.session.get('model_explicit', True) else ''))
+            self.state['native_auth_inputs'] = native_auth.auth_inputs(
+                self.kind, self.env, self.state.get('native_auth_inputs'))
+            if self.kind == 'gemini':
+                current = read(self.store.run/'run.json', self.config)
+                self.state['native_context_tokens'] = native_auth.gemini_context(
+                    current.get('gemini_context_tokens', 500000), self.state.get('native_context_tokens', 0))
         self.state.update(spawn=decision.spawn_count,resumes=decision.resume_count,
-            launches=self.state['launches']+1,attempts=self.state['attempts']+1,status='starting')
+            launches=self.state['launches']+1,attempts=self.state['attempts']+1,status='starting',auth_mode=mode)
         self.persist()
         save(self.root/session_id/'turn.json', dict(number=self.turn['number'], generation=self.state.get('generation',0)))
         self.store.update_turn(self.key,self.turn['number'],status='running',started=self.state['started'])
-        return True
+        return pool, self.state['native_model'] if mode == 'native' else self.session['model']
 
-    def _relay_environment(self, session_id, env):
+    def _relay_environment(self, session_id, env, pool):
         self._close_relay()
-        if not providers.path_for(self.store.run).is_file():
-            raise MissingProvider(self.kind)
-        pool = providers.for_worker(self.store.run, self.session['worker'], self.kind)
         if not pool:
-            raise MissingProvider(self.kind)
+            return env
         # New turns start on primary. Preserve the two-attempt retry cadence.
         index = ((self.state['attempts'] - 1) // 2) % len(pool)
         self.state['route_index'] = index
@@ -242,14 +261,14 @@ class CouncilJob(CliJobManager):
 
     def _build_cli_job_launch_spec(self,_,session_id,decision,claimed):
         work=self.root/'workspace';work.mkdir(exist_ok=True)
-        for part in ('.home','.codex','.claude','.cache','.tmp'):(self.root/part).mkdir(exist_ok=True)
-        env={k:v for k,v in self.env.items() if k in {'PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS'}}
-        env.update(HOME=str(self.root/'.home'),CODEX_HOME=str(self.root/'.codex'),CLAUDE_CONFIG_DIR=str(self.root/'.claude'),
-            XDG_CONFIG_HOME=str(self.root/'.home/.config'),XDG_CACHE_HOME=str(self.root/'.cache'),TMPDIR=str(self.root/'.tmp'),
-            PATH=self.bin_path,CUDA_VISIBLE_DEVICES='',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',PYTHONUNBUFFERED='1')
-        env.update(NO_PROXY='localhost,127.0.0.1,::1',no_proxy='localhost,127.0.0.1,::1')
+        pool, model = claimed
+        env = self._helper_environment(pool)
+        env.update(CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1', PYTHONUNBUFFERED='1')
         if self.kind=='gemini':
-            prepare_profile(self.root,True,self.session['model'],self.config.get('gemini_context_tokens',300000),adviser=True)
+            if not pool:
+                env[native_auth.CONTEXT_ENV] = str(self.state['native_context_tokens'])
+            prepare_profile(self.root if pool else work, True, model,
+                            self.config.get('gemini_context_tokens',300000), adviser=True, native=not pool)
         role=(ROOT/'prompts/council_adviser.md').read_text()
         roots=research_roots(self.store.run,self.config,self.session['worker'])
         research=roots[0]
@@ -271,10 +290,32 @@ class CouncilJob(CliJobManager):
         overrides=('features.enable_request_compression=false','project_doc_max_bytes=0','features.shell_tool=false',
             'features.unified_exec=false','features.multi_agent=false','agents.enabled=false','features.apps=false',
             'features.browser_use=false','features.computer_use=false',mcp,
-            'web_search="disabled"','model_reasoning_effort='+json.dumps(reasoning_effort('codex',self.session['model'])))
-        env = self._relay_environment(session_id, env)
-        return CliJobLaunchSpec(self.binary,str(self.root/session_id),self.kind,self.session['model'],str(work),str(work),prompt,env,
+            'web_search="disabled"')
+        if pool:
+            overrides += ('model_reasoning_effort='+json.dumps(reasoning_effort('codex', model)),)
+        env = self._relay_environment(session_id, env, pool)
+        return CliJobLaunchSpec(self.binary,str(self.root/session_id),self.kind,model,str(work),str(work),prompt,env,
                                 network_access=False,codex_config_overrides=overrides)
+
+    def _helper_environment(self, pool):
+        if pool:
+            for part in ('.home', '.codex', '.cache'):
+                (self.root/part).mkdir(exist_ok=True)
+            env = {key: self.env[key] for key in ('LANG', 'LC_ALL', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+                                                  'NODE_EXTRA_CA_CERTS') if key in self.env}
+            env.update(HOME=str(self.root/'.home'), CODEX_HOME=str(self.root/'.codex'),
+                       XDG_CACHE_HOME=str(self.root/'.cache'),
+                       NO_PROXY='localhost,127.0.0.1,::1', no_proxy='localhost,127.0.0.1,::1')
+            if self.store.capability == 'council':
+                (self.root/'.claude').mkdir(exist_ok=True)
+                env.update(CLAUDE_CONFIG_DIR=str(self.root/'.claude'), XDG_CONFIG_HOME=str(self.root/'.home/.config'))
+        else:
+            env = native_auth.environment({key: value for key, value in self.env.items()
+                                           if key in native_auth.HELPER_SETTINGS or key in native_auth.NATIVE_INPUTS},
+                                          self.kind)
+        (self.root/'.tmp').mkdir(exist_ok=True)
+        env.update(TMPDIR=str(self.root/'.tmp'), PATH=self.bin_path, CUDA_VISIBLE_DEVICES='')
+        return env
 
     def _mark_cli_job_pid(self,_,pid):
         self.state.update(pid=pid,pid_token=pid_token(pid),status='running',launch_started=time.time());self.persist()

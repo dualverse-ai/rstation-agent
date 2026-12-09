@@ -9,10 +9,10 @@ import copy
 from common import ROOT, SOURCE, alive, initial_prompt, lock, read, save
 from council import Store as CouncilStore, worker_cli as helper_cli, TERMINAL
 import providers
+from native_auth import HELPER_SETTINGS, FAMILY_SETTINGS, PROXY_SETTINGS, memory_inputs
 
 DEFAULT_MODEL = 'gpt-6.2-sol'
-LAUNCH_SETTINGS = ('CODEX_BIN_PATH', 'PATH', 'LANG', 'LC_ALL', 'SSL_CERT_FILE',
-                   'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS')
+LAUNCH_SETTINGS = HELPER_SETTINGS - PROXY_SETTINGS
 
 
 def enabled(config, worker):
@@ -72,21 +72,36 @@ def prepare_worker(run, config, worker):
     install_skills(run,config,worker)
 
 
-def configure(run, selected, enable, env, *, model=None, limits=None, notify=True):
+def check_access(run, workers, env):
     from recovery import executable
+    modes = {}
+    for worker in workers:
+        name = worker['name']
+        pool = providers.for_worker(run, name, 'codex')
+        providers.check_legacy_environment('codex', pool, env)
+        modes[name] = {'codex': providers.auth_mode(pool)}
+    try:
+        executable('codex', env)
+    except FileNotFoundError:
+        for name, mode in modes.items():
+            if mode['codex'] == 'native':
+                raise ValueError(f'No codex providers configured for {name} in providers.env and the CLI is unavailable.') from None
+        raise
+    return modes
+
+
+def configure(run, selected, enable, env, *, model=None, limits=None, notify=True):
     from messages import Messages
     store=Store(run);config=read(Path(run)/'run.json',{})
     if config.get('role')=='supervisor':raise ValueError('Supervisors do not use coder.')
     workers=[w for w in config.get('workers',[]) if selected in ('all',w['name'])]
     if not workers:raise ValueError('Worker not found.')
     chosen=model or store.policy().get('model') or config.get('coder_model') or DEFAULT_MODEL
-    if not isinstance(chosen,str) or not chosen.startswith('gpt-') or any(c.isspace() for c in chosen):
-        raise ValueError('Choose a Codex GPT model.')
-    if enable:
-        for worker in workers:
-            if not providers.path_for(run).is_file() or not providers.for_worker(run,worker['name'],'codex'):
-                raise ValueError(f"No codex providers configured for {worker['name']} in providers.env.")
-        executable('codex',env)
+    modes = check_access(run, workers, env) if enable else {}
+    if not isinstance(chosen, str) or not chosen or any(c.isspace() for c in chosen):
+        raise ValueError('Choose a Codex model identifier.')
+    if any(mode['codex'] == 'api' for mode in modes.values()) and not chosen.startswith('gpt-'):
+        raise ValueError('Choose a Codex GPT model for API access.')
     with lock(store.root/'store.lock'):
         previous=store.policy()
         policy={**dict(turn_seconds=7200,attempt_seconds=900,max_attempts=2**31),**previous}
@@ -97,7 +112,9 @@ def configure(run, selected, enable, env, *, model=None, limits=None, notify=Tru
         policy.pop('max_pending',None)
         # Existing named conversations retain their model after an operator change.
         models={s['model'] for s in store.snapshot()['sessions'].values()}
-        policy.update(model=chosen,models={'codex':sorted(models|{chosen})})
+        explicit = model is not None or previous.get('model_explicit', config.get('coder_model_explicit', True))
+        policy.update(model=chosen,models={'codex':sorted(models|{chosen})}, model_explicit=explicit,
+                      auth_modes={**previous.get('auth_modes', {}), **modes})
         active=set(previous.get('enabled',[]))
         for w in workers:
             if enable:active.add(w['name'])
@@ -109,7 +126,8 @@ def configure(run, selected, enable, env, *, model=None, limits=None, notify=Tru
             config=read(Path(run)/'run.json')
             for w in config['workers']:
                 if w['name'] in {v['name'] for v in workers}:w['coder']=enable
-            config['coder_model']=chosen;save(Path(run)/'run.json',config)
+            config.update(coder_model=chosen, coder_model_explicit=explicit)
+            save(Path(run)/'run.json',config)
     from capabilities import install_skills
     for w in config['workers']:
         if w['name'] not in {v['name'] for v in workers}:continue
@@ -119,8 +137,11 @@ def configure(run, selected, enable, env, *, model=None, limits=None, notify=Tru
         if w['kind']=='gemini':
             from antigravity import prepare_profile
             from council import enabled as council_enabled
+            state = read(work/'.runtime/state.json', {})
+            saved_mode = state.get('auth_mode') or w.get('auth_mode')
+            native = saved_mode == 'native' or (saved_mode is None and not providers.for_worker(run,w['name'],'gemini'))
             prepare_profile(work,config.get('disable_web',False),w['model'],config.get('gemini_context_tokens',300000),
-                            council=council_enabled(config,w),coder=enable)
+                            council=council_enabled(config,w),coder=enable,native=native)
         if notify:
             Messages(work).add('Coder is enabled. Read .agents/skills/coder/SKILL.md. Delegate coding through ./coder and focus on science.' if enable else
                                'New coder tasks are disabled; saved results remain available.',source='Coder configuration')
@@ -164,7 +185,7 @@ def start_service(run,env):
 
 def _launch_environment(run, cached):
     env = {key: value for key, value in cached.items() if key in LAUNCH_SETTINGS}
-    if env.get('CODEX_BIN_PATH') and env.get('PATH'):
+    if env.get('HOME') and env.get('CODEX_BIN_PATH') and env.get('PATH'):
         return env
 
     # Some installations do not retain startup profiles.
@@ -196,6 +217,30 @@ def launch_task(run,worker,name):
         if alive(state.get('pid'),state.get('token')):return
         env=_launch_environment(run,read(store.root/'environment.json',{}))
         if not env:raise ValueError('Coder launch settings are missing.')
+        if session.get('auth_mode') == 'native':
+            # The controller retains the original shell inputs in memory, even
+            # when the researcher uses a different model family. Never save
+            # these values to the local runner's environment.json.
+            source = os.environ
+            ctl = read(Path(run)/'controller.json', {})
+            pid, token = ctl.get('pid'), ctl.get('token')
+            if alive(pid, token):
+                try:
+                    process = Path('/proc', str(pid))
+                    command = process.joinpath('cmdline').read_bytes().split(b'\0')
+                    marker = command.index(b'_controller')
+                    if (process.stat().st_uid != os.geteuid()
+                            or Path(os.fsdecode(command[marker+1])).resolve() != Path(run).resolve()):
+                        raise ValueError('Unrelated controller process.')
+                    raw = process.joinpath('environ').read_bytes()
+                    inherited = dict(part.decode().split('=', 1) for part in raw.split(b'\0') if b'=' in part)
+                    if alive(pid, token):
+                        source = inherited
+                except (OSError, UnicodeError, IndexError, ValueError):
+                    pass
+            env.update({key: value for key, value in memory_inputs(source).items()
+                        if key in FAMILY_SETTINGS['codex']})
+            env.update({key: value for key, value in source.items() if key in PROXY_SETTINGS})
         with (task/'runner.log').open('ab') as log:
             p=subprocess.Popen([sys.executable,str(SOURCE/'coder_service.py'),'task',str(Path(run).resolve()),worker,name],
                 cwd=Path(run)/worker,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)

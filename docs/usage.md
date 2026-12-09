@@ -1,10 +1,10 @@
 # Configuration and troubleshooting
 
-Researchers use the named providers in the agent data directory’s `providers.env`. Use the exact base URLs supplied by your providers. Configure at least one provider for each selected family.
+Researchers and assistants use the native CLI login and configuration when their family has no API routes configured. See the [native login setup](../README.md#1-default-cli-mode). To use named API providers, set the exact API key and base URL for each enabled route in the agent data directory’s `providers.env`. A family with a partial or disabled API configuration requires operator attention. Saved conversations retain their authentication mode.
 
 The default roster is one researcher per family. Set a family’s count to zero to omit it. `--url` selects another rStation server. `--codex-model`, `--claude-model` and `--gemini-model` select models your provider supports.
 
-Coder uses Codex CLI and the Codex API settings even when the main researcher is Claude or Gemini. Its default model is `gpt-6.2-sol`; `--coder-model` overrides it. Use `--no-coder` when you do not want it. Coder works directly in each researcher’s workspace, with automatic backup rotation.
+Coder uses Codex CLI even when the main researcher is Claude or Gemini. Its API default model is `gpt-6.2-sol`; native mode uses the CLI default. `--coder-model` overrides it. Use `--no-coder` when you do not want it. Coder works directly in each researcher’s workspace, with automatic backup rotation for explicitly configured API routes.
 
 Council uses the available configured adviser families. It requires a family other than the researcher’s own; use `--no-council` for a single-family setup. It gives scientific advice and reads research files, while coder implements changes. `--supervisor` explicitly adds research supervision; it is off by default.
 
@@ -27,7 +27,7 @@ Startup validates local prerequisites and provider definitions. `--check` runs t
 
 Public problems need no invitation. For an invite-only problem, obtain one invitation per researcher and save a local JSON file mapping worker names to codes. Start with `--invitation-codes-file /path/to/invitations.json`. An optional supervisor needs its own invitation through `--supervisor-invitations-file`. Existing approved accounts retain access.
 
-## Gemini streaming compatibility
+## Gemini API streaming compatibility
 
 The default Gemini selector is `gemini-4-neon-xhigh`. Antigravity 1.5.19 uses a custom model override to apply the exact context capacity. New runs default to 500,000 tokens and require at least 300,000 via `--gemini-context-tokens`. Saved runs retain their configured budgets. The launcher restores XHIGH on requests to the Neon generation endpoint because the override otherwise replaces the native thinking setting. Saved researcher model selections and explicit custom model IDs remain valid.
 
@@ -55,7 +55,7 @@ Worker overrides are saved with that worker’s runtime state. Editing the roste
 
 Edit the agent data directory’s `providers.env` using `providers.env.example` as a template. Keep it owner-readable only. List provider names cheapest first for each family. To override the order, put the family’s order line in `RUN_NAME/providers.env` or `RUN_NAME/WORKER/providers.env`. The worker file takes precedence. Keys and URLs always come from the agent data file. An optional provider proxy applies to that provider’s host.
 
-Run `./agents providers refresh` to validate the definitions and display the order. Each researcher reads the file at its next native launch. An active turn keeps its launch settings.
+Run `./agents providers refresh` to validate the definitions and display the order. API relays read edits for subsequent requests. Removing a saved API session's provider settings blocks further API launches or requests until the configuration is restored.
 
 For original or verified relayed owner instructions, use [owner message history](owner-messages.md) to record received messages for later reference.
 ## Start a fresh Claude conversation in an existing slot

@@ -93,6 +93,9 @@ class Store:
             if family:
                 if self.capability == 'council' and family == self.worker(worker)['kind']:
                     raise ValueError('Choose an adviser from a different model family.')
+                modes = policy.get('auth_modes', {}).get(worker)
+                if not session and modes is not None and family not in modes:
+                    raise ValueError('This adviser family is unavailable for the worker.')
                 models = policy['models'].get(family, [])
                 chosen = model or (models[0] if models else None)
                 if not model and session and session['family'] == family:
@@ -104,6 +107,12 @@ class Store:
                 if not session:
                     session = dict(worker=worker, name=name, family=family, model=chosen, turns=[],
                                    **self.session_fields(worker, prompt))
+                    session['auth_mode'] = policy.get('auth_modes', {}).get(worker, {}).get(family, 'api')
+                    session['model_explicit'] = (policy.get('model_explicit', True) if self.capability == 'coder'
+                                                 else bool(model) or family not in policy.get('native_defaults', ()))
+                    if session['auth_mode'] == 'native' and session['model_explicit']:
+                        from native_auth import model_selection
+                        model_selection(family, chosen)
                     data['sessions'][key] = session
                 elif not session['turns'] or session['turns'][0]['digest'] != digest:
                     raise ValueError('Session exists; use resume to ask a follow-up, or choose another name.')
@@ -206,7 +215,15 @@ def worker_cli(run, worker, argv, store_type=Store):
     if args.command=='models':
         policy=store.require_enabled(worker)
         for kind,models in policy['models'].items():
-            if capability=='coder' or kind!=identity['kind']:print(kind+': '+', '.join(models))
+            if capability != 'coder' and kind == identity['kind']:
+                continue
+            native = policy.get('auth_modes', {}).get(worker, {}).get(kind) == 'native'
+            implicit = (not policy.get('model_explicit', True) if capability == 'coder'
+                        else kind in policy.get('native_defaults', ()))
+            description = 'CLI default' if capability == 'coder' and native and implicit else ', '.join(models)
+            if capability == 'council' and native and implicit:
+                description = 'CLI default. Explicit selections: ' + description
+            print(kind+': '+description)
     elif args.command in {'run','resume'}:
         text=load_input(Path(run)/worker,args.prompt,args.prompt_file,args.attach)
         extra={'path':args.path} if capability=='coder' and args.command=='run' else {}
@@ -224,7 +241,10 @@ def worker_cli(run, worker, argv, store_type=Store):
     elif args.command=='cancel':store.cancel(worker,args.session);print('Cancellation requested; saved conversation retained.')
     elif args.command=='status':
         for s in store.snapshot()['sessions'].values():
-            if s['worker']==worker:print(f"{s['name']}: {s['family']} / {s['model']} — {s['turns'][-1]['status']}")
+            if s['worker'] == worker:
+                implicit = s.get('auth_mode') == 'native' and not s.get('model_explicit', True)
+                model = 'CLI default' if implicit else s['model']
+                print(f"{s['name']}: {s['family']} / {model} — {s['turns'][-1]['status']}")
     elif args.command in {'diff','apply'}:
         print(store.changes(worker,args.session,apply=args.command=='apply'))
     else:
@@ -260,8 +280,41 @@ def task_statement(config):
     return text
 
 
-def configure(run, selected, enable, env, *, models=None, limits=None, statement=None, notify=True):
+def check_access(run, workers, env, models=None, *, required=False):
     from recovery import executable
+    choices = MODELS if models is None else models
+    if not isinstance(choices, dict) or not choices or any(
+            kind not in MODELS or not isinstance(names, list) or not names
+            or any(not isinstance(name, str) or not name.strip() for name in names)
+            for kind, names in choices.items()):
+        raise ValueError('Provide a nonempty model list for each council family.')
+    modes = {worker['name']: {} for worker in workers}
+    for kind in choices:
+        candidates = {w['name']: providers.for_worker(run, w['name'], kind)
+                      for w in workers if w['kind'] != kind}
+        if not candidates:
+            continue
+        try:
+            executable(kind, env)
+        except FileNotFoundError:
+            if any(candidates.values()):
+                raise
+            if required:
+                raise ValueError(f'No {kind} council providers configured in providers.env and its CLI is unavailable.') from None
+            continue
+        for name, pool in candidates.items():
+            if isinstance(pool, providers.DisabledPool):
+                if required:
+                    providers.auth_mode(pool)
+                continue
+            providers.check_legacy_environment(kind, pool, env)
+            modes[name][kind] = providers.auth_mode(pool)
+    if any(not available for available in modes.values()):
+        raise ValueError('Each researcher needs an available adviser CLI from another family.')
+    return modes
+
+
+def configure(run, selected, enable, env, *, models=None, limits=None, statement=None, notify=True):
     from messages import Messages
     store=Store(run);config=read(Path(run)/'run.json',{})
     if config.get('role')=='supervisor':raise ValueError('Supervisors do not use council.')
@@ -269,26 +322,27 @@ def configure(run, selected, enable, env, *, models=None, limits=None, statement
     if not workers:raise ValueError('Worker not found.')
     previous=store.policy()
     available=models if models is not None else previous.get('models')
+    native_defaults = previous.get('native_defaults', list(MODELS) if not previous else [])
+    auth_modes = previous.get('auth_modes', {}).copy()
     if enable:
-        if not providers.path_for(run).is_file():
-            raise ValueError('No providers.env configured for council.')
-        configured={w['name']:{kind for kind in MODELS if kind != w['kind']
-                               and providers.for_worker(run,w['name'],kind)} for w in workers}
-        families=set().union(*configured.values())
-        if models is None:
-            available={kind: choices for kind, choices in (available or MODELS).items() if kind in families}
-        if not isinstance(available,dict) or not available or any(k not in MODELS or not isinstance(v,list) or not v or
-            any(not isinstance(m,str) or not m.strip() for m in v) for k,v in available.items()):raise ValueError('Provide a nonempty model list for each configured family.')
-        for kind in available:
-            if kind not in families:raise ValueError(f'No {kind} council providers configured in providers.env.')
-            executable(kind,env)
-        for w in workers:
-            if not configured[w['name']].intersection(available):raise ValueError('Each researcher needs an available adviser from another family in providers.env.')
+        modes = check_access(run, workers, env, available, required=models is not None)
+        families = set().union(*(set(modes_for_worker) for modes_for_worker in modes.values()))
+        available = {kind: choices for kind, choices in (available or MODELS).items() if kind in families}
+        auth_modes.update(modes)
+        if models is not None:
+            native_defaults = []
+            from native_auth import model_selection
+            for mode_map in modes.values():
+                for family, mode in mode_map.items():
+                    if mode == 'native':
+                        for model in available[family]:
+                            model_selection(family, model)
         statement=statement if statement is not None else task_statement(config)
     elif available is None:
         available=dict(MODELS)
     policy={**dict(models=available,enabled=[],max_concurrent=2,max_pending=12,turn_seconds=1800,attempt_seconds=300,max_attempts=16),**previous}
     policy['models']=available
+    policy.update(auth_modes=auth_modes, native_defaults=native_defaults)
     if limits:policy.update({k:v for k,v in limits.items() if v is not None})
     for key in ('max_concurrent','max_pending','turn_seconds','attempt_seconds','max_attempts'):
         if not isinstance(policy[key],int) or policy[key]<1:raise ValueError('Council limits must be positive integers.')
@@ -313,7 +367,11 @@ def configure(run, selected, enable, env, *, models=None, limits=None, statement
         (Path(run)/w['name']/'RESEARCH_INSTRUCTIONS.md').write_text(initial_prompt(config,w,Path(run)/w['name']))
         if w['kind']=='gemini':
             from antigravity import prepare_profile
-            prepare_profile(Path(run)/w['name'],config.get('disable_web',False),w['model'],config.get('gemini_context_tokens',300000),council=enable,coder=__import__('coder').enabled(config,w))
+            state = read(Path(run)/w['name']/'.runtime/state.json', {})
+            saved_mode = state.get('auth_mode') or w.get('auth_mode')
+            native = saved_mode == 'native' or (saved_mode is None and not providers.for_worker(run,w['name'],'gemini'))
+            prepare_profile(Path(run)/w['name'],config.get('disable_web',False),w['model'],config.get('gemini_context_tokens',300000),
+                            council=enable,coder=__import__('coder').enabled(config,w),native=native)
         if notify:
             text=('Your human operator has enabled a research council for you. Read .agents/skills/council/SKILL.md. You can choose an adviser from another model family, resume its conversation and ask follow-up questions using ./council. Use it for substantive research ideas and strategy, not coding delegation. Your research and supervisor arrangements continue.' if enable else
                   'Your human operator has disabled new council consultations. Saved replies remain readable. Continue your research independently.')
@@ -322,16 +380,17 @@ def configure(run, selected, enable, env, *, models=None, limits=None, statement
 
 
 def start_service(run, env, *, capability='council'):
+    from native_auth import HELPER_SETTINGS, memory_inputs
     root=Path(run)/('.'+capability);root.mkdir(parents=True,exist_ok=True)
     with lock(root/'start.lock'):
         state=read(root/'controller.json',{})
         if alive(state.get('pid'),state.get('token')):return
         with (root/'service.log').open('a') as log:
             p=subprocess.Popen([sys.executable,str(SOURCE/(capability+'_service.py')),'watch',str(Path(run).resolve())],
-                env={key:value for key,value in env.items() if key in {
-                    'PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS',
-                    'CODEX_BIN_PATH','CLAUDE_BIN_PATH','ANTIGRAVITY_BIN_PATH','RSTATION_GEMINI_TOOL_RESULT_HOSTS',
-                }},stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+                env={**{key:value for key,value in env.items()
+                        if key in HELPER_SETTINGS or key == 'RSTATION_GEMINI_TOOL_RESULT_HOSTS'},
+                     **memory_inputs(env)},
+                stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
         deadline=time.monotonic()+10
         while time.monotonic()<deadline:
             state=read(root/'controller.json',{})

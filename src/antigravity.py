@@ -214,18 +214,23 @@ def completed_turn(events, *, require_whitespace_recovery=False):
                      and response_matches)))
 
 
-def prepare_profile(work, disable_web=False, model_name=NEON_XHIGH, context_tokens=500000, *, council=False, coder=False, adviser=False):
-    home = Path(work) / ".home/.gemini"
-    model = model_selector(model_name)
-    validate_context_budget(context_tokens)
-    # This is the native model context budget, not an output or lifetime cap.
-    # The bare custom-model selector otherwise leaves max_tokens unspecified.
-    save(home / "antigravity-cli/settings.json", {
-        "modelProvider": "gemini",
-        "customModelsConfig": {"customModels": {model: {
-            "modelName": model, "maxTokens": context_tokens,
-        }}},
-    })
+def prepare_profile(work, disable_web=False, model_name=NEON_XHIGH, context_tokens=500000, *,
+                    council=False, coder=False, adviser=False, native=False):
+    work = Path(work)
+    if native:
+        # agy discovers workspace agents independently of its login/config home.
+        agents = work / '.agents/agents'
+    else:
+        home = work / ".home/.gemini"
+        agents = home / 'config/agents'
+        model = model_selector(model_name)
+        validate_context_budget(context_tokens)
+        save(home / "antigravity-cli/settings.json", {
+            "modelProvider": "gemini",
+            "customModelsConfig": {"customModels": {model: {
+                "modelName": model, "maxTokens": context_tokens,
+            }}},
+        })
     tools = ["run_command", "view_file",
              "write_to_file", "replace_file_content", "multi_replace_file_content",
              "list_dir", "find_by_name", "grep_search", "wait", "finish"]
@@ -241,7 +246,9 @@ def prepare_profile(work, disable_web=False, model_name=NEON_XHIGH, context_toke
         if coder:instructions+="Use ./coder for implementation and tests; focus on scientific ideas and interpretation.\n"
         if council:instructions+="Use ./council for outside scientific advice.\n"
         instructions+="Do not launch native subagents.\n"
-    path = home / ("config/agents/" + role + ".md")
+    path = agents / (role + ".md")
+    if native and (path.is_symlink() or not agents.resolve().is_relative_to(work.resolve())):
+        raise ValueError('Antigravity workspace roles must stay inside the workspace.')
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("---\nname: " + role + "\n"
                     "description: Independent rStation researcher\n"

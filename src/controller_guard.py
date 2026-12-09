@@ -29,7 +29,7 @@ def code_revision():
                  'providers', 'live_cli', 'messages', 'controller_guard', 'capabilities',
                  'coder', 'coder_service', 'coder_workspace', 'council', 'council_service',
                  'antigravity', 'gemini_outage', 'provider_relay', 'provider_editor',
-                 'route_success', 'site_config', 'controller_upgrade', 'startup_environment',
+                 'route_success', 'site_config', 'controller_upgrade', 'startup_environment', 'native_auth',
                  'gpu', 'common', 'live_adoption', 'checkpoint_retirement'):
         digest.update((SOURCE/(name + '.py')).read_bytes())
     return digest.hexdigest()[:16]

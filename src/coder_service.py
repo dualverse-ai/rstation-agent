@@ -48,6 +48,7 @@ class CoderJob(CouncilJob):
         return reader
 
     def _build_cli_job_launch_spec(self,_,session_id,decision,claimed):
+        pool, model = claimed
         parent=self.store.run/self.session['worker']
         direct=self.session.get('workspace_mode')=='direct'
         if direct:
@@ -57,11 +58,8 @@ class CoderJob(CouncilJob):
         else:
             snapshot=prepare(self.root,parent,self.session['turns'][0]['prompt'])
             work=self.root/'workspace'
-        for part in ('.home','.codex','.cache','.tmp'):(self.root/part).mkdir(exist_ok=True)
-        env={k:v for k,v in self.env.items() if k in ('PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS')}
-        env.update(HOME=str(self.root/'.home'),CODEX_HOME=str(self.root/'.codex'),
-                   XDG_CACHE_HOME=str(self.root/'.cache'),TMPDIR=str(self.root/'.tmp'),PATH=self.bin_path,
-                   CUDA_VISIBLE_DEVICES='',OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='2')
+        env = self._helper_environment(pool)
+        env.update(OMP_NUM_THREADS='2', OPENBLAS_NUM_THREADS='2')
         if direct:
             state=read(parent/'.runtime/state.json',{})
             inherited={}
@@ -75,30 +73,31 @@ class CoderJob(CouncilJob):
             for key in ('PATH','VIRTUAL_ENV','CONDA_PREFIX','CONDA_DEFAULT_ENV','LD_LIBRARY_PATH','PYTHONPATH',
                         'PKG_CONFIG_PATH','CMAKE_PREFIX_PATH','LANG','LC_ALL'):
                 if inherited.get(key):env[key]=inherited[key]
-            env.update(HOME=str(parent/'.home'),XDG_CONFIG_HOME=str(parent/'.home/.config'),
-                       XDG_CACHE_HOME=str(parent/'.cache'),TMPDIR=str(parent/'.tmp'))
+            if pool:
+                env.update(HOME=str(parent/'.home'), XDG_CONFIG_HOME=str(parent/'.home/.config'),
+                           XDG_CACHE_HOME=str(parent/'.cache'), TMPDIR=str(parent/'.tmp'))
+                for part in ('.home','.cache','.tmp'):(parent/part).mkdir(exist_ok=True)
             if not inherited.get('VIRTUAL_ENV'):env['VIRTUAL_ENV']=str(parent/'.venv')
             env['PATH']=str(parent/'.venv/bin')+':'+env.get('PATH',self.bin_path)
-            for part in ('.home','.cache','.tmp'):(parent/part).mkdir(exist_ok=True)
         # The relay handles model proxies. The coder's tools use the research proxy.
         from proxy import Router
-        if self.config.get('research_proxy'):
+        if pool and self.config.get('research_proxy'):
             if not getattr(self,'router',None):
                 self.router=Router((), self.config['research_proxy']).__enter__()
             env.update({k:self.router.url for k in ('HTTP_PROXY','HTTPS_PROXY','http_proxy','https_proxy')})
-        env.update(NO_PROXY='localhost,127.0.0.1,::1',no_proxy='localhost,127.0.0.1,::1')
         role=(ROOT/'prompts/coder.md').read_text()
         scope='External web access is available.' if not self.config.get('disable_web') else 'This is an isolated run: no external web access or downloads.'
         context=(f"Researcher workspace: {parent.resolve()}. Working directory: {work}. Edit the research files directly.\n" if direct else
                  f"This existing task uses a saved snapshot at {work}; edit that snapshot and keep original files at {snapshot['source']} read-only. The researcher applies this older task's changes.\n")+scope+'\n'
         prompt=(role+'\n'+context if not decision.is_resume else context)+self.turn['prompt']
         if self.state['attempts']>1:prompt='Continue the interrupted coding task in this saved conversation.\n'+prompt
-        env = self._relay_environment(session_id, env)
-        return CliJobLaunchSpec(self.binary,str(self.root/session_id),'codex',self.session['model'],str(parent.resolve()) if direct else str(work),str(work),prompt,env,
-            network_access=not self.config.get('disable_web',False),codex_config_overrides=(
-                'features.enable_request_compression=false','agents.enabled=false','features.multi_agent=false',
-                'features.apps=false','mcp_servers={}',
-                'model_reasoning_effort='+json.dumps(reasoning_effort('codex',self.session['model']))))
+        env = self._relay_environment(session_id, env, pool)
+        overrides = ('features.enable_request_compression=false', 'agents.enabled=false', 'features.multi_agent=false',
+                     'features.apps=false', 'mcp_servers={}')
+        if pool:
+            overrides += ('model_reasoning_effort='+json.dumps(reasoning_effort('codex', model)),)
+        return CliJobLaunchSpec(self.binary,str(self.root/session_id),'codex',model,str(parent.resolve()) if direct else str(work),str(work),prompt,env,
+            network_access=not self.config.get('disable_web',False),codex_config_overrides=overrides)
 
     def stop(self,*,cancelled=False):
         try:super().stop(cancelled=cancelled)

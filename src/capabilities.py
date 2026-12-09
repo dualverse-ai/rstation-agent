@@ -26,11 +26,16 @@ def reminder(config,worker,work):
     return '\n'.join(lines)
 
 
-def install_skills(run,config,worker):
+def install_skills(run,config,worker, *, native=None):
     work=Path(run)/worker['name'];names=selected(config,worker)
+    if native is None:
+        state = read(work/'.runtime/state.json', {})
+        native = (state.get('auth_mode') or worker.get('auth_mode')) == 'native'
     for name in NAMES:
         canonical=work/'.agents/skills'/name/'SKILL.md'
-        aliases=[work/'.codex/skills'/name,work/'.claude/skills'/name,work/'.home/.gemini/skills'/name]
+        aliases=[work/'.codex/skills'/name,work/'.claude/skills'/name]
+        if not native:
+            aliases.append(work/'.home/.gemini/skills'/name)
         if name in names:
             canonical.parent.mkdir(parents=True,exist_ok=True)
             canonical.write_text((ROOT/'skills'/name/'SKILL.md').read_text())

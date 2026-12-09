@@ -60,8 +60,9 @@ def native_command(kind, command):
     if kind == 'gemini':
         result[result.index('-p') + 1] = ''
     else:
-        # The shared Claude backend places the initial prompt after --model NAME.
-        index = result.index('--model') + 2
+        index = result.index('--permission-mode') + 2
+        while result[index] in {'--model', '--add-dir'}:
+            index += 2
         del result[index]
         result.append('--replay-user-messages')
     return result + ['--input-format', 'stream-json']
@@ -178,6 +179,9 @@ class LiveCLI:
         self.write(dict(id=self.request_id, method=method, params=params))
 
     def codex_model(self):
+        from native_auth import MODE_ENV
+        if os.environ.get(MODE_ENV) == '1':
+            return self.args.model
         # Main researchers adopt operator model changes only at turn boundaries.
         # A controller loaded before the edit can still pass its old --model.
         work = Path(self.args.workspace)
@@ -198,7 +202,11 @@ class LiveCLI:
                 self.request('turn/steer', params, number)
             else:
                 model = self.codex_model()
-                params.update(model=model, effort=reasoning_effort('codex', model))
+                if model:
+                    params['model'] = model
+                from native_auth import MODE_ENV
+                if os.environ.get(MODE_ENV) != '1':
+                    params['effort'] = reasoning_effort('codex', model)
                 self.busy = True
                 self.request('turn/start', params, number)
         else:
@@ -289,14 +297,21 @@ class LiveCLI:
             result = event.get('result', {})
             if method == 'initialize':
                 self.write({'method': 'initialized', 'params': {}})
-                params = dict(model=self.codex_model(), cwd=self.args.workspace,
-                              approvalPolicy='never', sandbox='danger-full-access')
+                params = dict(cwd=self.args.workspace, approvalPolicy='never', sandbox='danger-full-access')
+                if model := self.codex_model():
+                    params['model'] = model
                 if self.args.conversation:
                     params.update(threadId=self.args.conversation, excludeTurns=True)
                 self.request('thread/resume' if self.args.conversation else 'thread/start', params)
             elif method in {'thread/start', 'thread/resume'}:
                 self.thread = result['thread']['id']
-                emit({'type': 'thread.started', 'thread_id': self.thread})
+                started = {'type': 'thread.started', 'thread_id': self.thread}
+                from native_auth import MODE_ENV, reported_model
+                if os.environ.get(MODE_ENV) == '1':
+                    started['model'] = result.get('model')
+                    if not self.args.model:
+                        self.args.model = reported_model('codex', started) or ''
+                emit(started)
                 if self.is_supervisor and not self.continue_ready():
                     self.startup_prompt = self.args.prompt
                 else:
@@ -446,6 +461,9 @@ class LiveCLI:
 
     def run(self):
         from gemini_stream import native_environment
+        from native_auth import MODE_ENV
+        if os.environ.get(MODE_ENV) == '1':
+            return self.run_native()
         config, _ = self.run_config()
         if self.args.kind == 'gemini' and (Path(self.args.workspace) / '.runtime' / 'gemini-sse-compat').is_file():
             config = dict(config, gemini_sse_compat=True)
@@ -512,7 +530,8 @@ class LiveCLI:
             if fresh.get('previous_session_id'):
                 self.messages.recover(conversation=self.mail_conversation, native_session=fresh['native_id'],
                                       previous_native_session=fresh['previous_session_id'], fresh=True)
-        if self.args.kind == 'gemini':
+        from native_auth import MODE_ENV
+        if self.args.kind == 'gemini' and os.environ.get(MODE_ENV) != '1':
             refresh_context_budget(self.args.workspace, self.args.model)
         native = native_command(self.args.kind, self.args.command)
         if fresh_start and environment is not None:

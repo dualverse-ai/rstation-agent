@@ -18,8 +18,10 @@ def snapshot(run):
         from worker_control import effective_worker
         worker=effective_worker(worker,state)
         live=alive(state.get("pid"),state.get("pid_token"))
-        row={"worker":worker["name"],"model":worker["model"],"state":state.get("status","not started") if active else "stopped",
-             "process_alive":live,"provider_route":state.get("route_index",0)+1,"retries":state.get("retry_total",0),
+        native = (state.get('auth_mode') or worker.get('auth_mode')) == 'native'
+        model = state.get('native_model', worker['model'] if worker.get('model_explicit') else '') if native else worker['model']
+        row={"worker":worker["name"],"model":model or 'CLI default',"state":state.get("status","not started") if active else "stopped",
+             "process_alive":live,"provider_route":None if native else state.get("route_index",0)+1,"retries":state.get("retry_total",0),
              "launches":state.get("launches",0),"workspace_gb":round(state.get("workspace_bytes",0)/1e9,3),
              "storage_budget_gb":storage_budget(config,worker),"gpu_reservations":[]}
         for field in ("last_response","last_tool_completed","last_stream_event","last_success"):

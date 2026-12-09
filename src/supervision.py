@@ -132,7 +132,7 @@ def supervisor_prompt(config, work):
 
 def create_group(name, members, env, *, check=True, invitation_file=None, invitations=None):
     """Attach one supervisor to existing workers, or a just-created roster."""
-    from launcher import run_dir, preflight, prepare_workspaces, start_controller
+    from launcher import run_dir, preflight, check_worker_auth, prepare_workspaces, start_controller
     if not NAME.fullmatch(name):
         raise ValueError('Invalid supervision group name.')
     root = run_dir(name).parent
@@ -186,13 +186,16 @@ def create_group(name, members, env, *, check=True, invitation_file=None, invita
                   'supervision_group': name, 'subagents': 0, 'storage_gb': 5,
                   'created': datetime.now(timezone.utc).isoformat(),
                   'idle_seconds': 7200, 'live_input': True, 'instructions': '',
-                  'workers': [dict(name='supervisor', kind='codex', model='gpt-6-astra', gpus=[])]}
+                  'workers': [dict(name='supervisor', kind='codex', model='gpt-6-astra', model_explicit=False, gpus=[])]}
         # Do not copy researcher invitations, resource notes or account credentials.
         from startup_environment import from_shell, retain
         if os.geteuid() != 0:
             env = from_shell(env)
         if check:
             preflight(config, env, supervisor_run)
+        else:
+            supervisor = config['workers'][0]
+            supervisor['auth_mode'] = check_worker_auth(supervisor_run, supervisor, env)
         work = supervisor_run / 'supervisor'
         participants.append(dict(actor='supervisor', label='supervisor', role='supervisor', workspace=str(work)))
         box = Mailbox(config['supervision_database'])

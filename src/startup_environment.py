@@ -9,6 +9,8 @@ from pathlib import Path
 import stat
 import uuid
 
+from native_auth import HOME_SETTINGS, NATIVE_ROUTE_NAMES, NATIVE_SECRET_INPUTS, memory_inputs
+
 
 FILE = '.rstation-startup.env.json'
 LIMIT = 256 * 1024
@@ -57,7 +59,7 @@ SETTINGS = frozenset('''
     NETRC KRB5_CONFIG KRB5CCNAME
     DISABLE_TELEMETRY DISABLE_ERROR_REPORTING DISABLE_NON_ESSENTIAL_MODEL_CALLS
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-'''.split()) | SERVICE_AUTH_SETTINGS | {'RSTATION_WORKER_' + key for key in ROUTES}
+'''.split()) | SERVICE_AUTH_SETTINGS | HOME_SETTINGS | {'RSTATION_WORKER_' + key for key in ROUTES}
 OPERATIONAL_PREFIXES = ('LC_', 'CUDA_', 'NVIDIA_', 'NCCL_', 'TORCH_NCCL_', 'HIP_', 'ROCR_', 'HSA_')
 LOADER_PREFIXES = ('LD_', 'DYLD_', 'PYTHON', 'BASH_FUNC_')
 LOADER_NAMES = {'BASH_ENV', 'ENV', 'NODE_OPTIONS', 'PERL5OPT', 'RUBYOPT', 'GCONV_PATH', 'GLIBC_TUNABLES'}
@@ -85,7 +87,7 @@ def startup_settings(values):
     selected.update({key: value for key, value in values.items()
                      if bootstrap_override(key) and not key.startswith('BASH_FUNC_')
                      and not any(token in key.upper() for token in ('TOKEN', 'SECRET', 'PASSWORD', 'API_KEY', 'ACCESS_KEY'))})
-    for key in ROUTES.intersection(values):
+    for key in ROUTES.intersection(values) - NATIVE_ROUTE_NAMES:
         canonical = 'RSTATION_WORKER_' + key
         if canonical in selected and selected[canonical] != values[key]:
             raise EnvironmentError('conflict')
@@ -100,7 +102,7 @@ def startup_settings(values):
 
 
 def from_shell(values):
-    return startup_settings(values)
+    return {**startup_settings(values), **memory_inputs(values)}
 
 
 def bootstrap_override(key):
@@ -336,7 +338,9 @@ def retain(run, values):
     uid = os.geteuid()
     if uid == 0:
         raise EnvironmentError('root_runtime_exempt')
-    values = startup_settings(values)
+    native_inputs = memory_inputs(values)
+    values = startup_settings({key: value for key, value in values.items()
+                               if key not in NATIVE_SECRET_INPUTS})
     with _directory(run, uid, private=True) as (fd, identity):
         data = json.dumps(dict(version=1, run=identity, uid=uid, environment=values)).encode()
         if len(data) > LIMIT:
@@ -347,11 +351,11 @@ def retain(run, values):
             if exc.status != 'missing':
                 raise
             if _publish(fd, data):
-                return values
+                return {**values, **native_inputs}
             existing, info = _load(fd, identity, uid)
         if existing != values:
             raise EnvironmentError('conflict', info)
-        return existing
+        return {**existing, **native_inputs}
 
 
 def require_runtime_account(run):
@@ -363,7 +367,7 @@ def require_runtime_account(run):
 def runtime(run, fallback):
     if os.geteuid() == 0:
         return fallback()
-    return load(run)[0]
+    return {**load(run)[0], **memory_inputs(fallback())}
 
 
 def guardian_runtime(run, inherited):

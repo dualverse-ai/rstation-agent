@@ -65,16 +65,18 @@ def codex_delegation_config(work, model, count, disable_web):
     if model == 'gpt-6.2-astra':model = 'gpt-6-astra'
     # A custom role supplies a bounded assignment instead of the researcher's
     # continuous-research instructions. It also fixes model/effort inheritance.
-    effort = reasoning_effort("codex", model)
+    effort = reasoning_effort("codex", model) if model else None
     path = Path(work)/".codex/agents/research-assistant.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
+    model_settings = f'model = {json.dumps(model)}\nmodel_reasoning_effort = {json.dumps(effort)}\n' if model else ''
     content = (f'name = "research_assistant"\n'
                f'description = "Coding, experiments and literature surveys for the researcher."\n'
-               f'model = {json.dumps(model)}\n'
-               f'model_reasoning_effort = {json.dumps(effort)}\n'
+               f'{model_settings}'
                f'developer_instructions = {json.dumps(assistant_instructions(disable_web))}\n'
                '[agents]\nenabled = false\n')
     save_text(content, str(path))
-    return ('agents.enabled=true',f'agents.max_concurrent_threads_per_session={count}',
-            'agents.default_subagent_model='+json.dumps(model),
+    limits = ('agents.enabled=true', f'agents.max_concurrent_threads_per_session={count}')
+    if not model:
+        return limits
+    return (*limits, 'agents.default_subagent_model='+json.dumps(model),
             'agents.default_subagent_reasoning_effort='+json.dumps(effort))

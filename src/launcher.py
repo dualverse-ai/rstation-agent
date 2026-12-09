@@ -59,11 +59,16 @@ def build_config(args, info):
         if not sep or worker in overrides:raise ValueError("Use --worker-gpus WORKER=0,1 once per worker.")
         overrides[worker]=gpu_list(value)
     workers=[]
-    for kind,count,model in (("codex",args.codex,args.codex_model),("claude",args.claude,args.claude_model),("gemini",args.gemini,args.gemini_model)):
+    defaults = {'codex': 'gpt-6.2-astra', 'claude': 'claude-opus-5-5', 'gemini': NEON_XHIGH}
+    for kind, count in (('codex', args.codex), ('claude', args.claude), ('gemini', args.gemini)):
+        model = getattr(args, kind + '_model')
+        if model is not None and not model.strip():
+            raise ValueError(f'Choose a nonempty {kind} model.')
         for index in range(1,count+1):
             worker=f"{kind}_{index}";pool=overrides.pop(worker,args.gpus)
             if not set(pool)<=set(args.gpus):raise ValueError("Worker GPU pools must be subsets of --gpus.")
-            workers.append(dict(name=worker,kind=kind,model=model,gpus=pool))
+            workers.append(dict(name=worker,kind=kind,model=model or defaults[kind],
+                                model_explicit=model is not None,gpus=pool))
     invitation_file = getattr(args,'invitation_codes_file',None)
     if invitation_file:
         codes=json.loads(invitation_file.read_text())
@@ -75,7 +80,9 @@ def build_config(args, info):
     if overrides:raise ValueError("Unknown worker in --worker-gpus: "+", ".join(overrides))
     config=dict(name=name,problem=args.problem,url=url(args.url),category=info["category"],workers=workers,
                 disable_web=args.disable_web,subagents=args.subagents,gemini_context_tokens=args.gemini_context_tokens,
-                council=getattr(args,'council',True),coder=getattr(args,'coder',True),coder_model=getattr(args,'coder_model','gpt-6.2-sol'),
+                council=getattr(args,'council',True),coder=getattr(args,'coder',True),
+                coder_model=getattr(args,'coder_model',None) or 'gpt-6.2-sol',
+                coder_model_explicit=getattr(args,'coder_model',None) is not None,
                 instructions=args.instructions_file.read_text() if getattr(args,"instructions_file",None) else "",
                 storage_gb=args.storage_gb,gpu_per_agent=args.gpu_per_agent,gpu_coord_file=str(Path(args.gpu_coord_file).expanduser().resolve()),
                 gpu_job_seconds=args.gpu_job_seconds,idle_seconds=args.idle_seconds,
@@ -112,18 +119,29 @@ def check_machine(config,env):
         elif not os.access(coord.parent,os.W_OK):
             raise ValueError("Cannot create the shared GPU coordination file.")
 
-def preflight(config,env,run):
-    """Machine checks, and every worker's family has at least one provider in providers.env.
+def check_worker_auth(run, worker, env):
+    from native_auth import model_selection, auth_inputs
+    name, kind = worker['name'], worker['kind']
+    state = read(run/name/'.runtime/state.json', {})
+    pool = providers.for_worker(run, name, kind)
+    mode = providers.worker_auth_mode(run, worker, state, pool, env)
+    if mode == 'native':
+        auth_inputs(kind, env, state.get('native_auth_inputs'))
+        if worker.get('model_explicit'):
+            model_selection(kind, worker['model'])
+    return mode
 
-    Providers are not called here: a provider that does not answer is handled by the
-    worker's own failover at launch, the same as any later outage.
-    """
+
+def preflight(config,env,run):
+    """Check executables and local authentication settings without contacting model providers."""
     check_machine(config,env)
     for worker in config["workers"]:
-        kind = worker["kind"]
-        if not providers.for_worker(run, worker["name"], kind):
-            raise ValueError(f"No {kind} provider for {worker['name']} in providers.env: add {kind.upper()}_PROVIDERS=<name> "
-                             f"with {kind.upper()}_<name>_API_KEY and _BASE_URL; no research workers were launched.")
+        mode = check_worker_auth(run, worker, env)
+        if mode == 'native' and worker['kind'] == 'gemini':
+            from native_auth import gemini_context
+            gemini_context(config.get('gemini_context_tokens', 500000))
+        if not (run/'run.json').exists():
+            worker['auth_mode'] = mode
 
 def prepare_workspaces(run,config):
     from common import researcher_instructions
@@ -346,14 +364,14 @@ def parser():
     s=sub.add_parser("start",help="Start a new research group.")
     s.add_argument("problem");s.add_argument("--url",default="https://rstation.ai")
     s.add_argument("--name");s.add_argument("--codex",type=int,default=1);s.add_argument("--claude",type=int,default=1)
-    s.add_argument("--codex-model",default="gpt-6.2-astra");s.add_argument("--claude-model",default="claude-opus-5-5")
+    s.add_argument("--codex-model");s.add_argument("--claude-model")
     s.add_argument("--gemini",type=int,default=1)
-    s.add_argument("--gemini-model",default=NEON_XHIGH)
+    s.add_argument("--gemini-model")
     s.add_argument("--gemini-context-tokens",type=gemini_context_tokens,default=500000)
     s.add_argument("--subagents",type=int,default=0,help="Concurrent assistant slots per researcher (default: 0).")
     s.add_argument('--council',action=argparse.BooleanOptionalAction,default=True,help='Research council (default: on).')
     s.add_argument('--coder',action=argparse.BooleanOptionalAction,default=True,help='Fixed Codex coder (default: on).')
-    s.add_argument('--coder-model',default='gpt-6.2-sol')
+    s.add_argument('--coder-model')
     s.add_argument("--invitation-codes-file",type=Path,help="Private JSON mapping worker names to problem invitation codes.")
     s.add_argument("--instructions-file",type=Path,help="Optional local resource notes appended to the startup prompt.")
     s.add_argument("--storage-gb",type=positive,default=50)
@@ -367,8 +385,8 @@ def parser():
     s.add_argument("--platform-proxy",help="Proxy for rStation access when this host cannot reach it directly.")
     s.add_argument("--research-proxy");s.add_argument("--model-api-proxy",default="direct",help="Proxy URL for model calls; defaults to direct.")
     s.add_argument("--disable-web",action="store_true",help="Disable research web tools and use isolated research instructions.")
-    s.add_argument("--check",action="store_true",help="Validate service, resources and model connectivity without starting research.")
-    s.add_argument('--supervisor',action='store_true',help='Explicitly add a GPT-6 Astra supervisor to this roster (default: no supervisor).')
+    s.add_argument("--check",action="store_true",help="Validate service, resources and local authentication settings without starting research.")
+    s.add_argument('--supervisor',action='store_true',help='Add a Codex supervisor to this roster (default: no supervisor).')
     s.add_argument('--supervisor-invitations-file',type=Path,help='Private JSON mapping invite-only problem names to separate supervisor invitation codes.')
     supervise=sub.add_parser('supervise',help='Assign an optional supervisor to existing researchers.')
     supervise.add_argument('name')
@@ -483,7 +501,8 @@ def main(argv=None):
             print(json.dumps({'enabled_workers':configure(run_dir(args.name),args.profiles)}));return
         if args.command=='coder':
             from coder import Store,configure,start_service
-            run=run_dir(args.name);env=safe_environment()
+            run=run_dir(args.name)
+            env=startup_environment.guardian_runtime(run,safe_environment()) if args.action!='status' else {}
             if args.action in {'enable','disable'}:
                 configure(run,args.worker,args.action=='enable',env,model=args.model,
                           limits={k:getattr(args,k) for k in ('turn_seconds','attempt_seconds','max_attempts')})
@@ -503,7 +522,7 @@ def main(argv=None):
                 from capabilities import restore
                 if not args.from_run:raise ValueError('Provide --from-run with the saved source run.')
                 restore(run,'council',args.from_run)
-            env=safe_environment()
+            env=startup_environment.guardian_runtime(run,safe_environment())
             if args.action in {'enable','disable'}:
                 configure(run,args.worker,args.action=='enable',env,
                     models=json.loads(args.models_file.read_text()) if args.models_file else None,
@@ -533,8 +552,7 @@ def main(argv=None):
                     os.environ.update(env)
             if args.check_startup:
                 for worker in read(run / 'run.json')['workers']:
-                    if not providers.for_worker(run, worker['name'], worker['kind']):
-                        raise ValueError(f"No {worker['kind']} provider for {worker['name']} in providers.env.")
+                    check_worker_auth(run, worker, os.environ)
                     executable(worker['kind'], os.environ)
                 return
             controller(args.run,args.keep_experiments,upgrade_witness_fd=args.upgrade_witness_fd,
@@ -558,8 +576,15 @@ def main(argv=None):
             if os.geteuid() != 0:
                 env=startup_environment.from_shell(env)
             preflight(config,env,run)
-            if args.supervisor and not any(w['kind']=='codex' and w['model']=='gpt-6-astra' for w in config['workers']):
-                preflight({**config,'workers':[dict(name='supervisor',kind='codex',model='gpt-6-astra',gpus=[])]},env,run)
+            if config.get('coder'):
+                from coder import check_access
+                check_access(run, config['workers'], env)
+            if config.get('council'):
+                from council import check_access
+                check_access(run, config['workers'], env)
+            if args.supervisor:
+                preflight({**config,'workers':[dict(name='supervisor',kind='codex',model='gpt-6-astra',gpus=[])]},
+                          env, run_dir(config['name']+'_supervisor'))
             if args.check:print("All startup checks passed. No research agents registered or launched.");return
             run.mkdir(parents=True,mode=0o700,exist_ok=False)
             if os.geteuid() != 0:

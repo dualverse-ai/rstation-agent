@@ -93,6 +93,31 @@ def _read(path):
         raise ValueError(f'No provider file at {path}. List providers in it, cheapest first.') from None
 
 
+def _launch_settings(path, family, *, order_only=False):
+    """Read the established env format and flag malformed empty-route intent."""
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return {}
+    values = _settings('\n'.join(lines))
+    prefix = family.upper() + '_'
+    order_key = prefix + 'PROVIDERS'
+    # Existing enabled API configurations keep their original parsing semantics.
+    # Only inspect malformed lines when they could otherwise select native auth.
+    if not values.get(order_key, '').strip():
+        for line in lines:
+            stripped = line.strip()
+            candidate = stripped.removeprefix('export ')
+            if candidate.upper().startswith(prefix):
+                assignment = _assignment(stripped)
+                if order_only and not candidate.upper().startswith(order_key):
+                    continue
+                if (assignment is None or candidate != stripped or not candidate.startswith(prefix)
+                        or assignment[1].strip() and not values.get(assignment[0], '').strip()):
+                    raise ValueError(f'Malformed {family} setting in {FILE}.')
+    return values
+
+
 def _names(listed, family, where):
     names = []
     for name in (part.strip() for part in listed.split(',')):
@@ -146,12 +171,10 @@ def _provider(values, family, name):
                     values.get(prefix + 'HTTPS_PROXY', '').strip())
 
 
-def load(path):
-    """Return {family: [Provider, ...]} in the order the file lists them.
-
-    A family with no PROVIDERS line is absent. A listed name missing its key or address
-    is an error that names the provider, never the value.
-    """
+def load(path, *, missing_ok=False):
+    """Return enabled providers, retaining the inventory reader's semantics."""
+    if missing_ok and not path.exists():
+        return {}
     values = _read(path)
     result = {}
     for family in FAMILIES:
@@ -159,6 +182,23 @@ def load(path):
         if names:
             result[family] = [_provider(values, family, name) for name in names]
     return result
+
+
+class DisabledPool(list):
+    """Explicit configuration with no enabled providers (also an empty list)."""
+
+
+def _pool(values, family, path):
+    listed = values.get(f'{family.upper()}_PROVIDERS', '').strip()
+    names = _names(listed, family, path)
+    if names:
+        return [_provider(values, family, name) for name in names]
+    prefix = family.upper() + '_'
+    if any(value.strip() for key, value in values.items() if key.startswith(prefix)):
+        if values.get(retired_names_key(family), '').strip() or values.get(order_scope_key(family)) == 'global':
+            return DisabledPool()
+        raise ValueError(f'{family} has explicit settings but no enabled providers in {FILE}.')
+    return []
 
 
 def for_worker(run, worker, family):
@@ -172,18 +212,45 @@ def for_worker(run, worker, family):
     explicit order makes the main order authoritative for this file and family.
     """
     main = path_for(run)
-    values = _read(main)
+    values = _launch_settings(main, family)
     order_key = f'{family.upper()}_PROVIDERS'
     if values.get(order_scope_key(family)) != 'global':
         blocked = set(_names(values.get(retired_names_key(family), ''), family, main))
         for override in (Path(run) / worker / FILE, Path(run) / FILE):
-            if override.is_file():
-                names = _names(_read(override).get(order_key, ''), family, override)
-                names = [name for name in names if name not in blocked]
-                if names:
-                    return [_provider(values, family, name) for name in names]
-    names = _names(values.get(order_key, ''), family, main)
-    return [_provider(values, family, name) for name in names]
+            listed = _launch_settings(override, family, order_only=True).get(order_key, '').strip()
+            names = _names(listed, family, override)
+            if listed and not names:
+                raise ValueError(f'Invalid {family} override order in {FILE}.')
+            enabled = [name for name in names if name not in blocked]
+            if enabled:
+                return [_provider(values, family, name) for name in enabled]
+    return _pool(values, family, main)
+
+
+def auth_mode(pool, saved=None, *, previously_launched=False):
+    """Keep a saved conversation on its original authentication path."""
+    if isinstance(pool, DisabledPool):
+        raise ValueError(f'No enabled providers in {FILE}; the family is explicitly disabled.')
+    mode = 'api' if pool else 'native'
+    expected = saved if saved is not None else 'api' if previously_launched else None
+    if expected is not None and mode != expected:
+        raise ValueError(f'Saved {expected} authentication requires its original setup. Check {FILE}.')
+    return mode
+
+
+def check_legacy_environment(family, pool, environment):
+    prefix = f'RSTATION_WORKER_{family.upper()}_'
+    if not pool and any(environment.get(prefix + backup + field, '').strip()
+                        for backup in ('', 'BACKUP_') for field in PROVIDER_FIELDS):
+        raise ValueError(f'{family} has legacy API environment settings. Configure its routes in {FILE}.')
+
+
+def worker_auth_mode(run, worker, state, pool, environment):
+    check_legacy_environment(worker['kind'], pool, environment)
+    # Legacy run files were created by a launcher that required explicit API routes.
+    legacy_run = 'model_explicit' not in worker and (Path(run)/'run.json').is_file()
+    return auth_mode(pool, state.get('auth_mode') or worker.get('auth_mode'),
+                     previously_launched=bool(legacy_run or state.get('launches') or state.get('token')))
 
 
 def ordered(providers, state, now):
@@ -243,5 +310,5 @@ def describe(providers):
 
 def refresh(path):
     """Re-read the file and report. Workers use the new list at their next launch."""
-    providers = load(path)
+    providers = load(path, missing_ok=True)
     return describe(providers) + '\nWorkers use this list at their next launch; nothing was restarted.'

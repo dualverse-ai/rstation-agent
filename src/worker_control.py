@@ -540,6 +540,9 @@ def queue_request(run, name, *, expected_revision, model=None, provider_route=No
         config = read(run / 'run.json', {})
         state = read(folder / 'state.json', {})
         base = base_settings(config, name)
+        if model is not None and state.get('auth_mode') == 'native':
+            from native_auth import model_selection
+            model_selection(base['worker']['kind'], model)
         control = state.get('worker_control', {})
         spec = dict(expected_revision=expected_revision, model=model, provider_route=provider_route,
                     change_route=change_route, restart=restart)
@@ -765,6 +768,8 @@ def _process_requests(manager):
                 base_sha256=request['base_sha256'])
             updated.update(token=request['session_id'], pid=None, resumes=0, next=0,
                            status='paused' if (folder / 'PAUSE').exists() else 'continuing')
+            if state.get('auth_mode') == 'native' and request['spec']['model'] is not None:
+                updated['native_model'] = request['spec']['model']
             updated.pop('gemini_recovery_route', None)
             updated.pop('blocked_reason', None)
             updated.pop('worker_control_hold', None)

@@ -17,13 +17,14 @@ from antigravity import (AntigravityResume, prepare_profile, completed_turn,
 
 import route_success
 import providers
+import native_auth
 
 from common import ROOT, SOURCE, read, save, initial_prompt, pid_token, alive, workspace_bytes, url
 from proxy import Router
 from provider_relay import ProviderRelay
 from subagents import reasoning_effort, codex_delegation_config, assistant_instructions
 from station import constants, runtime_api_config
-from station.workers.cli import ClaudeCliWorkerBackend, detect_cli_worker_executable
+from station.workers.cli import ClaudeCliWorkerBackend
 from station.workers.job_manager import CliJobManager, CliJobSession, CliJobState, CliJobLaunchSpec, CliJobFailure
 
 BACKOFF = [10,20,40,60,120,300,300,300,300,300,300,300,300,300]
@@ -85,15 +86,18 @@ def routes(kind, env):
 
 def executable(kind, env):
     env=dict(env)
-    parts=[str(Path.home()/".local/bin"),str(Path.home()/".local/claude-cli/node_modules/.bin")]
-    parts.extend(str(p) for p in (Path.home()/".nvm/versions/node").glob("*/bin"))
+    home = Path(env.get("HOME") or Path.home())
+    parts=[str(home/".local/bin"),str(home/".local/claude-cli/node_modules/.bin")]
+    parts.extend(str(p) for p in (home/".nvm/versions/node").glob("*/bin"))
     env["PATH"]=":".join(parts+[env.get("PATH","")])
-    if kind == "gemini":
-        binary = env.get("ANTIGRAVITY_BIN_PATH") or shutil.which("agy", path=env["PATH"])
-        if not binary or not os.access(binary, os.X_OK):
-            raise FileNotFoundError("Antigravity CLI not found. Install agy or set ANTIGRAVITY_BIN_PATH.")
-        return binary, env["PATH"]
-    return detect_cli_worker_executable(kind,env),env["PATH"]
+    name, key = {'gemini': ('agy', 'ANTIGRAVITY_BIN_PATH'), 'codex': ('codex', 'CODEX_BIN_PATH'),
+                 'claude': ('claude', 'CLAUDE_BIN_PATH')}[kind]
+    override = env.get(key)
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return os.path.abspath(override), env['PATH']
+    if binary := shutil.which(name, path=env['PATH']):
+        return os.path.abspath(binary), env['PATH']
+    raise FileNotFoundError(f'{name} executable not found. Set {key} or add it to PATH.')
 
 class ClaudeResume(ClaudeCliWorkerBackend):
     supports_resume=True
@@ -212,7 +216,8 @@ class ResearchManager(CliJobManager):
             elif state.get("launches") and (state.get("token") or state["launches"] > state.get("session_recovery", {}).get("launch", -1)):
                 transcript=self.run/name/".runtime"/f"launch_{state['launches']:06d}"/"transcript.jsonl"
                 recovered=self._get_cli_job_backend(worker["kind"]).extract_resume_token(str(transcript))
-                if recovered and worker['kind'] == 'gemini' and state.get('token') and state['token'] != recovered:
+                if (recovered and (worker['kind'] == 'gemini' or state.get('auth_mode') == 'native')
+                        and state.get('token') and state['token'] != recovered):
                     if not state.get('blocked_reason'):
                         state.update(status='blocked', blocked_reason='session_identity_conflict')
                         save(path, state)
@@ -291,6 +296,9 @@ class ResearchManager(CliJobManager):
         family = self.worker(name)['kind']
         return providers.for_worker(self.run, name, family)
 
+    def auth_mode(self, name, pool):
+        return providers.worker_auth_mode(self.run, self.worker(name), self.states[name], pool, self.env)
+
     def persist(self,name):
         save(self.run/name/".runtime/state.json",self.states[name])
     def log(self,name,text):
@@ -346,23 +354,28 @@ class ResearchManager(CliJobManager):
         worker = self.worker(name)
         try:
             pool = self.provider_pool(name)
-        except (OSError, ValueError):
+            mode = self.auth_mode(name, pool)
+            if mode == 'native':
+                self._native_model(worker, s)
+                inputs = native_auth.auth_inputs(worker['kind'], self.env, s.get('native_auth_inputs'))
+                if worker['kind'] == 'gemini':
+                    current = read(self.run/'run.json', self.config)
+                    context = native_auth.gemini_context(current.get('gemini_context_tokens', 500000),
+                                                        s.get('native_context_tokens', 0))
+        except (OSError, ValueError) as exc:
             now = time.monotonic()
             if now >= self._gemini_route_log_after.get(name, 0):
-                self.log(name, 'Launch deferred. Check providers.env.')
+                detail = str(exc) if isinstance(exc, ValueError) else ''
+                self.log(name, f'Launch deferred. Check providers.env. {detail}'.rstrip())
                 self._gemini_route_log_after[name] = now + 60
             return None
         self._gemini_route_log_after.pop(name, None)
-        if worker['kind'] == 'gemini' and not self.probe:
+        if mode == 'api' and worker['kind'] == 'gemini' and not self.probe:
             from gemini_failed_claim import first_resume_allowed
             if not first_resume_allowed(self, name, s, pool, decision):
                 return None
-        ordered = providers.ordered(pool, s, time.time())
-        if not ordered:
-            self.log(name, f"No {worker['kind']} providers configured in providers.env.")
-            return None
-        selected = ordered[0]
-        if worker['kind'] == 'gemini' and not self.probe:
+        selected = providers.ordered(pool, s, time.time())[0] if pool else None
+        if selected and worker['kind'] == 'gemini' and not self.probe:
             from gemini_failover import choose
             rotation = s.get('gemini_rotation', {})
             if rotation.get('next_key') and rotation['next_key'] in {provider.name for provider in pool}:
@@ -374,7 +387,12 @@ class ResearchManager(CliJobManager):
             if selected is None:
                 return None
         s.update(spawn=decision.spawn_count,resumes=decision.resume_count,launches=s["launches"]+1,
-                 status="starting",route_count=decision.endpoint_resume_count or 0)
+                 status="starting",route_count=decision.endpoint_resume_count or 0,auth_mode=mode)
+        if mode == 'native':
+            s['native_model'] = self._native_model(worker, s)
+            s['native_auth_inputs'] = inputs
+            if worker['kind'] == 'gemini':
+                s['native_context_tokens'] = context
         if fresh.get('phase') == 'ready':
             s['launches']=int(session_id.removeprefix('launch_'))
             fresh.update(phase='started',launch=session_id)
@@ -383,8 +401,16 @@ class ResearchManager(CliJobManager):
         else:
             self.persist(name)
         return {**s, 'route_launch': (pool, selected)}
+
+    @staticmethod
+    def _native_model(worker, state):
+        model = state.get('native_model', worker['model'] if worker.get('model_explicit') else '')
+        return native_auth.model_selection(worker['kind'], model)
+
     def _build_cli_job_launch_spec(self,name,session_id,decision,claimed):
         w=self.worker(name);work=(self.run/name).resolve()
+        if claimed.get('auth_mode') == 'native':
+            return self._build_native_launch(name, work, session_id, decision, claimed)
         for part in (".home",".codex",".claude",".cache",".tmp"): (work/part).mkdir(exist_ok=True)
         fresh=claimed.get('fresh_session', {})
         explicit_fresh=fresh.get('phase')=='started' and not decision.is_resume
@@ -439,6 +465,15 @@ class ResearchManager(CliJobManager):
                        ("HTTP_PROXY","HTTPS_PROXY","http_proxy","https_proxy")}
         # Credentials stay in memory and child environments, never run.json.
         env={k:v for k,v in self.env.items() if not any(x in k.upper() for x in ("API_KEY","AUTH_TOKEN","ACCESS_TOKEN","BASE_URL","PROXY")) and not k.startswith("BACKUP_")}
+        env.pop(native_auth.MODE_ENV, None)
+        # Direct CLI inputs are now forwarded through the controller in
+        # memory. The API path must retain its own explicit authentication.
+        from startup_environment import SETTINGS
+        for key in native_auth.NATIVE_INPUTS - SETTINGS:
+            env.pop(key, None)
+        for key in native_auth.HOME_SETTINGS - {'HOME', 'USER', 'LOGNAME'}:
+            env.pop(key, None)
+        env.pop('GEMINI_CLI_HOME', None)
         if os.geteuid() != 0 and not self.probe:
             from startup_environment import SERVICE_AUTH_SETTINGS
             env.update({key: self.env[key] for key in SERVICE_AUTH_SETTINGS if key in self.env})
@@ -494,6 +529,46 @@ class ResearchManager(CliJobManager):
             env.update(CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=str(self.config["subagents"]),
                        CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH="1",CLAUDE_CODE_SUBAGENT_MODEL=w["model"],
                        CLAUDE_CODE_EFFORT_LEVEL=reasoning_effort("claude",w["model"]))
+        if not self.probe:
+            env = self._relay_environment(name, work, session_id, family, w['model'],
+                                          launch_pool, selected, current, env)
+        return self._research_launch_spec(name, work, session_id, decision, claimed, current, env,
+                                          w['model'], f'provider {selected.name}', explicit_fresh)
+
+    def _build_native_launch(self, name, work, session_id, decision, claimed):
+        w = self.worker(name)
+        model = claimed['native_model']
+        current = read(self.run/'run.json', self.config)
+        env = native_auth.environment(self.env, w['kind'])
+        self._provider_secrets.update(value for key, value in env.items()
+                                      if key in native_auth.NATIVE_INPUTS and
+                                      any(part in key for part in ('KEY', 'TOKEN', 'AUTH', 'HEADERS')))
+        (work/'.tmp').mkdir(exist_ok=True)
+        env.update(TMPDIR=str(work/'.tmp'), PATH=str(work/'.venv/bin')+':'+self.bin_paths[w['kind']][1],
+                   PYTHONUNBUFFERED='1', VIRTUAL_ENV=str(work/'.venv'), CUDA_VISIBLE_DEVICES='',
+                   OMP_NUM_THREADS='5', OPENBLAS_NUM_THREADS='5', MKL_NUM_THREADS='5',
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+        for key in ('CONDA_PREFIX', 'CONDA_DEFAULT_ENV', 'PYTHONHOME'):
+            env.pop(key, None)
+        if self.config.get('live_input', False) and not self.probe:
+            env['RSTATION_WORKER_LIVE_INPUT'] = '1'
+        if w['kind'] == 'gemini':
+            env[native_auth.CONTEXT_ENV] = str(claimed['native_context_tokens'])
+            from council import enabled
+            from coder import enabled as coder_enabled
+            current_worker = next((v for v in current['workers'] if v['name'] == name), w)
+            prepare_profile(work, self.config.get('disable_web', False),
+                            council=enabled(current, current_worker), coder=coder_enabled(current, current_worker),
+                            native=True)
+        if w['kind'] == 'claude' and self.config.get('subagents', 0):
+            env.update(CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=str(self.config['subagents']),
+                       CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH='1')
+        return self._research_launch_spec(name, work, session_id, decision, claimed, current, env,
+                                          model, 'native CLI login')
+
+    def _research_launch_spec(self, name, work, session_id, decision, claimed, current, env,
+                              model, authentication, explicit_fresh=False):
+        w = self.worker(name)
         from capabilities import install_skills
         current_worker=next((v for v in current.get('workers',[]) if v['name']==w['name']),w)
         if not self.probe:install_skills(self.run,current,current_worker)
@@ -504,15 +579,13 @@ class ResearchManager(CliJobManager):
             prompt+="\nYour previous session was interrupted. Read CONTINUATION.md and your saved notes, reuse your account and workspace, and continue the existing research.\n"
             if claimed.get("session_recovery"):
                 prompt+="The preserved previous session state and continuation are in .runtime/session-recovery/. Check existing experiments before launching anything new.\n"
-        self.log(name,f"{'Resuming' if decision.is_resume else 'Starting'} {w['model']}; provider {selected.name}; {session_id}")
-        if not self.probe:
-            env = self._relay_environment(name, work, session_id, family, w['model'],
-                                          launch_pool, selected, current, env)
-        return CliJobLaunchSpec(self.bin_paths[w["kind"]][0],str(work/".runtime"/session_id),w["kind"],w["model"],str(work),str(work),prompt,env,
+        self.log(name,f"{'Resuming' if decision.is_resume else 'Starting'} {model or 'CLI default'} ({authentication}, {session_id})")
+        native = env.get(native_auth.MODE_ENV) == '1'
+        effort = () if native else ('model_reasoning_effort='+json.dumps(reasoning_effort("codex",model)),)
+        return CliJobLaunchSpec(self.bin_paths[w["kind"]][0],str(work/".runtime"/session_id),w["kind"],model,str(work),str(work),prompt,env,
                 network_access=not self.config.get("disable_web",False),
-                codex_config_overrides=('features.enable_request_compression=false',
-                    'model_reasoning_effort='+json.dumps(reasoning_effort("codex",w["model"]))) +
-                (codex_delegation_config(work,w["model"],self.config.get("subagents",0),self.config.get("disable_web",False)) if w["kind"]=="codex" else ()) +
+                codex_config_overrides=('features.enable_request_compression=false',) + effort +
+                (codex_delegation_config(work,'' if native else model,self.config.get("subagents",0),self.config.get("disable_web",False)) if w["kind"]=="codex" else ()) +
                 (('features.apps=false','mcp_servers={}') if self.config.get("disable_web") else ()))
 
     def _relay_environment(self, name, work, session_id, family, model, pool, selected, config, env):
@@ -549,7 +622,8 @@ class ResearchManager(CliJobManager):
                 else:pending.add(key)
     @staticmethod
     def _prepare_cli_job_launch(spec,decision,backend_getter):
-        prepared=CliJobManager._prepare_cli_job_launch(spec,decision,backend_getter)
+        prepared=CliJobManager._prepare_cli_job_launch(native_auth.preparation_spec(spec),decision,backend_getter)
+        prepared=native_auth.prepare_command(spec,prepared)
         # Native trusted researchers need to use the host-wide GPU coordinator.
         # The isolated benchmark launcher remains a separate container boundary.
         if spec.backend=="codex":
@@ -565,7 +639,7 @@ class ResearchManager(CliJobManager):
                      "--model",spec.model_name,"--conversation",decision.resume_token or "",
                      "--",*prepared.command]
             prepared=replace(prepared,command=command,stdin_text=None)
-        elif spec.backend == "gemini" and not spec.env.get('RSTATION_PROVIDER_RELAY'):
+        elif spec.backend == "gemini" and not (spec.env.get('RSTATION_PROVIDER_RELAY') or spec.env.get(native_auth.MODE_ENV)):
             from gemini_stream import wrap_neon_launch
             prepared = wrap_neon_launch(prepared, spec.model_name)
         compact_sid = spec.env.get("RSTATION_CLAUDE_COMPACT")
@@ -794,7 +868,8 @@ class ResearchManager(CliJobManager):
             if checkpoint_cancellation(self, name, session):
                 return retry_checkpoint_cancellation(self, name)
             return block(self, name, 'gemini_unclassified_failure')
-        if gemini and sid and self.config.get('live_input') and CONTEXT.search(str(result.get('error', ''))):
+        native = state.get('auth_mode') == 'native'
+        if gemini and not native and sid and self.config.get('live_input') and CONTEXT.search(str(result.get('error', ''))):
             rotation = state.setdefault('gemini_rotation', {})
             if rotation.get('compact_sid') != sid:
                 rotation.update(compact_sid=sid, compact_pending=True, await_idle=True)
@@ -808,9 +883,19 @@ class ResearchManager(CliJobManager):
         self._retry_legacy_hold(name, finished=True)
         if state.get('blocked_reason') in RECOVERY_HOLDS:
             return
+        if native:
+            self._retry_same_auth(name, sid)
+            return
+        try:
+            pool = self.provider_pool(name)
+        except (OSError, ValueError):
+            pool = []
+        if not pool:
+            self._retry_same_auth(name, sid)
+            return
         from claude_compaction import schedule as schedule_compaction
         if session is not None and schedule_compaction(self,name,session,failure):return
-        if self._maybe_recover_session(name,session,failure):return
+        if self._maybe_recover_session(name,session,failure,configured=pool):return
         if state.get('blocked_reason') in RECOVERY_HOLDS:
             return
         if failure.category == 'session_unavailable' and not gemini and sid:
@@ -831,11 +916,15 @@ class ResearchManager(CliJobManager):
         rotation = state.setdefault('gemini_rotation', {}) if gemini else {}
         if gemini and rotation.get('scheduled_launch') == state.get('launches'):
             return
-        pool = self.provider_pool(name)
         selected = state.get('launch_route_id')
         providers.failed(pool, state, selected, now)
         if gemini:
             rotation.update(next_key=state.get('route_current'), scheduled_launch=state.get('launches'), await_idle=True)
+        self._retry_same_auth(name, sid)
+
+    def _retry_same_auth(self, name, sid):
+        state = self.states[name]
+        now = time.time()
         attempts = state.get('retry_streak', 0) + 1
         adoption = state.get('session_adoption', {})
         if adoption.get('status') == 'running':
@@ -889,6 +978,10 @@ class ResearchManager(CliJobManager):
         state = self.states[name]
         if state.get('blocked_reason') in RECOVERY_HOLDS:
             return
+        if state.get('auth_mode') == 'native':
+            state['last_success'] = now
+            state.pop('retry_streak', None)
+            return
         relay = self.provider_relays.get(name)
         if relay is not None and relay.last_route:
             state['launch_route_id'] = relay.last_route
@@ -903,7 +996,7 @@ class ResearchManager(CliJobManager):
         state.get('gemini_rotation', {}).pop('next_key', None)
         route_success.record(self.run, pool, now, 3600)
 
-    def _maybe_recover_session(self,name,session,failure):
+    def _maybe_recover_session(self,name,session,failure,*,configured=None):
         state = self.states[name]
         token = state.get('token') or failure.resume_token
         if self.probe or not token:
@@ -930,7 +1023,8 @@ class ResearchManager(CliJobManager):
         if (group := getattr(getattr(session, 'process', None), 'pid', None)) is not None:
             streak['process_group'] = group
         state['session_failure_streak'] = streak
-        configured = self.provider_pool(name)
+        if configured is None:
+            configured = self.provider_pool(name)
         pool = self._recovery_routes(name, configured)
         confirmations = state.get('missing_session_routes', {})
         if confirmations.get('pool') != pool or confirmations.get('token') != token:
@@ -1109,6 +1203,9 @@ class ResearchManager(CliJobManager):
             session.transcript_idle_timeout_reason="Provider retries without research progress exceeded the idle limit."
             if session.backend=="claude":
                 session.claude_watchdog_sid=state.get("token")
+            if state.get('auth_mode') == 'native':
+                self.log(name, 'CLI retry notices continued without research progress. Resuming the saved native conversation.')
+                continue
             if session.backend=="gemini":
                 state["gemini_recovery_route"]=state.get("launch_route_id")
                 self.persist(name)
@@ -1117,9 +1214,9 @@ class ResearchManager(CliJobManager):
     def _cli_job_idle_timeout_reason(self,name,session,idle,limit):
         return f"No transcript growth for {idle}s (limit {limit}s)."
     def _on_cli_job_idle_timeout(self,name,session,reason,*_):
-        self.states[name]["kill_after"]=time.time()+10
-        if session.backend=="gemini":
-            state=self.states[name]
+        state = self.states[name]
+        state["kill_after"]=time.time()+10
+        if session.backend=="gemini" and state.get('auth_mode') != 'native':
             state["gemini_recovery_route"]=state.get("launch_route_id")
             self.persist(name)
             self.log(name,"Gemini stream stalled without live tool/experiment work; rotating provider and resuming the same conversation.")
@@ -1178,7 +1275,7 @@ class ResearchManager(CliJobManager):
                             continue
                         token = next(iter(identities), None)
                         self._record_gemini_event(name,e,now)
-                    if adopted_wrapper and token and token != state.get('token'):
+                    if (adopted_wrapper or state.get('auth_mode') == 'native' and state.get('token')) and token and token != state.get('token'):
                         session.gemini_identity_conflict = True
                         state.update(status='blocked', blocked_reason='session_identity_conflict')
                         self.persist(name)
@@ -1190,6 +1287,9 @@ class ResearchManager(CliJobManager):
                             sync_directory(self.run/name/'.runtime')
                     elif token:
                         state["token"]=token
+                    if state.get('auth_mode') == 'native' and not state.get('native_model') and token:
+                        if model := native_auth.reported_model(session.backend, e):
+                            state['native_model'] = model
                     if e.get('type') == 'rstation.turn_succeeded' and not state.get('blocked_reason'):
                         self._record_route_success(name, now)
                     # Record native retries without treating them as research
