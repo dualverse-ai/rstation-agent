@@ -6,7 +6,7 @@ import sys
 import subprocess
 import copy
 
-from common import ROOT, alive, initial_prompt, lock, read, save
+from common import ROOT, SOURCE, alive, initial_prompt, lock, read, save
 from council import Store as CouncilStore, worker_cli as helper_cli, TERMINAL
 import providers
 
@@ -197,7 +197,7 @@ def launch_task(run,worker,name):
         env=_launch_environment(run,read(store.root/'environment.json',{}))
         if not env:raise ValueError('Coder launch settings are missing.')
         with (task/'runner.log').open('ab') as log:
-            p=subprocess.Popen([sys.executable,str(ROOT/'coder_service.py'),'task',str(Path(run).resolve()),worker,name],
+            p=subprocess.Popen([sys.executable,str(SOURCE/'coder_service.py'),'task',str(Path(run).resolve()),worker,name],
                 cwd=Path(run)/worker,env=env,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
         from common import pid_token
         save(task/'runner.json',dict(pid=p.pid,token=pid_token(p.pid)))

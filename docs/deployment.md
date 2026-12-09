@@ -14,6 +14,8 @@ Set `RSTATION_GEMINI_TOOL_RESULT_HOSTS` to the comma-separated exact upstream ho
 
 ## Fleet dashboard
 
+Use the optional `site.local.json` to configure installation-specific settings. Start from `site.local.example.json` and keep the file at the checkout root. Set `profile_env_paths` to give the collector a list of files to read on each SSH host. It expands home-relative paths on that host and applies later files over earlier ones. The `stream_relay_hosts` field lists upstream hostnames for Gemini stream compatibility.
+
 Use `fleet.example.json` as the schema for a private fleet config. Supply your existing SSH aliases and toolkit directories, the previous dashboard port if clients rely on it, and an optional loopback GPU pool URL. A port of zero selects a free loopback port. The dashboard prints the assigned port on startup.
 
 The collector looks for literal provider-specific assignments in the toolkit's `.env` and optional `.internal/provider.env`. If an installation used a separate account-level provider profile, place the same approved assignments at the new ignored toolkit path before switching collector source. Keep its permissions private. Package indexes and download proxies belong in your existing package-manager and account configuration. [Fleet dashboard](dashboard.md)

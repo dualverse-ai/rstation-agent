@@ -14,9 +14,27 @@ import sys
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import restart_transition as rt
 from common import read, save
+
+
+def test_successor_workspace_preparation_imports_from_clean_environment(tmp_path, monkeypatch):
+    from launcher import build_config, parser
+
+    run = tmp_path / 'successor'
+    config = build_config(parser().parse_args([
+        'start', 'example_problem', '--codex', '1', '--claude', '0', '--gemini', '0',
+        '--no-council', '--no-coder',
+    ]), {'category': 'open_ended'})
+    save(run / 'run.json', config)
+    python = run / 'codex_1/.venv/bin/python'
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    monkeypatch.setattr(rt, 'as_user', lambda _: [])
+    rt.prepare_successor_workspace(run, 'example', {'PATH': os.defpath})
+    assert (run / 'codex_1/gpu-run').stat().st_mode & 0o100
+    assert (run / 'codex_1/RESEARCH_INSTRUCTIONS.md').is_file()
 
 
 def test_rollback_waits_for_successor_gpu_helpers_before_resuming_old(tmp_path, monkeypatch):

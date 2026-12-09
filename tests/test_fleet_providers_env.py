@@ -43,8 +43,11 @@ def cli_fixture(tmp_path, hosts):
     # Execute the exact checked-out entry point with disposable site settings.
     app = tmp_path / 'app'
     app.mkdir()
-    for filename in ('fleet_dashboard.py', 'fleet_collect.py', 'site_config.py'):
-        shutil.copyfile(REPO / filename, app / filename)
+    source = app / 'src'
+    source.mkdir()
+    for filename in ('fleet_dashboard.py', 'fleet_collect.py', 'site_config.py', 'common.py'):
+        shutil.copyfile(REPO / 'src' / filename, source / filename)
+    shutil.copyfile(REPO / 'fleet_dashboard.py', app / 'fleet_dashboard.py')
     (app / 'site.local.json').write_text('{}')
     config = tmp_path / 'fleet.json'
     config.write_text(json.dumps({'hosts': hosts}))
@@ -76,10 +79,10 @@ result = subprocess.run([sys.executable, *args[1:]],
 sys.stdout.buffer.write(result.stdout)
 ''')
     transport.chmod(0o755)
+    environment = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
+    environment['PATH'] = str(tmp_path)
     return [sys.executable, str(app / 'fleet_dashboard.py'), '--config', str(config),
-            '--data', str(tmp_path / 'data'), '--once'], {
-                **os.environ, 'PATH': str(tmp_path),
-            }
+            '--data', str(tmp_path / 'data'), '--once'], environment
 
 
 def run_once(command, env):

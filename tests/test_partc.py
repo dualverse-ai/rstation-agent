@@ -1,8 +1,9 @@
-"""Synthetic H6 transition cases; no native provider or machine access."""
+"""Synthetic controller transitions using local fixture processes."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import signal
@@ -15,9 +16,8 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 TARGET = HERE.parent
-REVISIONS = dict(ngram='3a494b9247f80a15', genneon='28a02b20d97f1358',
-                 genopus='813cc08588d33c86', math='6c53a9db66bd00da')
-sys.path.insert(0, str(TARGET))
+BASELINE_ROLES = ('gemini_legacy', 'gemini_current', 'claude_legacy', 'gemini_alternate')
+sys.path[:0] = [str(TARGET / 'src'), str(TARGET)]
 
 import controller_upgrade
 from common import alive, pid_token, read, save
@@ -48,13 +48,15 @@ for event in [
 
 def copy_release(tree, copy):
     shutil.copytree(tree, copy, ignore=shutil.ignore_patterns(
-        '__pycache__', '.git', '.venv', '.env', 'agent_data'))
+        '__pycache__', '.git', '.venv', '.env', '.env.*', '.internal',
+        '.personal-cli', '.codex', '.claude', '.gemini', '.home', 'agent_data',
+        'providers.env', 'providers.*.env', 'site.local.json'))
 
 
 def revision(tree):
     return subprocess.check_output(
         [sys.executable, '-B', '-c', 'from controller_guard import code_revision; print(code_revision())'],
-        cwd=tree, env={'PATH': os.defpath}, text=True).strip()
+        cwd=tree, env={'PATH': os.defpath, 'PYTHONPATH': str(tree / 'src')}, text=True).strip()
 
 
 @pytest.fixture(scope='session')
@@ -63,22 +65,24 @@ def releases(tmp_path_factory):
     base = os.environ.get('RSTATION_PARTC_OVERLAY_BASE')
     if not private or not base:
         pytest.skip('Set RSTATION_PARTC_BASELINES and RSTATION_PARTC_OVERLAY_BASE for private qualification')
+    manifest = TARGET / '.internal/partc-revisions.json'
+    if not manifest.is_file():
+        pytest.skip('Private qualification requires .internal/partc-revisions.json')
+    baselines = json.loads(manifest.read_text())
     root = tmp_path_factory.mktemp('releases')
     sources = {}
-    for name, expected in REVISIONS.items():
+    for name in BASELINE_ROLES:
+        folder = baselines[name]['directory']
+        expected = baselines[name]['revision']
+        assert re.fullmatch(r'[\w-]+', folder) and re.fullmatch(r'[0-9a-f]{16}', expected)
         copy = root / name
         copy_release(Path(base), copy)
-        for source in (Path(private) / name).glob('*.py'):
+        for source in (Path(private) / folder).glob('*.py'):
             shutil.copyfile(source, copy / source.name)
         computed = revision(copy)
         assert computed == expected
         sources[name] = copy
     return sources
-
-
-@pytest.mark.parametrize('name', REVISIONS)
-def test_private_revision(releases, name):
-    assert revision(releases[name]) == REVISIONS[name]
 
 
 def until(check, timeout=14):
@@ -103,11 +107,22 @@ def make_bundle(tmp_path):
     copy_release(shared, bundle)
     shutil.copytree(shared / '.venv', bundle / '.venv')
     manifest = bundle / 'release.sha256'
-    names = ('main.py', 'controller_guard.py', 'controller_upgrade.py',
-             'startup_environment.py', 'common.py', 'gpu.py')
+    names = ('main.py', 'src/launcher.py', 'src/controller_guard.py', 'src/controller_upgrade.py',
+             'src/startup_environment.py', 'src/common.py', 'src/gpu.py')
     manifest.write_text(''.join(f'{hashlib.sha256((bundle / name).read_bytes()).hexdigest()}  {name}\n'
                                 for name in names))
     return shared, bundle, manifest
+
+
+def test_current_bundle_manifest_matches_source_layout(tmp_path, monkeypatch):
+    shared, bundle, manifest = make_bundle(tmp_path)
+    monkeypatch.setattr(controller_upgrade, 'checked_path', lambda path: path.resolve(strict=True))
+    assert revision(shared) == revision(bundle) == TARGET_REVISION
+    assert controller_upgrade.verified_manifest(bundle, manifest)
+    manifest.write_text(''.join(line for line in manifest.read_text().splitlines(keepends=True)
+                                if not line.endswith('  src/launcher.py\n')))
+    with pytest.raises(ValueError, match='omits required source files'):
+        controller_upgrade.verified_manifest(bundle, manifest)
 
 
 class Roster:
@@ -119,7 +134,7 @@ class Roster:
         self.run = work.parent
         self.worker = NAME
         state = manager.states[NAME]
-        if name == 'genopus':
+        if name == 'claude_legacy':
             state.pop('providers', None)
             self.worker = 'claude_1'
             claude_work = self.run / self.worker
@@ -271,7 +286,7 @@ class Roster:
 
 
 @contextmanager
-def roster(tmp_path, slot, releases, name='ngram', pinned=False, start_source=True):
+def roster(tmp_path, slot, releases, name='gemini_legacy', pinned=False, start_source=True):
     run = Roster(tmp_path, slot, releases[name], name, pinned, False)
     try:
         if start_source:
@@ -284,7 +299,7 @@ def roster(tmp_path, slot, releases, name='ngram', pinned=False, start_source=Tr
 def test_issuer_rejects_manifest_missing_required_startup_source(tmp_path, slot, releases):
     with roster(tmp_path, slot, releases) as run:
         run.manifest.write_text(''.join(line for line in run.manifest.read_text().splitlines(keepends=True)
-                                        if not line.endswith('  startup_environment.py\n')))
+                                        if not line.endswith('  src/startup_environment.py\n')))
         process = run.start_handoff()
         assert process.wait(timeout=10) != 0
         assert 'Release manifest omits required source files.' in (tmp_path / 'handoff.log').read_text()
@@ -293,7 +308,7 @@ def test_issuer_rejects_manifest_missing_required_startup_source(tmp_path, slot,
         assert run.receipt('guardian', run.guardian['pid'])
 
 
-@pytest.mark.parametrize('name', ['ngram', 'genneon'])
+@pytest.mark.parametrize('name', ['gemini_legacy', 'gemini_current'])
 @pytest.mark.parametrize('pinned', [True, False])
 def test_first_shared_launch_routes(tmp_path, slot, releases, name, pinned):
     with roster(tmp_path, slot, releases, name, pinned) as run:
@@ -305,7 +320,7 @@ def test_first_shared_launch_routes(tmp_path, slot, releases, name, pinned):
         run.archive(record)
 
 
-@pytest.mark.parametrize('name', REVISIONS)
+@pytest.mark.parametrize('name', BASELINE_ROLES)
 def test_idle_guardian_and_future_reload(tmp_path, slot, releases, name):
     with roster(tmp_path, slot, releases, name) as run:
         assert revision(run.shared) == revision(run.bundle) == TARGET_REVISION
@@ -316,7 +331,7 @@ def test_idle_guardian_and_future_reload(tmp_path, slot, releases, name):
         (run.runtime / 'PAUSE').touch()
         until(lambda: not read(run.runtime / 'state.json', {}).get('pid'))
         run.archive(record)
-        with (run.shared / 'controller_guard.py').open('a') as stream:
+        with (run.shared / 'src/controller_guard.py').open('a') as stream:
             stream.write('\n# synthetic later source revision\n')
         assert revision(run.shared) != TARGET_REVISION
         assert json.loads(run.cli(run.bundle, 'reload').stdout)
@@ -327,7 +342,7 @@ def test_idle_guardian_and_future_reload(tmp_path, slot, releases, name):
 
 
 @pytest.mark.parametrize('protection', ['tool', 'group', 'journal', 'timeout', 'gpu'])
-@pytest.mark.parametrize('name', REVISIONS)
+@pytest.mark.parametrize('name', BASELINE_ROLES)
 def test_busy_handoff(tmp_path, slot, releases, name, protection):
     with roster(tmp_path, slot, releases, name) as run:
         if protection == 'gpu':

@@ -8,7 +8,7 @@ import time
 from dataclasses import replace
 from types import SimpleNamespace
 import pytest
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from antigravity import AntigravityResume, prepare_profile, completed_turn
 from common import save, read
 from main import parser, build_config, prepare_workspaces
@@ -136,7 +136,8 @@ def test_account_error_text_is_not_success_or_research_progress(tmp_path):
         assert not completed_turn(events)
         assert m.states[name]['last_response']==1
         assert m.states[name]['last_response_excerpt']=='Research answer'
-        assert m.states[name]['gemini_recovery_route']==primary.name
+        assert m.states[name]['blocked_reason']=='gemini_restriction_content'
+        assert 'gemini_recovery_route' not in m.states[name]
         assert backup.name != primary.name
         assert completed_turn([{'event':'result','result':{'status':'SUCCESS','response':'The calibration result is ready.'}}])
     finally:m.close()

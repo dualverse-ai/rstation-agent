@@ -6,7 +6,7 @@ import threading
 from types import SimpleNamespace
 import urllib.request
 import urllib.error
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 import pytest
 from fleet_collect import collect
 from fleet_dashboard import health,Store,handler,ThreadingHTTPServer

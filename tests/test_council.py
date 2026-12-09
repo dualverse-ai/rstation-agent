@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from common import save, read, initial_prompt, alive
 from main import parser, build_config
 from council import Store, configure, enabled, load_input, worker_cli, start_service

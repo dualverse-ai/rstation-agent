@@ -32,18 +32,18 @@ def slot(tmp_path, monkeypatch):
     wrapper = tmp_path / 'test-live.py'
     from common import ROOT
     wrapper.write_text(f'''import pathlib, runpy, sys
-sys.path.insert(0, {str(ROOT)!r})
+sys.path.insert(0, {str(ROOT / 'src')!r})
 from common import read
 import worker_control
 worker_control.approved = lambda key: read(pathlib.Path({str(approvals)!r}) / key, None)
-runpy.run_path({str(ROOT / 'live_cli.py')!r}, run_name='__main__')
+runpy.run_path({str(ROOT / 'src' / 'live_cli.py')!r}, run_name='__main__')
 ''')
     prepare = ResearchManager._prepare_cli_job_launch
 
     def prepare_mock(spec, decision, backend):
         from dataclasses import replace
         prepared = prepare(spec, decision, backend)
-        command = [str(wrapper) if arg == str(ROOT / 'live_cli.py') else arg for arg in prepared.command]
+        command = [str(wrapper) if arg == str(ROOT / 'src' / 'live_cli.py') else arg for arg in prepared.command]
         return replace(prepared, command=command)
 
     monkeypatch.setattr(ResearchManager, '_prepare_cli_job_launch', staticmethod(prepare_mock))

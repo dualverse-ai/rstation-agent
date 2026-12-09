@@ -6,7 +6,7 @@ from pathlib import Path
 import signal
 import sys
 import time
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from common import ROOT,save
 from main import parser,build_config,prepare_workspaces
 from recovery import ResearchManager

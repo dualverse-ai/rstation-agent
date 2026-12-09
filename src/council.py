@@ -9,7 +9,7 @@ import sys
 import time
 import urllib.request
 
-from common import ROOT, NAME, alive, initial_prompt, lock, read, save
+from common import ROOT, SOURCE, NAME, alive, initial_prompt, lock, read, save
 from antigravity import NEON_XHIGH
 import providers
 
@@ -327,7 +327,7 @@ def start_service(run, env, *, capability='council'):
         state=read(root/'controller.json',{})
         if alive(state.get('pid'),state.get('token')):return
         with (root/'service.log').open('a') as log:
-            p=subprocess.Popen([sys.executable,str(ROOT/(capability+'_service.py')),'watch',str(Path(run).resolve())],
+            p=subprocess.Popen([sys.executable,str(SOURCE/(capability+'_service.py')),'watch',str(Path(run).resolve())],
                 env={key:value for key,value in env.items() if key in {
                     'PATH','LANG','LC_ALL','SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS',
                     'CODEX_BIN_PATH','CLAUDE_BIN_PATH','ANTIGRAVITY_BIN_PATH','RSTATION_GEMINI_TOOL_RESULT_HOSTS',

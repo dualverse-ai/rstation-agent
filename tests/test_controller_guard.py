@@ -10,7 +10,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from common import ROOT, alive, lock, pid_token, read, save
 import controller_guard
 import controller_upgrade
@@ -443,7 +443,7 @@ def test_real_upgrade_defers_and_starts_once(tmp_path, store, monkeypatch):
     script.write_text(f"""
 import os, sys, time
 from pathlib import Path
-sys.path.insert(0, {str(ROOT)!r})
+sys.path.insert(0, {str(ROOT / 'src')!r})
 from common import lock, save, pid_token
 from gpu import reap_orphan_gpu_jobs
 run = Path(sys.argv[1])

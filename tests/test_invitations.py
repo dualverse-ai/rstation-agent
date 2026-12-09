@@ -2,7 +2,7 @@ import json
 import sys
 from pathlib import Path
 import pytest
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from main import parser,build_config
 from common import initial_prompt
 

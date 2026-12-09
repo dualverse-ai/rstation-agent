@@ -22,6 +22,16 @@ def command(args, **kwargs):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
 
 
+def prepare_successor_workspace(run, account, env):
+    code = (
+        'import sys; from pathlib import Path; from main import prepare_workspaces; '
+        'from common import read; run = Path(sys.argv[1]); '
+        'prepare_workspaces(run, read(run / "run.json"))'
+    )
+    command(as_user(account) + [sys.executable, '-c', code, str(run)],
+            cwd=ROOT, env=env, timeout=300)
+
+
 def native_running(pid, token):
     if not alive(pid, token):
         return False
@@ -209,7 +219,7 @@ class HostTransition:
         traversal(ROOT, uid)
         acl(ROOT, uid, 'r-x')
         for path in ROOT.iterdir():
-            if path.suffix == '.py' or path.name in {'agents', 'vendor', 'prompts', 'skills', '.venv'}:
+            if path.suffix == '.py' or path.name in {'agents', 'gpu-run', 'src', 'vendor', 'prompts', 'skills', '.venv'}:
                 acl(path, uid, 'r-X', recursive=path.is_dir())
         for path in (Path(sys.executable), binary):
             traversal(path, uid)
@@ -361,9 +371,7 @@ while pending:
             owner_client = read(plan['owner_client'])
             save(plan['client_attachment']['client_config'], {'url':owner_client['url'], 'project':plan['new_project'], 'token_file':str(token)}, owner=(uid,gid))
         # Prepare under the successor UID so its venv, helpers and runtime are writable.
-        code = 'import sys;from pathlib import Path;from common import read;from main import prepare_workspaces;r=Path(sys.argv[1]);prepare_workspaces(r,read(r/"run.json"))'
-        command(as_user(account.pw_name) + [sys.executable, '-c', code, str(run)],
-                cwd=ROOT, env=env, timeout=300)
+        prepare_successor_workspace(run, account.pw_name, env)
         for probe in resources.get('probes', []):
             command(as_user(account.pw_name) + probe, cwd=work, env=env, timeout=120)
         if config.get('role') == 'supervisor':

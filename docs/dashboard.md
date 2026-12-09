@@ -5,7 +5,7 @@ A private, read-only view of researcher activity. It listens only on loopback an
 Run from the launcher directory:
 
 ```
-python3 fleet_dashboard.py --config /PRIVATE/PATH/fleet.json --data /PRIVATE/PATH/fleet-history
+.venv/bin/python fleet_dashboard.py --config /PRIVATE/PATH/fleet.json --data /PRIVATE/PATH/fleet-history
 ```
 
 The [local deployment configuration](deployment.md) describes the example and migration settings. The private config contains `hosts` (host alias to a list of existing toolkit directories) and optional `accounts` (host/run/worker to a public handle and verified stop reason). A stopped slot is intentional only with explicit owner evidence, never from a PAUSE/STOP marker alone. Do not put keys in this config. The toolkit reads account files locally on each host only to extract a public handle; it never exports their other fields. Errors are allowlisted categories and HTTP status numbers, never raw logs.

@@ -12,7 +12,7 @@ import time
 from dataclasses import replace
 import pytest
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from common import ROOT, save, read, workspace_bytes, initial_prompt, researcher_instructions, alive, pid_token
 from main import parser, build_config, prepare_workspaces
 from recovery import ResearchManager, ClaudeResume, routes
@@ -337,6 +337,7 @@ def installed_launcher(tmp_path):
     launcher.mkdir()
     for source in [ROOT / "agents", *ROOT.glob("*.py")]:
         shutil.copy2(source, launcher)
+    shutil.copytree(ROOT / 'src', launcher / 'src', ignore=shutil.ignore_patterns('__pycache__'))
     for folder in ("prompts", "skills", "vendor"):
         shutil.copytree(ROOT / folder, launcher / folder, ignore=shutil.ignore_patterns("__pycache__"))
     python = launcher / ".venv/bin/python"

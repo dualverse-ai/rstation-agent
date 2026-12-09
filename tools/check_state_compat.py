@@ -228,7 +228,8 @@ def fence_check(issuer, bundle, folder):
 
 
 def isolated(tree, operation, *arguments):
-    code = ('import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); '
+    code = ('from pathlib import Path; import runpy, sys; '
+            'tree = Path(sys.argv.pop(1)); sys.path[:0] = [str(tree / "src"), str(tree)]; '
             'runpy.run_path(sys.argv.pop(1), run_name="__main__")')
     result = subprocess.run([sys.executable, '-I', '-B', '-c', code, str(tree),
                              str(Path(__file__).resolve()), operation, *map(str, arguments)],

@@ -9,7 +9,7 @@ import sys
 import time
 from types import SimpleNamespace
 
-from common import ROOT, alive, lock, pid_token, read, save
+from common import ROOT, SOURCE, alive, lock, pid_token, read, save
 from council import Store, TERMINAL, directory
 from recovery import BACKOFF, ClaudeResume, ResearchManager, executable
 from antigravity import AntigravityResume, prepare_profile
@@ -266,7 +266,7 @@ class CouncilJob(CliJobManager):
             prompt=(prefix if not decision.is_resume else access)+(
                 'Continue the interrupted consultation. Check your conversation before repeating work. The pending question is:\n'+self.turn['prompt'])
         mcp=('mcp_servers={research_files={command='+json.dumps(sys.executable)+',args='+
-             json.dumps([str(ROOT/'council_files.py'),*map(str,roots)])+
+             json.dumps([str(SOURCE/'council_files.py'),*map(str,roots)])+
              ',required=true,default_tools_approval_mode="approve"}}')
         overrides=('features.enable_request_compression=false','project_doc_max_bytes=0','features.shell_tool=false',
             'features.unified_exec=false','features.multi_agent=false','agents.enabled=false','features.apps=false',

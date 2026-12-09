@@ -437,7 +437,7 @@ def preserve_state_snapshot(folder, state):
 
 def cli(argv):
     from common import safe_environment
-    from main import run_dir
+    from launcher import run_dir
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('propose', 'queue'))

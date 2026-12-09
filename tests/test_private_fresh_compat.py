@@ -153,12 +153,19 @@ def test_bound_gemini_resumes_saved_native_sid_on_hapi(slot, trusted_approval):
     assert manager.states[NAME]['token'] == NEW
 
 
-@pytest.mark.parametrize('private', ['genneon', 'ngram'])
-def test_private_fresh_states_are_accepted(tmp_path, private):
+def private_baseline(role):
     copies = os.environ.get('PARTC_PRIVATE_COPIES')
-    if not copies:
-        pytest.skip('Local Part C private trees are required')
-    tree = Path(copies) / private
+    manifest = ROOT / '.internal/partc-revisions.json'
+    if not copies or not manifest.is_file():
+        pytest.skip('Private compatibility requires local fixture copies and a revision manifest')
+    directory = json.loads(manifest.read_text())[role]['directory']
+    assert Path(directory).name == directory and directory not in ('', '.', '..')
+    return Path(copies) / directory
+
+
+@pytest.mark.parametrize('private,expected_count', [('gemini_current', 32), ('gemini_legacy', 16)])
+def test_private_fresh_states_are_accepted(tmp_path, private, expected_count):
+    tree = private_baseline(private)
     folder = tmp_path / NAME / '.runtime'
     folder.mkdir(parents=True)
     identity = dict(base_sha256='a' * 64, pool_sha256='b' * 64, model='fixture', control_revision=3,
@@ -182,17 +189,18 @@ print(json.dumps({name: record['native_id'] for name, state in cases.items()
 
     def accepted(source):
         result = subprocess.check_output([sys.executable, '-B', '-c', code, str(folder)],
-            cwd=source, env={'PATH': os.defpath, 'PYTHONPATH': str(ROOT)},
+            cwd=source, env={'PATH': os.defpath, 'PYTHONPATH': os.pathsep.join((
+                str(source / 'src' if (source / 'src').is_dir() else source), str(ROOT / 'src')))},
             input=json.dumps(cases), text=True)
         return json.loads(result)
 
     baseline = accepted(tree)
     revised = accepted(ROOT)
-    assert len(baseline) == (32 if private == 'genneon' else 16)
+    assert len(baseline) == expected_count
     assert {name: revised[name] for name in baseline.keys() & revised.keys()} == baseline
 
 
-@pytest.mark.parametrize('private', [None, 'genneon', 'ngram', 'genopus', 'math'])
+@pytest.mark.parametrize('private', [None, 'gemini_current', 'gemini_legacy', 'claude_legacy', 'gemini_alternate'])
 def test_rollback_issuer_fences_legacy_gpu_slots(tmp_path, monkeypatch, private):
     run = tmp_path / 'run'
     folder = run / NAME / '.runtime'
@@ -202,14 +210,12 @@ def test_rollback_issuer_fences_legacy_gpu_slots(tmp_path, monkeypatch, private)
     bundle = tmp_path / 'legacy'
     if private is None:
         bundle.mkdir()
-        (bundle / 'gpu.py').write_text('# Legacy GPU module has no idle_gpu_slots.\n')
-        shutil.copyfile(ROOT / 'common.py', bundle / 'common.py')
+        (bundle / 'src').mkdir()
+        (bundle / 'src/gpu.py').write_text('# Legacy GPU module has no idle_gpu_slots.\n')
+        shutil.copyfile(ROOT / 'src/common.py', bundle / 'src/common.py')
         (bundle / 'vendor').symlink_to(ROOT / 'vendor')
     else:
-        copies = os.environ.get('PARTC_PRIVATE_COPIES')
-        if not copies:
-            pytest.skip('Local Part C private trees are required')
-        shutil.copytree(Path(copies) / private, bundle, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(private_baseline(private), bundle, ignore=shutil.ignore_patterns('__pycache__'))
         if not (bundle / 'vendor').is_dir():
             shutil.copytree(ROOT / 'vendor', bundle / 'vendor')
     monkeypatch.setattr(upgrade, 'OWNER', os.geteuid())

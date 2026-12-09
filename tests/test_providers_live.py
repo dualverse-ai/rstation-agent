@@ -94,7 +94,7 @@ def test_running_controller_reads_provider_edits_at_next_launch(tmp_path, upstre
     binary.chmod(0o700)
     clock = tmp_path / 'clock'
     clock.write_text('100000')
-    root = str(Path(main.__file__).parent)
+    root = str(Path(main.__file__).resolve().parents[1])
     fixture = """
 import pathlib, sys
 import main, recovery, controller_guard, startup_environment
@@ -107,7 +107,8 @@ with patch.object(startup_environment, 'runtime', lambda run, fallback: fallback
     main.main(sys.argv[2:])
 """
     env = {key: value for key, value in os.environ.items() if not key.lower().endswith('_proxy')}
-    env.update(CLAUDE_BIN_PATH=str(binary), PYTHONPATH=root, RSTATION_AGENT_DATA=str(run.parent))
+    env.update(CLAUDE_BIN_PATH=str(binary), PYTHONPATH=os.pathsep.join((root, str(Path(root) / 'src'))),
+               RSTATION_AGENT_DATA=str(run.parent))
     command = [sys.executable, '-c', fixture, str(tmp_path)]
     log = tmp_path / 'controller.log'
     with log.open('wb') as output:

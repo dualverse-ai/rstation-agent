@@ -73,7 +73,7 @@ The first command shows the saved identity. The `fresh` command prepares a propo
 
 The approval authenticates the supported fresh operation. The researcher account controls its writable runtime files and can run a separate CLI. Use a separate root-controlled directory and `/usr/bin/python3 -I` for the standalone issuer. The immutable approval restricts an old request UUID to its original native SID even if writable receipts are removed.
 
-For a disposable permission check, review `tests/probe_fresh_approval_permissions.py` and `fresh_approval.py` before placing them together in a separate root-controlled directory that the test account can traverse. Run `sudo /usr/bin/python3 -I /trusted/probe/probe_fresh_approval_permissions.py --uid "$test_uid" --gid "$test_gid"`. The probe uses a synthetic proposal in a temporary `/var/lib` directory and removes that directory on exit.
+For a disposable permission check, review `tests/probe_fresh_approval_permissions.py` and the standalone issuer at `src/fresh_approval.py` before placing them together in a separate root-controlled directory that the test account can traverse. Run `sudo /usr/bin/python3 -I /trusted/probe/probe_fresh_approval_permissions.py --uid "$test_uid" --gid "$test_gid"`. The probe uses a synthetic proposal in a temporary `/var/lib` directory and removes that directory on exit.
 
 The Claude slot must have live input enabled. Wait for its wrapper, native CLI and their process group to exit. A live or reused PID blocks the request. Independent GPU helpers and drivers can stay running. A `PAUSE` or `STOP` marker holds a pending request and prevents a fresh launch. A pending provider change, adoption or worker request must finish first.
 
@@ -90,8 +90,8 @@ An ambiguous completion or cancellation can require a separate checkpoint check 
 After an incident remains open for more than six hours, the controller writes one local event under the worker's `.runtime/admin-outbox/`. Configure the admin receiver to poll the outbox as the runtime account. This interface queues events locally. Delivery depends on the receiver.
 
 ```sh
-python3 gemini_outage.py "$run" "$worker" list
-python3 gemini_outage.py "$run" "$worker" ack "$incident_id"
+.venv/bin/python gemini_outage.py "$run" "$worker" list
+.venv/bin/python gemini_outage.py "$run" "$worker" ack "$incident_id"
 ```
 
 Use the event ID as the receiver's idempotency key and acknowledge it only after the receiving system durably records delivery. When delivery or acknowledgement fails, poll again and retry with the same event ID. Leave the event and acknowledgement files in place while that roster is active. A verified same-conversation success closes the incident. Previously queued events remain available to the receiver.

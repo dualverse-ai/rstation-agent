@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 tree, run, store = map(Path, sys.argv[1:4])
 action, *args = sys.argv[4:]
-sys.path.insert(0, str(tree))
+sys.path[:0] = [str(tree / 'src'), str(tree)]
 import controller_upgrade as issuer
 from common import read
 
@@ -41,7 +41,7 @@ issuer.protected_directory = isolated_store
 def local_startup_paths():
     import startup_environment
     bundle = run.parent / 'protected-bundle'
-    spec = importlib.util.spec_from_file_location('fixture_startup', bundle / 'startup_environment.py')
+    spec = importlib.util.spec_from_file_location('fixture_startup', bundle / 'src/startup_environment.py')
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
     startup_environment._directory_chain = fixture._directory_chain

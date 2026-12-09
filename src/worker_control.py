@@ -887,7 +887,7 @@ def preflight_resume(run, config, environment, preflight):
 
 
 def cli(argv):
-    from main import run_dir
+    from launcher import run_dir
     from common import safe_environment
     from startup_environment import runtime as startup_runtime
     p = argparse.ArgumentParser(description=__doc__)

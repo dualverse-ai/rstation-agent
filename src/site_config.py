@@ -1,4 +1,4 @@
-"""Load optional site.local.json beside the launcher or dashboard.
+"""Load optional site.local.json from the repository root.
 
 stream_relay_hosts and failed_claim_hosts are lists of DNS hostnames.
 private_identifiers lists provider endpoint domains and key or group names for the publication guard.
@@ -12,13 +12,13 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import json
 import logging
-from pathlib import Path
 import re
 
+from common import ROOT
 from fleet_collect import validate_profile_env_paths
 
 
-SITE_FILE = Path(__file__).resolve().with_name("site.local.json")
+SITE_FILE = ROOT / "site.local.json"
 LOG = logging.getLogger(__name__)
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 

@@ -51,10 +51,57 @@ def validate_context_budget(budget):
     return budget
 
 
+RESTRICTION_HOLD = "gemini_restriction_content"
+RESTRICTION_DETAIL = "Gemini returned restriction-only content; origin unknown."
+RESTRICTION_NOTICE = (
+    "This service has been disabled in this account for violation of Terms of Service. "
+    "Please submit an appeal to continue using this product. "
+    "Submit Appeal: https://antigravity.google.com/appeal"
+)
+_ACCOUNT_PREFIX = "request is blocked due to the account restrictions for prohibited use policy"
+
+
+def _normalized_response(text):
+    return " ".join(text.strip().removeprefix("\u26a0").removeprefix("\ufe0f").split())
+
+
+def possible_restriction_response(text):
+    """A partial restriction notice cannot establish useful response progress."""
+    normalized = _normalized_response(text)
+    lower = normalized.lower()
+    return (RESTRICTION_NOTICE.startswith(normalized)
+            or _ACCOUNT_PREFIX.startswith(lower)
+            or lower.startswith(_ACCOUNT_PREFIX))
+
+
 def provider_account_error(text):
     """Some gateways put an account-level error in a successful text response."""
-    return isinstance(text,str) and text.strip().lower().startswith(
-        "request is blocked due to the account restrictions for prohibited use policy")
+    return isinstance(text, str) and (
+        _normalized_response(text) == RESTRICTION_NOTICE
+        or text.strip().lower().startswith(_ACCOUNT_PREFIX))
+
+
+def restriction_in_current_turn(events):
+    """Inspect completed native response steps and the current result only."""
+    response = ""
+    index = None
+    restricted = False
+    for event in events:
+        step = event.get("step_update", {})
+        kind = step.get("step_type")
+        if kind == "user_input":
+            response, index, restricted = "", None, False
+        elif kind == "agent_response":
+            if step.get("step_index") != index:
+                response, index = "", step.get("step_index")
+            response += step.get("text_delta", "")
+            if step.get("state") == "DONE" and provider_account_error(response):
+                restricted = True
+        if event.get("event") == "result" and provider_account_error(event.get("result", {}).get("response")):
+            restricted = True
+        elif event.get("event") == "result" and provider_account_error(response):
+            restricted = True
+    return restricted
 
 
 def bare_retry_error(step):
@@ -76,6 +123,7 @@ def completed_turn(events, *, require_whitespace_recovery=False):
     finished = False
     native_finished = False
     finish_incomplete = False
+    restricted = False
     failed = False
     recoverable_errors = True
     last_error_step = -1
@@ -94,6 +142,7 @@ def completed_turn(events, *, require_whitespace_recovery=False):
             response, response_step, finished, failed = "", None, False, False
             native_finished = False
             finish_incomplete = False
+            restricted = False
             result = {}
             saw_user = True
             recoverable_errors, last_error_step = True, -1
@@ -109,6 +158,7 @@ def completed_turn(events, *, require_whitespace_recovery=False):
             response += step.get("text_delta", "")
             finished = step.get("state") == "DONE"
             if finished:
+                restricted |= provider_account_error(response)
                 if type(response_step) is not int or any(index == response_step for index, _ in raw_replies):
                     raw_replies_valid = False
                 raw_replies.append((response_step, response))
@@ -126,7 +176,8 @@ def completed_turn(events, *, require_whitespace_recovery=False):
         if event.get("event") == "result":
             result = event.get("result", {})
             result_is_latest = True
-    if finish_incomplete or provider_account_error(response) or provider_account_error(result.get("response")):
+    if (finish_incomplete or restricted or provider_account_error(response)
+            or provider_account_error(result.get("response"))):
         return False
     if result.get("status") == "ERROR" and (result.get("error") == STREAM_CANCELLED
                                                or GATEWAY_TIMEOUT.search(str(result.get("error")))):

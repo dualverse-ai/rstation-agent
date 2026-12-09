@@ -11,7 +11,7 @@ import uuid
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import gemini_compaction as compact
 from antigravity import prepare_profile
 from common import lock, read, save

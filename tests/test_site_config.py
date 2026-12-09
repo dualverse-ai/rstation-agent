@@ -86,7 +86,7 @@ def test_profile_env_paths_resolve_and_merge_in_order(site_file, monkeypatch, tm
 
 
 def test_remote_collector_rejects_invalid_profile_paths(tmp_path):
-    script = fleet_dashboard.ROOT / "fleet_collect.py"
+    script = fleet_dashboard.SOURCE / "fleet_collect.py"
     result = subprocess.run(
         [sys.executable, "-", "--host", "worker-a", "--profile-env-paths", "[42]", str(tmp_path)],
         input=script.read_bytes(), capture_output=True, check=False,
@@ -126,7 +126,7 @@ def test_dashboard_passes_profile_paths_to_remote_collector(site_file, monkeypat
 
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(fleet_dashboard.subprocess, "run", run_via_local_shell)
-    script = (fleet_dashboard.ROOT / "fleet_collect.py").read_bytes()
+    script = (fleet_dashboard.SOURCE / "fleet_collect.py").read_bytes()
     without_profile = fleet_dashboard.collect_host("worker-a", [str(root)], script)
     assert without_profile["workers"][0]["provider_key_id"] is None
 

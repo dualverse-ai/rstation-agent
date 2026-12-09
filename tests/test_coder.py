@@ -8,7 +8,7 @@ import sys
 import time
 
 import pytest
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from common import read,save,alive,initial_prompt
 from coder import Store,configure,worker_cli
 from coder_service import Engine

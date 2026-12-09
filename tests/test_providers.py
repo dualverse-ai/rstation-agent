@@ -171,7 +171,7 @@ def test_worker_without_override_uses_the_main_order(tmp_path):
 
 
 def test_one_roster_with_two_different_worker_orders(tmp_path):
-    """H6 Math: claude_1 uses three routes, claude_2 two, under one roster."""
+    """Workers in one roster can use different route orders."""
     run = roster(tmp_path, SHARED)
     (run / 'claude_2' / 'providers.env').write_text('CLAUDE_PROVIDERS=cc_b,cc_a\n')
     assert names(p.for_worker(run, 'claude_1', 'claude')) == ['cc_a', 'cc_b', 'cc_c']

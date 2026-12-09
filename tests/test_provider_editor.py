@@ -150,7 +150,7 @@ def test_key_preview_hides_at_least_one_character(tmp_path, enabled, length, vis
 
 def test_standalone_cli_uses_only_packaged_sources(tmp_path, monkeypatch):
     for filename in ('provider_editor.py', 'providers.py', 'common.py'):
-        shutil.copyfile(MAIN.parent / filename, tmp_path / filename)
+        shutil.copyfile(MAIN.parent / 'src' / filename, tmp_path / filename)
     monkeypatch.delenv('PYTHONPATH', raising=False)
     monkeypatch.delenv('RSTATION_AGENT_DATA', raising=False)
     args = [sys.executable, str(tmp_path / 'provider_editor.py')]

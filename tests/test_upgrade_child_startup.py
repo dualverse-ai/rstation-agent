@@ -25,8 +25,10 @@ def setup_issuer(tmp_path, monkeypatch):
     runtime.mkdir(parents=True)
     (run / 'controller.lock').touch()
     (run / 'run.json').write_text('{"workers":[{"name":"worker","gpus":[0]}],"gpu_per_agent":2}')
-    shutil.copyfile(ROOT / 'common.py', bundle / 'common.py')
-    (bundle / 'gpu.py').write_text('')
+    source = bundle / 'src'
+    source.mkdir()
+    shutil.copyfile(ROOT / 'common.py', source / 'common.py')
+    (source / 'gpu.py').write_text('')
     monkeypatch.setattr(upgrade, 'OWNER', os.geteuid())
     monkeypatch.setattr(upgrade, 'STORE', tmp_path)
     monkeypatch.setattr(upgrade, 'probe', lambda _: (bundle, Path(sys.executable)))
@@ -65,15 +67,15 @@ def test_import_exit_reports_status_and_safe_stderr(tmp_path, monkeypatch, site,
     # The child sees an isolated sys.path. Make the import fail even if the
     # system installation happens to expose PyYAML.
     failure = failure.replace('import yaml', "raise ModuleNotFoundError(\"No module named 'yaml'\")")
-    (bundle / 'controller_guard.py').write_text(
+    (bundle / 'src/controller_guard.py').write_text(
         (failure if site == 'guardian' else '') + 'def code_revision(): return "1234567890abcdef"\n')
-    (bundle / 'main.py').write_text(
+    (bundle / 'src/main.py').write_text(
         ('if __name__ == "__main__":\n    ' if site == 'replacement' else '') + failure
         if site in ('revision', 'replacement') else '')
     if site == 'retained':
-        (bundle / 'startup_environment.py').write_text(failure)
+        (bundle / 'src/startup_environment.py').write_text(failure)
     if site == 'fence':
-        (bundle / 'gpu.py').write_text(failure)
+        (bundle / 'src/gpu.py').write_text(failure)
     if site == 'guardian':
         command = [sys.executable, '-I', '-S', '-B', '-c', upgrade.BOOTSTRAP + upgrade.GUARDIAN_START,
                    str(bundle)]
@@ -158,8 +160,8 @@ def lock_is_held(handle):
 @pytest.fixture
 def replacement(tmp_path, monkeypatch):
     bundle, run, _ = setup_issuer(tmp_path, monkeypatch)
-    (bundle / 'controller_guard.py').write_text('def code_revision(): return "1234567890abcdef"\n')
-    (bundle / 'main.py').write_text(REPLACEMENT)
+    (bundle / 'src/controller_guard.py').write_text('def code_revision(): return "1234567890abcdef"\n')
+    (bundle / 'src/main.py').write_text(REPLACEMENT)
     children = []
     witness_paths = {}
     real_startup = upgrade.startup_child

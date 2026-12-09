@@ -30,7 +30,7 @@ def worker(tmp_path, monkeypatch, request):
     wrapper = tmp_path / 'fast_watchdog.py'
     wrapper.write_text(
         'import sys\n'
-        f'sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})\n'
+        f'sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / "src")!r})\n'
         'from live_cli import main\n'
         'from live_watchdog import NativeWatchdog\n'
         'check = NativeWatchdog.check\n'

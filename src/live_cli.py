@@ -12,8 +12,8 @@ import sys
 import threading
 import time
 
-from antigravity import completed_turn, refresh_context_budget, bare_retry_error
-from common import pid_token, save, read
+from antigravity import completed_turn, refresh_context_budget, bare_retry_error, restriction_in_current_turn
+from common import ROOT, pid_token, save, read
 from messages import Messages, prompt
 
 REASONING_NOTICE = (
@@ -111,6 +111,7 @@ class LiveCLI:
         self.refusal_number = 0
         self.refusal_events = set()
         self.gemini_events = []
+        self.restriction_held = False
         from claude_preference import Preference
         self.claude_preference = Preference()
         self.is_supervisor = read(Path(args.workspace) / '.runtime/supervision.json', {}).get('supervisor', False)
@@ -121,7 +122,7 @@ class LiveCLI:
     def run_config(self):
         work = Path(self.args.workspace)
         resolved = work.resolve()
-        data_root = Path(os.environ.get('RSTATION_AGENT_DATA', str(Path(__file__).resolve().parent / 'agent_data'))).expanduser()
+        data_root = Path(os.environ.get('RSTATION_AGENT_DATA', str(ROOT / 'agent_data'))).expanduser()
         try:
             paths = [work.parent / 'run.json', *data_root.glob('*/run.json')]
         except (OSError, RuntimeError):
@@ -392,6 +393,13 @@ class LiveCLI:
                 self.gemini_events.append({'step_update': projected})
             if event.get('event') == 'result':
                 self.gemini_events.append(event)
+            if ((step.get('step_type') == 'agent_response' and step.get('state') == 'DONE')
+                    or event.get('event') == 'result'):
+                if not self.restriction_held and restriction_in_current_turn(self.gemini_events):
+                    self.restriction_held = True
+            if self.restriction_held:
+                return
+            if event.get('event') == 'result':
                 if not completed_turn(self.gemini_events):
                     raise RuntimeError('Gemini turn failed')
                 self.finish()
@@ -535,7 +543,7 @@ class LiveCLI:
         input_closed = False
         try:
             while True:
-                if self.output:
+                if self.output and not self.restriction_held:
                     try:
                         count = os.write(self.child.stdin.fileno(), self.output[:65536])
                         del self.output[:count]
@@ -562,6 +570,8 @@ class LiveCLI:
                     if isinstance(event, dict):
                         if self.args.kind == 'codex': self.codex_event(event)
                         else: self.stream_event(event)
+                if self.restriction_held:
+                    continue
                 if self.args.kind in {'claude', 'gemini'}:
                     from worker_control import checkpoint_requested
                     waiting = not self.busy and (checkpoint_requested(self.args.workspace) or

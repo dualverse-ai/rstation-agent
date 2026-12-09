@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ ${1:-} == --help || $# -lt 3 ]]; then
+  echo 'Usage: ./gpu-run RUN WORKER [--count N] -- COMMAND [ARG ...]'
+  if [[ ${1:-} == --help ]]; then exit 0; fi
+  exit 2
+fi
+exec "$HERE/agents" _gpu "$@"

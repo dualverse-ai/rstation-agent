@@ -373,7 +373,7 @@ class Timers:
 
 
 def cli(argv):
-    from main import run_dir
+    from launcher import run_dir
     from restart_transition import HostTransition
     p = argparse.ArgumentParser(description='Opt-in single-worker replacement; arm only after individual owner approval.')
     sub = p.add_subparsers(dest='action', required=True)

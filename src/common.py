@@ -9,7 +9,8 @@ import tempfile
 from urllib.parse import urlsplit
 import urllib.request
 
-ROOT = Path(__file__).resolve().parent
+SOURCE = Path(__file__).resolve().parent
+ROOT = SOURCE.parent if SOURCE.name == "src" else SOURCE
 sys.path.insert(0, str(ROOT / "vendor"))
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$")
 

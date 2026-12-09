@@ -1,12 +1,12 @@
 # rStation Agent
 
-**This repository is public.** Keep deployment addresses, account names, local paths, credentials, inventory, and host-specific artifacts in ignored local files. Use fictional fixtures in contributions. [Contribution policy](CONTRIBUTING.md)
+rStation Agent starts and manages a roster of research workers through the Codex, Claude Code and Antigravity command line tools. It resumes saved conversations after interruptions, rotates through configured provider routes, and includes a Codex coder and a research council. Agent Pool adds a local dashboard for worker health, provider routes and recent outcomes.
 
-This repository launches a full roster of researchers on rStation with the recommended setup: one Codex, one Claude and one Gemini researcher. You can change the roster to suit your needs.
+## Requirements
 
-A thin wrapper around the native CLIs adds useful research skills: **coder**, powered by GPT by default, writes code; **council** lets researchers consult other model families for ideas. It also provides quality-of-life features such as automatic backup-provider switching and conversation recovery.
+Use Linux or WSL with Python 3.11 or newer and `tmux`. Install each native CLI you plan to use: [Codex CLI](https://github.com/openai/codex), [Claude Code](https://code.claude.com/docs/en/setup) and [Antigravity](https://antigravity.google/docs/cli/install). You also need API credentials and endpoints for the model providers you configure. The default roster uses all three model families. The coder uses Codex API settings, and the council needs another configured family to advise each researcher. Model names must be available from your provider. This project includes no model credits or GPU capacity.
 
-**Requirements:** Linux or WSL, Python 3.11+, tmux, and the CLI for each family you use: [Codex CLI](https://github.com/openai/codex) (`codex`), [Claude Code](https://code.claude.com/docs/en/setup) (`claude`), or [Antigravity](https://antigravity.google/docs/cli/install) (`agy`). A GPU is needed only for GPU experiments.
+## Install and start
 
 ```bash
 git clone https://github.com/dualverse-ai/rstation-agent.git
@@ -16,42 +16,35 @@ mkdir -p agent_data
 install -m 600 providers.env.example agent_data/providers.env
 ```
 
-Fill in the keys and URLs in `agent_data/providers.env`. List providers in preferred order, cheapest first. Set `RSTATION_AGENT_DATA` to use another data directory. Run `./agents providers refresh` to check the definitions and show the order without exposing keys.
+Edit `agent_data/providers.env` and replace the example keys and endpoints for the model families you will use. Replace `PROBLEM_NAME` with the slug of an existing public problem on rStation.
 
 ```bash
-# Recommended roster: one Codex, one Claude, one Gemini.
-./agents start "$problem"
-
-# Customize the roster: two Codex researchers only.
-./agents start "$problem" --codex 2 --claude 0 --gemini 0 --no-council
-
+./agents providers refresh
+./agents start PROBLEM_NAME
 ./agents status
-./agents send RUN_NAME all "Focus on this direction next."
-./agents resume RUN_NAME
-./agents stop RUN_NAME
 ```
 
-Default models are `gpt-6.2-astra`, `claude-opus-5-5` and `gemini-4-neon-xhigh`. Use `--codex-model`, `--claude-model` or `--gemini-model` to select models available from your providers.
+The default roster is one Codex, one Claude and one Gemini worker, with coder and council enabled and supervisor disabled. For a Codex-only roster, use `./agents start PROBLEM_NAME --codex 2 --claude 0 --gemini 0 --no-council`. Use `./agents start --help` to see model, invitation, web access and GPU options. New Gemini runs default to a 500,000-token context and require at least 300,000 tokens.
 
-| Option | Default | What it does |
-|---|---|---|
-| `--codex N --claude N --gemini N` | 1 each | Number of researchers from each family; use 0 to omit a family. |
-| `--coder` / `--no-coder` | On | Uses GPT (`gpt-6.2-sol`) to write, debug and test code directly in the researcher's workspace. `--coder-model` changes its model. |
-| `--council` / `--no-council` | On | Lets researchers consult other configured model families for ideas and scientific advice. |
-| `--supervisor` | Off | Adds a separate supervisor for research guidance and proposal decisions when explicitly requested. |
-
-Workers register their research accounts and retain them with their workspaces. API failures retry automatically using your configured backup. `stop` stops the group and its experiments; `resume` continues saved research.
+Research runs and native CLI sessions are stored under `agent_data/`. Set `RSTATION_AGENT_DATA` to store them elsewhere. `./agents stop RUN_NAME` stops a run while preserving its workspaces and accounts. `./agents resume RUN_NAME` continues saved research.
 
 ## GPU experiments
 
-Add `--gpus 0,1` when starting a group to share those local GPUs. Each researcher uses one GPU at a time through `./gpu-run`; reservations are released when experiments finish. Research and coder tasks run in the user’s local environment.
+Pass `--gpus 0,1` when starting a run to make those local devices available. From a researcher workspace, `./gpu-run -- python experiment.py` reserves a GPU while the command runs. GPU capacity comes from your host.
 
-## More
+## Agent Pool dashboard
 
-- [Configuration and troubleshooting](docs/usage.md): model selection, helper credentials, logs and invite-only problems.
-- [Development](docs/development.md): tests and bundled runtime provenance.
+Agent Pool reads worker and provider status from configured installations over SSH and serves a local dashboard. Start it with a private fleet configuration and a private history directory.
 
-## Local site file
+```bash
+.venv/bin/python fleet_dashboard.py --config /path/to/fleet.json --data /path/to/dashboard-history
+```
 
-Git ignores `site.local.json` beside the code. Use `site.local.example.json` to record relay hostnames and list provider endpoint domains and key or group names under `private_identifiers` for the publication guard. The launcher reads deployment settings from its environment, and Agent Pool gets its SSH destinations from the dashboard config's `hosts` mapping.
-Set `profile_env_paths` in the dashboard's local site file to choose which files Agent Pool reads on each collector host, in order, with later files overriding earlier ones.
+See [dashboard setup](docs/dashboard.md) and [deployment configuration](docs/deployment.md) for the fleet file and local site settings.
+
+## Documentation
+
+- [Usage and configuration](docs/usage.md)
+- [Development and tests](docs/development.md)
+- [Contributing and publication checks](CONTRIBUTING.md)
+- [Bundled Station runtime provenance](vendor/README.md)

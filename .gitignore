@@ -4,9 +4,12 @@
 !.env.example
 agent_data/
 .internal/
+.personal-cli/
 gemini-routing.json
 .codex/
 .claude/
+.gemini/
+.antigravity/
 .home/
 .ssh/
 auth.json

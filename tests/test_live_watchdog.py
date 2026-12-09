@@ -7,7 +7,7 @@ import sys
 import time
 from types import SimpleNamespace
 import pytest
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from live_cli import CLAUDE_WATCHDOG_EXIT, LiveCLI
 from live_watchdog import NativeWatchdog, descendants, poll_pattern
 

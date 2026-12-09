@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from common import read, save, initial_prompt
 from messages import Messages
 from restart_timer import Timers, timer_path, marker, gpu_start_allowed

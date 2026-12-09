@@ -17,8 +17,8 @@ The durable record is `.runtime/owner_history.json`. History rendering is atomic
 Install a pointer and synchronize an existing worker without restarting it:
 
 ```bash
-python owner_history.py sync /absolute/worker/workspace --install-pointer
-python owner_history.py sync /absolute/worker/workspace --backfill /private/verified-messages.json
+.venv/bin/python owner_history.py sync /absolute/worker/workspace --install-pointer
+.venv/bin/python owner_history.py sync /absolute/worker/workspace --backfill /private/verified-messages.json
 ```
 
 The backfill file is a reviewed JSON list. Each entry names `message_id`, `text_sha256` (UTF-8 of the recorded text), and `reference` to a verified owner instruction. Only messages with a recorded native receipt are eligible. All entries are checked before queue metadata is written. Unknown authorship is left out. Backfilled entries carry their original recorded receipt time and a historical label; the command never queues or re-delivers them. Old wrappers lacking a first-receipt field retain the earliest receipt observed by this feature; an earlier unrecorded receipt cannot be reconstructed.
@@ -26,7 +26,7 @@ The backfill file is a reviewed JSON list. Each entry names `message_id`, `text_
 For wrappers already loaded before installation, run a separate receipt monitor under the established host operator account:
 
 ```bash
-python owner_history.py watch /private/workspaces.json --interval 5 --status /private/history-status.json
+.venv/bin/python owner_history.py watch /private/workspaces.json --interval 5 --status /private/history-status.json
 ```
 
 The manifest is a JSON list of existing absolute workspace paths, selected by the operator. The monitor reads the existing native receipt records every five seconds under the same lock. It does not signal workers, launch clients, change sessions, models or routes, or touch GPU reservations. Run it as a supervised host service with restart-on-failure; no worker restart is needed. Install pointers and apply reviewed backfill once before starting it. New workspaces must be enrolled in the manifest or use the new receipt hook.

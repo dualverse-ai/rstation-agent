@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import sys
 import time
 import pytest
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 from common import save,read
 from main import main,parser,build_config
 from messages import Messages,prompt

@@ -9,7 +9,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from common import ROOT, NAME, read, save, lock
+from common import ROOT, SOURCE, NAME, read, save, lock
 from mailbox_store import Mailbox, utc
 from messages import Messages
 
@@ -58,7 +58,7 @@ def install(work, db, actor, *, supervisor=False):
         commands.update(meta_reflection='reflection', **{'supervisor-wait': 'wait'})
     for name, command in commands.items():
         text = '#!/usr/bin/env bash\n# rStation optional supervision helper\nexec ' + shlex.join([
-            str(ROOT / '.venv/bin/python'), str(ROOT / 'supervision.py'), command,
+            str(ROOT / '.venv/bin/python'), str(SOURCE / 'supervision.py'), command,
             '--binding', str(binding(work))]) + ' "$@"\n'
         path = work / name
         if path.exists() and 'rStation optional supervision helper' not in path.read_text():
@@ -132,7 +132,7 @@ def supervisor_prompt(config, work):
 
 def create_group(name, members, env, *, check=True, invitation_file=None, invitations=None):
     """Attach one supervisor to existing workers, or a just-created roster."""
-    from main import run_dir, preflight, prepare_workspaces, start_controller
+    from launcher import run_dir, preflight, prepare_workspaces, start_controller
     if not NAME.fullmatch(name):
         raise ValueError('Invalid supervision group name.')
     root = run_dir(name).parent
@@ -214,7 +214,7 @@ def create_group(name, members, env, *, check=True, invitation_file=None, invita
 
 
 def end_group(name, notice=None):
-    from main import run_dir, stop
+    from launcher import run_dir, stop
     group = run_dir(name).parent / '.supervision' / name
     info = read(group / 'group.json')
     if not info:

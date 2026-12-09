@@ -7,7 +7,7 @@ import tomllib
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from common import researcher_instructions, read, save
 from main import parser, build_config
 from recovery import ResearchManager

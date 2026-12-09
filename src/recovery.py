@@ -11,12 +11,14 @@ from urllib.parse import urlsplit
 import shutil
 import tempfile
 import sys
-from antigravity import AntigravityResume, prepare_profile, completed_turn, provider_account_error, validate_context_budget
+from antigravity import (AntigravityResume, prepare_profile, completed_turn,
+                         provider_account_error, validate_context_budget,
+                         RESTRICTION_HOLD, RESTRICTION_DETAIL, possible_restriction_response)
 
 import route_success
 import providers
 
-from common import ROOT, read, save, initial_prompt, pid_token, alive, workspace_bytes, url
+from common import ROOT, SOURCE, read, save, initial_prompt, pid_token, alive, workspace_bytes, url
 from proxy import Router
 from provider_relay import ProviderRelay
 from subagents import reasoning_effort, codex_delegation_config, assistant_instructions
@@ -301,6 +303,10 @@ class ResearchManager(CliJobManager):
         line=time.strftime("%Y-%m-%d %H:%M:%S UTC",time.gmtime())+" "+text+"\n"
         with (self.run/name/".runtime/console.log").open("a") as f:f.write(line)
     def _load_cli_job_state(self,name):
+        if self.states[name].get("blocked_reason")==RESTRICTION_HOLD:
+            state=self.states[name]
+            return CliJobState(self.worker(name)["kind"],state["spawn"],state["resumes"],
+                               2**31,14,state.get("token"),state.get("next",0),False,False)
         from worker_control import guard_launch
         from gemini_failed_claim import apply_pending
         repair_ready = self.probe or self.worker(name)['kind'] != 'gemini' or apply_pending(self, name)
@@ -334,6 +340,7 @@ class ResearchManager(CliJobManager):
         return f'launch_{number:06d}'
     def _claim_cli_job_launch(self,name,session_id,decision):
         from worker_control import guard_launch
+        if self.states[name].get("blocked_reason")==RESTRICTION_HOLD:return None
         if self.states[name].get("blocked_reason") in RECOVERY_HOLDS or not guard_launch(self,name):return None
         s=self.states[name]
         worker = self.worker(name)
@@ -553,7 +560,7 @@ class ResearchManager(CliJobManager):
         if spec.env.get('RSTATION_FRESH_NATIVE_ID'):
             prepared=replace(prepared,command=[*prepared.command,'--session-id',spec.env['RSTATION_FRESH_NATIVE_ID']])
         if spec.env.get("RSTATION_WORKER_LIVE_INPUT")=="1":
-            command=[sys.executable,str(ROOT/"live_cli.py"),"--kind",spec.backend,
+            command=[sys.executable,str(SOURCE/"live_cli.py"),"--kind",spec.backend,
                      "--workspace",spec.workspace_root,"--prompt-file",str(Path(spec.run_dir)/"prompt.txt"),
                      "--model",spec.model_name,"--conversation",decision.resume_token or "",
                      "--",*prepared.command]
@@ -563,7 +570,7 @@ class ResearchManager(CliJobManager):
             prepared = wrap_neon_launch(prepared, spec.model_name)
         compact_sid = spec.env.get("RSTATION_CLAUDE_COMPACT")
         if compact_sid and spec.backend == "claude" and compact_sid == decision.resume_token:
-            prepared = replace(prepared, command=[sys.executable, str(ROOT/"claude_compaction.py"),
+            prepared = replace(prepared, command=[sys.executable, str(SOURCE/"claude_compaction.py"),
                 str(spec.workspace_root), compact_sid, native_binary, spec.model_name, *prepared.command])
         return prepared
     def _mark_cli_job_pid(self,name,pid):
@@ -594,6 +601,8 @@ class ResearchManager(CliJobManager):
         # Drain unread bytes before classifying failure or recording success.
         self._before_cli_job_poll()
     def _cli_job_completion_ready(self,name,session):
+        if self.states[name].get("blocked_reason")==RESTRICTION_HOLD:
+            return False
         return (not getattr(session, 'gemini_identity_conflict', False)
                 and not getattr(session,"transcript_idle_timeout_triggered",False)
                 and session.process.returncode==0 and self.completed(session))
@@ -613,6 +622,9 @@ class ResearchManager(CliJobManager):
             if e.get("type")=="result" and not e.get("is_error",False) and e.get("subtype") not in {"error_max_turns","error_during_execution"}:return True
         return False
     def _on_cli_job_completed(self,name,session,code):
+        if self.states[name].get("blocked_reason")==RESTRICTION_HOLD:
+            self._hold_gemini_restriction(name,exited=True)
+            return
         s=self.states[name]
         if fresh_start_failed(s):
             s['pid']=None
@@ -649,6 +661,8 @@ class ResearchManager(CliJobManager):
         return True
 
     def _classify_cli_job_failure(self,name,session):
+        if self.states[name].get("blocked_reason")==RESTRICTION_HOLD:
+            return CliJobFailure(RESTRICTION_HOLD,False,RESTRICTION_DETAIL)
         if getattr(session, 'gemini_identity_conflict', False):
             return CliJobFailure('session_identity_conflict', False, 'Native conversation identity changed.')
         rejected_native_outage = False
@@ -746,7 +760,7 @@ class ResearchManager(CliJobManager):
         if getattr(session,"claude_watchdog_sid",None)==sid:
             return True
         from live_cli import CLAUDE_WATCHDOG_EXIT
-        return (str(ROOT/"live_cli.py") in session.command
+        return (str(SOURCE/"live_cli.py") in session.command
                 and session.process.returncode==CLAUDE_WATCHDOG_EXIT and event is not None
                 and event.get("type")=="watchdog" and event.get("action")=="resume_native"
                 and event.get("launch")==session.session_id and event.get("sid")==sid
@@ -754,6 +768,10 @@ class ResearchManager(CliJobManager):
 
     @serialize_failure
     def _schedule_cli_job_fresh_attempt(self,name,session,failure):
+        if (self.states[name].get("blocked_reason")==RESTRICTION_HOLD
+                or failure.category==RESTRICTION_HOLD):
+            self._hold_gemini_restriction(name,exited=True)
+            return
         if failure.category == 'claude_watchdog_resume' and self.states[name]['resumes'] >= 14:
             failure.resume_budget_exhausted = True
         from gemini_failover import (native_result, failure_hold, outage_identity_allowed,
@@ -1029,7 +1047,8 @@ class ResearchManager(CliJobManager):
         now=time.time()
         for name,session in list(self.active_sessions.items()):
             if (session.backend!="gemini" or session.transcript_idle_timeout_triggered
-                    or isinstance(session.process, AdoptedWrapper)):
+                    or isinstance(session.process, AdoptedWrapper)
+                    or self.states[name].get("blocked_reason")==RESTRICTION_HOLD):
                 continue
             if session.process.poll() is not None:continue
             try:size=Path(session.transcript_path).stat().st_size
@@ -1072,7 +1091,8 @@ class ResearchManager(CliJobManager):
         from controller_guard import reclaim_idle_clis
         for name,session in list(self.active_sessions.items()):
             state=self.states[name]
-            if isinstance(session.process, AdoptedWrapper):continue
+            if (isinstance(session.process, AdoptedWrapper)
+                    or state.get("blocked_reason")==RESTRICTION_HOLD):continue
             if session.process.poll() is not None or session.transcript_idle_timeout_triggered:continue
             if not state.get("api_retries"):continue
             if now-max(state.get("started",now),self._research_progress(state))<limit:continue
@@ -1109,11 +1129,14 @@ class ResearchManager(CliJobManager):
         # Graceful termination above gets a bounded cleanup period. Claude's
         # native retry/wait behavior remains managed by the shared lifecycle.
         for name,session in self.active_sessions.items():
-            if isinstance(session.process, AdoptedWrapper):continue
+            if (isinstance(session.process, AdoptedWrapper)
+                    or self.states[name].get("blocked_reason")==RESTRICTION_HOLD):continue
             deadline=self.states[name].get("kill_after")
             if deadline and time.time()>=deadline and session.process.poll() is None:
                 self._terminate_cli_job_process(session,force=True)
     def _on_cli_job_started(self,name,session,decision):
+        for key in ("response_step","response_text","response_done","response_truncated"):
+            self.states[name].pop(key,None)
         self.pending_tools[name]=set()
         self.states[name].pop("kill_after",None)
         self.states[name].pop("provider_interrupt",None)
@@ -1212,6 +1235,8 @@ class ResearchManager(CliJobManager):
             return
         if state.get('worker_control_hold'):
             return
+        if reason == RESTRICTION_HOLD:
+            return
         if reason == 'session_identity_conflict':
             return
         if kind == 'gemini' and reason in ('model_refusal', 'gemini_unclassified_failure',
@@ -1287,53 +1312,62 @@ class ResearchManager(CliJobManager):
             for name in self.states:
                 self._publish_recovery_alert(name)
 
+    def _hold_gemini_restriction(self, name, *, exited=False):
+        state = self.states[name]
+        state.update(status="blocked", blocked_reason=RESTRICTION_HOLD,
+                     last_failure_category=RESTRICTION_HOLD, last_error=RESTRICTION_DETAIL)
+        state.pop("kill_after", None)
+        if exited:
+            state.update(pid=None, next=0)
+        self.persist(name)
+
     def _record_gemini_event(self,name,event,now):
         state=self.states[name]
         step=event.get("step_update",{})
-        # Native error events grow the transcript but are not model progress.
-        # Feed the same bounded, experiment-safe retry watchdog as other CLIs.
-        if step.get("step_type")=="error_message":
+        kind=step.get("step_type")
+        result=event.get("result",{}) if event.get("event")=="result" else {}
+        if kind=="user_input":
+            for key in ("response_step","response_text","response_done","response_truncated"):
+                state.pop(key,None)
+        if state.get("blocked_reason")==RESTRICTION_HOLD and kind!="tool":
+            return
+        if kind=="error_message":
             state["api_retries"]=state.get("api_retries",0)+1
             state["last_error"]="Gemini native error; waiting for provider recovery."
-        if step.get("step_type")=="agent_response":
+        if kind=="agent_response":
             index=step.get("step_index")
             if state.get("response_step")!=index:
-                state["response_before_step"]={key:state.get(key) for key in ("last_response","last_response_excerpt")}
-            text=(state.get("response_text","") if state.get("response_step")==index else "")+step.get("text_delta","")
-            if provider_account_error(text):
-                for key,value in state.get("response_before_step",{}).items():
-                    if value is None:state.pop(key,None)
-                    else:state[key]=value
-                state.update(response_step=index,response_text=text)
-                state["last_error"]="Gemini provider returned an account restriction notice."
-                state["gemini_recovery_route"]=state.get("launch_route_id")
+                state.update(response_step=index,response_text="",response_done=False,response_truncated=False)
+            if state.get("response_done") and index is not None:
                 return
-        if provider_account_error(event.get("result",{}).get("response")):
-            state["last_error"]="Gemini provider returned an account restriction notice."
-            state["gemini_recovery_route"]=state.get("launch_route_id")
-            return
-        # Tool-only model turns have usage but no text delta in the native stream.
-        usage=step.get("usage",{})
-        if (step.get("step_type")=="agent_response" and step.get("state")=="DONE"
-                and usage.get("output_tokens",0)>usage.get("thinking_tokens",0)):
-            state["last_response"]=now
-            state["api_retries"]=0
-        if step.get("step_type")=="agent_response" and step.get("text_delta"):
-            state["last_response"]=now
-            state["api_retries"]=0
-            index=step.get("step_index")
-            if state.get("response_step")!=index:
-                state.update(response_step=index,response_text="")
-            state["response_text"]=(state.get("response_text","")+step["text_delta"])[-4000:]
-            state["last_response_excerpt"]=state["response_text"][-400:]
-            if step.get("state")=="DONE":self.log(name,state["response_text"])
-        if step.get("step_type")=="tool" and step.get("state")=="DONE":
+            text=state.get("response_text","")+step.get("text_delta","")
+            if len(text)>4000:state["response_truncated"]=True
+            state["response_text"]=text[-4000:]
+            done=step.get("state")=="DONE"
+            state["response_done"]=done
+            if not state.get("response_truncated") and provider_account_error(text) and done:
+                self._hold_gemini_restriction(name)
+                return
+            if not done and not state.get("response_truncated") and possible_restriction_response(text):
+                return
+            usage=step.get("usage",{})
+            if text.strip() or (done and usage.get("output_tokens",0)>usage.get("thinking_tokens",0)):
+                state["last_response"]=now
+                state["api_retries"]=0
+                if text.strip():
+                    state["last_response_excerpt"]=text[-400:]
+                    if done:self.log(name,text[-4000:])
+        if kind=="tool" and step.get("state")=="DONE":
             state["last_tool_completed"]=now
             state["api_retries"]=0
             info=step.get("tool_info",{})
             self.log(name,step.get("tool_name","tool")+" "+json.dumps(info,ensure_ascii=False)[-4000:])
+        if event.get("event")=="result" and (
+                provider_account_error(result.get("response")) or
+                not state.get("response_truncated") and provider_account_error(state.get("response_text"))):
+            self._hold_gemini_restriction(name)
+            return
         if event.get("event")=="result":
-            result=event.get("result",{})
             if result.get("status")=="SUCCESS" and result.get("response"):
                 state["last_response"]=now
                 state["api_retries"]=0
@@ -1342,8 +1376,9 @@ class ResearchManager(CliJobManager):
             elif result.get("status")!="SUCCESS":
                 state["last_error"]="Antigravity turn ended: "+str(result.get("status","unknown"))
 
-        from gemini_failover import event_evidence
-        event_evidence(state,event,now)
+        if state.get("blocked_reason") != RESTRICTION_HOLD:
+            from gemini_failover import event_evidence
+            event_evidence(state, event, now)
 
     @classmethod
     def _transcript_has_normal_progress(cls,path):

@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from checkpoint_retirement import retire
 from common import ROOT, alive, lock, pid_token, read, save
 from live_adoption import discover
@@ -140,7 +140,8 @@ def roster(tmp_path, request):
     save(run/'run.json', config)
     native = installed_codex(tmp_path/'installed')
     mode = getattr(request, 'param', 'research')
-    env = dict(os.environ, PYTHONPATH=str(ROOT), FIXTURE_PROGRAM=str(program),
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ROOT / 'src'), str(ROOT))),
+               FIXTURE_PROGRAM=str(program),
                FIXTURE_HELPER_PGID='shared' if mode == 'shared' else 'own',
                FIXTURE_PYTHON=sys.executable, FIXTURE_CODEX_NATIVE=str(native))
     if mode != 'research':
@@ -491,7 +492,7 @@ for kind in ('codex', 'claude', 'gemini'):
     prompt = launch/'prompt.txt'
     prompt.touch()
     sid = 'fixture-'+kind
-    script = replacement/'live_cli.py' if kind == 'codex' else sibling
+    script = replacement/'src/live_cli.py' if kind == 'codex' else sibling
     native = [str(codex), 'exec'] if kind == 'codex' else [kind]
     with (launch/'transcript.jsonl').open('w') as out, (launch/'stderr.txt').open('w') as err:
         wrapper = subprocess.Popen(
@@ -518,13 +519,14 @@ def fixture_bundle(tmp_path):
     bundle.mkdir()
     for path in ROOT.glob('*.py'):
         shutil.copy(path, bundle)
+    shutil.copytree(ROOT / 'src', bundle / 'src', ignore=shutil.ignore_patterns('__pycache__'))
     for name in ('vendor', 'prompts', 'skills'):
         shutil.copytree(ROOT/name, bundle/name, ignore=shutil.ignore_patterns('__pycache__'))
     # Simulate the privileged file owner under an ordinary UID. The issuer,
     # launcher processes, manifest validation, locks and signals are real.
     store = tmp_path/'store'
     store.mkdir(mode=0o700)
-    upgrade = bundle/'controller_upgrade.py'
+    upgrade = bundle/'src/controller_upgrade.py'
     source = upgrade.read_text().replace(
         "STORE = os.environ.get('RSTATION_UPGRADE_STORE')", f"STORE = Path({str(store)!r})"
     ).replace('OWNER = 0', 'OWNER = os.geteuid()').replace(
@@ -594,7 +596,8 @@ def test_full_issuer_handoff(tmp_path, mode):
     retain(run, settings)
     from startup_environment import FILE
     retained = (run/FILE).read_bytes()
-    env = dict(settings, PYTHONPATH=str(bundle), FIXTURE_PROGRAM=str(program),
+    env = dict(settings, PYTHONPATH=os.pathsep.join((str(bundle / 'src'), str(bundle))),
+               FIXTURE_PROGRAM=str(program),
                FIXTURE_PYTHON=sys.executable, FIXTURE_BRIDGE='1')
     env.pop('LD_PRELOAD', None)
     if mode == 'controller-transport':

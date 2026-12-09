@@ -127,6 +127,10 @@ def test_trailing_whitespace_after_retry_in_raw_and_live(tmp_path, monkeypatch, 
     if fault is None:
         cli.stream_event(events[-1])
         assert finished == [True]
+    elif fault == 'refusal':
+        cli.stream_event(events[-1])
+        assert cli.restriction_held
+        assert not finished
     else:
         with pytest.raises(RuntimeError, match='Gemini turn failed'):
             cli.stream_event(events[-1])
