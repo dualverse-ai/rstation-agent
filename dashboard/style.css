@@ -190,3 +190,14 @@
   #provider-editor td:last-child .button { min-width: 44px; }
   #provider-editor-add { width: 100%; }
 }
+.workers .worker-sort{display:inline-flex;align-items:center;gap:4px;padding:0;border:0;background:none;color:inherit;font:inherit;white-space:nowrap}
+.workers .worker-sort::after{content:'↕' / '';width:1em}
+.workers th[aria-sort="ascending"] .worker-sort::after{content:'↑' / ''}
+.workers th[aria-sort="descending"] .worker-sort::after{content:'↓' / ''}
+.workers .worker-sort:hover,.workers th[aria-sort] .worker-sort{color:var(--accent-text)}
+@media(max-width:760px){
+ .workers thead{display:block}
+ .workers thead tr{display:flex;flex-wrap:wrap;gap:2px 12px;padding:0 0 5px}
+ .workers thead th{padding:0;border:0}
+ .workers .worker-sort{min-height:28px}
+}

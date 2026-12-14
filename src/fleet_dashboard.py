@@ -33,11 +33,88 @@ ORDER={'needs_attention':0,'transient_error':1,'working':2,'intentional':3}
 
 def response_clock(row,now):
  """Only a real model response resets the durable six-hour clock."""
- def valid(value):return number(value) is not None and 0<value<=now
- times=[row.get(k) for k in ('last_response','last_real_response') if valid(row.get(k))]
+ def valid(value,cutoff=now):return number(value) is not None and 0<value<=cutoff
+ if row.get('direct_supervision') or row.get('direct_history'):return None
+ cutoff=max(now,number(row.get('sampled_at')) or 0)
+ times=[row.get(k) for k in ('last_response','last_real_response') if valid(row.get(k),cutoff)]
  since=max(times) if times else row.get('first_observed_at')
- if not valid(since):since=None
- return since
+ return since if valid(since) else None
+
+
+def _direct_active_command(row,now):
+ direct=row.get('direct_supervision') or {}
+ active=direct.get('active_command')
+ if (not isinstance(active,dict) or row.get('process_alive') is not True
+     or row.get('state')!='running' or direct.get('terminal_status')):
+  return None
+ sampled=number(row.get('sampled_at'))
+ started=number(active.get('started_at'));expires=number(active.get('expires_at'))
+ if (row.get('collection_stale') or sampled is None or started is None or expires is None
+     or not 0<started<=sampled<=now<expires or now-sampled>HOST_FRESH_SECONDS
+     or not 0<expires-started<=ATTENTION_SECONDS):return None
+ return active
+
+
+def _direct_clock(row,now):
+ direct=row.get('direct_supervision') or row.get('direct_history') or {}
+ values=((direct.get('last_tool'),'native_tool_completion'),
+         (direct.get('last_command_started_at'),'native_command_start'))
+ activity=max((item for item in values if number(item[0]) is not None and 0<item[0]<=now),
+              key=lambda item:item[0],default=None)
+ if activity is not None:return activity
+ first=number(direct.get('first_observed_at'))
+ return (first,'direct_owner_observed') if first is not None and 0<first<=now else (None,None)
+
+
+def _direct_evidence_fresh(row,now):
+ direct=row.get('direct_supervision') or {}
+ sampled=number(row.get('sampled_at'))
+ updated=number(direct.get('updated_at')) if row.get('state') in ('waiting','retrying') else sampled
+ return (not row.get('collection_stale') and sampled is not None and updated is not None
+         and 0<updated<=sampled<=now and now-updated<=HOST_FRESH_SECONDS)
+
+
+def _with_direct_history(row,previous,now):
+ direct=row.get('direct_supervision')
+ prior=previous.get('direct_supervision') or previous.get('direct_history') or {}
+ same_generation=all(row.get(field)==previous.get(field) for field in
+                     ('host','installation','run','worker','started_at'))
+ same_generation=same_generation and bool(row.get('installation')) and number(row.get('started_at')) is not None
+ if not same_generation:prior={}
+ if direct:
+  direct=dict(direct)
+  row['direct_supervision']=direct
+  if direct['owner']!=prior.get('owner'):prior={}
+  direct['first_observed_at']=prior.get('first_observed_at') or now
+  if row.get('managed_history_last_response') is None:
+   if prior:
+    row['managed_history_last_response']=previous.get('managed_history_last_response')
+   elif same_generation and not previous.get('direct_supervision') and not previous.get('direct_history'):
+    row['managed_history_last_response']=previous.get('last_real_response')
+  direct['last_tool']=max((at for at in (prior.get('last_tool'),direct.get('last_tool'))
+                           if number(at) is not None and 0<at<=now),default=None)
+  row['last_response']=None
+  row['last_tool']=direct['last_tool']
+  active=_direct_active_command(row,now)
+  old_start=prior.get('last_command_started_at')
+  receipt=prior.get('last_command')
+  if active and receipt and active.get('identity')==receipt.get('identity'):
+   active=dict(active,started_at=min(active['started_at'],receipt['started_at']),
+               expires_at=min(active['expires_at'],receipt['expires_at']))
+  direct['last_command']=active or receipt
+  direct['active_command']=active if active and active['expires_at']>now else None
+  direct['last_command_started_at']=max(old_start or 0,active['started_at']) if active else old_start
+ elif prior and row.get('state')=='paused' and row.get('process_alive') is False and not row.get('intentional_stop'):
+  row['direct_history']={key:prior.get(key) for key in
+                         ('owner','first_observed_at','last_tool','last_command_started_at','last_command')}
+  row['managed_history_last_response']=row.get('last_response') or previous.get('managed_history_last_response')
+  row['last_response']=None
+  row['last_tool']=None
+  row['provider_key_id']=None
+  row['provider_key_source']=None
+  row.pop('gemini_model_observations',None)
+  row.pop('gemini_enabled',None)
+ return row
 
 
 def health(row,now):
@@ -45,16 +122,32 @@ def health(row,now):
  since=response_clock(row,now)
  if since is not None and now-since>=ATTENTION_SECONDS:
   return 'needs_attention','No real model response for at least 6 hours'
+ if row.get('direct_supervision') or row.get('direct_history'):
+  activity,_=_direct_clock(row,now)
+  if activity is not None and now-activity>=ATTENTION_SECONDS:
+   return 'needs_attention','No verified direct activity for at least 6 hours'
  sample=row.get('sampled_at')
- if number(sample) is None or not 0<=now-sample<=300:return 'transient_error','Host evidence is missing or stale'
+ if row.get('collection_stale') or number(sample) is None or not 0<=now-sample<=300:
+  return 'transient_error','Host evidence is missing or stale'
  if row.get('error',{}).get('category')=='model_refusal':
   return 'transient_error','Native model refusal; operator review required'
  retry=row.get('native_provider_retry')
  if isinstance(retry,dict) and number(retry.get('at')) is not None and 0<=now-retry['at']<=300:
   return 'transient_error','Native provider retry'+(' · HTTP '+str(retry['http_status']) if retry.get('http_status') else '')
  state=row.get('state')
+ direct=row.get('direct_supervision')
+ if direct and not _direct_evidence_fresh(row,now):
+  return 'transient_error','Direct supervision evidence is stale'
+ if direct and direct.get('terminal_status')=='ERROR':
+  return 'transient_error','Direct native session ended with an error'
+ if direct and state in ('waiting','retrying'):
+  return 'transient_error','Direct supervisor is '+state
+ if row.get('direct_history'):
+  return 'transient_error','Direct owner unavailable · prior activity is historical'
  if state not in ('running','continuing'):
   return 'transient_error',{'blocked':'Controller reports a block','retrying':'Retrying after a failed request','paused':'Paused without a verified owner reason','stopped':'Stopped without a verified owner reason'}.get(state,'Worker is not currently working')
+ if _direct_active_command(row,now) is not None:
+  return 'working','Owner-bound native command is active; progress is unverified'
  job=row.get('last_job_progress')
  if row.get('foreground_job') and job and 0<=now-job<=600:return 'working','GPU experiment is advancing'
  progress=max((v for v in (row.get('last_response'),row.get('last_tool')) if number(v) is not None and 0<v<=now),default=None)
@@ -65,9 +158,13 @@ def health(row,now):
 def attention(row,now):
  """Hook fields are derived from the same status as the page and counts."""
  since=response_clock(row,now)
+ basis='model_response' if since is not None else None
+ if since is None and (row.get('direct_supervision') or row.get('direct_history')):
+  since,basis=_direct_clock(row,now)
  status,_=health(row,now)
  return {'needs_attention':status=='needs_attention',
          'attention_known':since is not None,'attention_since':since,
+         'attention_basis':basis,
          'attention_due_at':since+ATTENTION_SECONDS if since is not None else None,
          'attention_threshold_seconds':ATTENTION_SECONDS}
 
@@ -130,7 +227,7 @@ def family_summary(rows, now):
   selected=[r for r in rows if r.get('family')==family]
   counts={key:sum(r.get('health')==key for r in selected) for key in ORDER}
   active=[r for r in selected if r.get('health')!='intentional']
-  fresh=[r for r in active if 0<=now-r.get('sampled_at',0)<=300]
+  fresh=[r for r in active if not r.get('collection_stale') and 0<=now-r.get('sampled_at',0)<=300]
   responses=[r['last_response'] for r in fresh if r.get('last_response') and r['last_response']<=now]
   latest=max(responses,default=None)
   if latest and now-latest<=PROVIDER_FRESH_SECONDS:status='responding'
@@ -247,7 +344,7 @@ def key_observation(key_id,rows,now,enabled=None):
 def provider_attempts(rows,now):
  """Yield timestamped outcomes as observed, with their provider attribution."""
  for row in rows:
-  if row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=HOST_FRESH_SECONDS:
+  if row.get('direct_supervision') or row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=HOST_FRESH_SECONDS:
    continue
   worker,family,model,key=(row.get(field) for field in ('id','family','model','provider_key_id'))
   legacy=row.get('provider_inventory_status') in (None,'missing')
@@ -440,12 +537,15 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
     if isinstance(retry,dict) and isinstance(old_retry,dict) and retry.get('id')==old_retry.get('id'):
      # Unrelated transcript writes cannot refresh an already observed retry.
      retry['at']=min(retry['at'],old_retry['at'])
+    row=_with_direct_history(row,previous,now)
     observed_rows.append(row.copy())
     first=previous.get('first_observed_at')
     if first is None:
      first=con.execute('SELECT MIN(at) FROM samples WHERE worker=?',(row['id'],)).fetchone()[0]
     row['first_observed_at']=first if first is not None else now
-    responses=[previous.get('last_real_response'),previous.get('last_response'),row.get('last_response')]
+    responses=[row.get('last_response')]
+    if not any(item.get('direct_supervision') or item.get('direct_history') for item in (row,previous)):
+     responses.extend((previous.get('last_real_response'),previous.get('last_response')))
     row['last_real_response']=max((v for v in responses if number(v) is not None and 0<v<=now),default=None)
     row['last_response']=row['last_real_response']
     state,reason=health(row,now);row=dict(row,health=state,health_reason=reason)
@@ -484,11 +584,11 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
   rows.sort(key=lambda row:(ORDER[health(row,now)[0]],row.get('problem') or '',row['id']))
   return [row['handle'] for row in rows if row.get('handle')]
  def view(self,now=None):
-  now=now or time.time()
-  first_hour=int(now//3600)-167
   with self.connect() as con:
    con.execute('BEGIN')
    rows=[json.loads(x[0]) for x in con.execute('SELECT body FROM current')]
+   if now is None:now=time.time()
+   first_hour=int(now//3600)-167
    hosts=[{'host':h,'sampled_at':at,'error':error,'stale':now-at>300} for h,at,error in con.execute('SELECT * FROM hosts')]
    profiles={h:(at,json.loads(body)) for h,at,body in con.execute('SELECT * FROM profiles')}
    inventory=[(host,None,at,True,json.loads(body))
@@ -539,6 +639,23 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    if row['host'] in failed_hosts or not 0<=now-row.get('sampled_at',0)<=HOST_FRESH_SECONDS:
     incidents.pop('long_command',None)
     if row.get('foreground_command_progress'):row['foreground_command_progress']={'state':'unknown'}
+   if (row['host'] in failed_hosts or
+       row.get('direct_supervision') and row['host'] in scoped_hosts and
+       covered_roots.get((row['host'],row.get('root_id')))!=row['sampled_at']):
+    row['collection_stale']=True
+   if direct:=row.get('direct_supervision'):
+    active=_direct_active_command(row,now)
+    direct.pop('active_command',None)
+    if active:direct['active_command']={key:active[key] for key in ('started_at','expires_at')}
+    if not _direct_evidence_fresh(row,now):
+     direct['stale']=True
+     row['provider_key_id']=None
+     row['provider_key_source']=None
+    direct.pop('owner',None)
+    direct.pop('last_command',None)
+   if history:=row.get('direct_history'):
+    history.pop('owner',None)
+    history.pop('last_command',None)
    if isinstance(row.get('native_provider_retry'),dict):row['native_provider_retry'].pop('id',None)
    row.update(attention(row,now))
    row['health'],row['health_reason']=health(row,now);counts[row['health']]+=1
@@ -557,7 +674,7 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    key=(row['host'],row['family'],row.get('model'),row.get('route'))
    p=providers.setdefault(key,{'host':key[0],'family':key[1],'model':key[2],'route':key[3],'workers':0,'last_success':None,'last_error':None,'stale':False})
    p['workers']+=1
-   work=max(row.get('last_response') or 0,row.get('last_tool') or 0)
+   work=max(row.get('last_response') or 0,0 if row.get('direct_supervision') else row.get('last_tool') or 0)
    if row.get('started_at') and work>=row['started_at']:p['last_success']=max(p['last_success'] or 0,work)
    p['stale']|=now-row.get('sampled_at',0)>300
    if row.get('error',{}).get('category') and row['state'] in ('blocked','retrying'):
@@ -579,8 +696,8 @@ CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
    canonical=canonical_key_name(info.get('label'))
    if canonical:k['labels'].add(canonical)
    k['hosts'].add(host);k['families'].add(info['family']);k['sampled_at']=max(k['sampled_at'],at)
-  observed_rows=[row for row in rows if row['host'] not in scoped_hosts or
-                 covered_roots.get((row['host'],row.get('root_id')))==row['sampled_at']]
+  observed_rows=[row for row in rows if row['host'] not in failed_hosts and
+                 (row['host'] not in scoped_hosts or covered_roots.get((row['host'],row.get('root_id')))==row['sampled_at'])]
   # Installation profiles may supply an authorized backup missing from a worker's legacy key inventory.
   for row in observed_rows:
    if row.get('intentional_stop') or not 0<=now-row.get('sampled_at',0)<=300:continue

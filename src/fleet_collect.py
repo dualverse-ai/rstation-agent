@@ -1,17 +1,21 @@
 """Read-only host collector. Output contains allowlisted operational metadata only."""
 import argparse
+from contextlib import closing
 from datetime import datetime
 import hashlib
+from itertools import islice
 import json
 import math
+import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import time
 import unicodedata
 from urllib.parse import urlsplit
 
-STATES={'running','retrying','blocked','paused','stopped','continuing','starting','sleeping','not_started','unknown'}
+STATES={'running','waiting','retrying','blocked','paused','stopped','continuing','starting','sleeping','not_started','unknown'}
 ERRORS={'provider_unavailable','model_refusal','session_unavailable','infra_transient','local_launch_error','route_selection_conflict','session_adoption_failed','worker_control_failed','provider_session_conflict'}
 PROVIDER_FAMILIES=('gemini','claude','codex')
 PROVIDER_NAME=re.compile(r'[A-Za-z0-9_]{1,40}')
@@ -317,6 +321,273 @@ def process_info(pid):
   if fields[0] in ('Z','X'):return None
   return {'parent':int(fields[1]),'token':fields[19]}
  except (OSError,ValueError,IndexError):return None
+
+
+DIRECT_SID=re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+DIRECT_TRANSCRIPT_LIMIT=16*1024*1024
+
+
+def _direct_process_identity(pid,token):
+ """Distinguish a live matching process, an exited process and an unreadable PID."""
+ if type(pid) is not int or pid<=0 or not isinstance(token,str) or not token.isdecimal():
+  return None
+ try:
+  fields=Path('/proc',str(pid),'stat').read_text().rsplit(')',1)[1].split()
+  if fields[19]!=token:return None
+  if fields[0] in ('Z','X'):return False
+  return {'parent':int(fields[1])}
+ except (FileNotFoundError,ProcessLookupError):return False
+ except (OSError,ValueError,IndexError):return None
+
+
+def _direct_file(path,limit):
+ fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+ with os.fdopen(fd,'rb') as stream:
+  info=os.fstat(stream.fileno())
+  if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or info.st_size>limit:
+   raise ValueError('Invalid direct supervision file')
+  data=stream.read(limit+1)
+  if len(data)>limit:raise ValueError('Direct supervision file is too large')
+  return data
+
+
+def _direct_json(path):
+ value=json.loads(_direct_file(path,128*1024))
+ if not isinstance(value,dict):raise ValueError('Expected direct supervision object')
+ return value
+
+
+def _direct_provider(slot,receipt,configured=None):
+ route=receipt.get('route',receipt.get('provider'))
+ if route is None and configured is not None:route=configured.get('direct_provider')
+ if not isinstance(route,str) or not PROVIDER_NAME.fullmatch(route):return None
+ if configured is not None and configured.get('direct_provider',route)!=route:return None
+ if receipt.get('selected_route',route)!=route:return None
+ try:recorded=_direct_json(slot/'provider-route.json').get('provider')
+ except FileNotFoundError:recorded=route
+ return route if recorded==route else None
+
+
+def _direct_command_line(step):
+ info=step.get('tool_info')
+ parameters=info.get('parameters') if isinstance(info,dict) else None
+ if isinstance(parameters,str):
+  try:parameters=json.loads(parameters)
+  except (ValueError,RecursionError):return None
+ command=parameters.get('CommandLine') if isinstance(parameters,dict) else None
+ if isinstance(command,str) and 0<len(command)<=32768 and not command.endswith('…') and '\0' not in command:
+  return command
+
+
+def _direct_transcript(slot,work,sid,model,started,now):
+ """Read bounded native evidence and retain only completion metadata."""
+ data=_direct_file(slot/'transcript.jsonl',DIRECT_TRANSCRIPT_LIMIT)
+ if not data.endswith(b'\n'):return None
+ initialized=False
+ done={};active={};commands={};terminal=None;finished=set()
+ utc=r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z)'
+ for raw in data.split(b'\n')[:-1]:
+  event=json.loads(raw)
+  if not isinstance(event,dict) or terminal is not None:return None
+  step=event.get('step_update');result=event.get('result')
+  for item in (event,step,result):
+   if isinstance(item,dict) and item.get('conversation_id',sid)!=sid:return None
+  if event.get('event')=='init':
+   init=event.get('init')
+   if (initialized or event.get('conversation_id')!=sid or not isinstance(init,dict)
+       or init.get('cwd')!=str(work) or init.get('model')!=model):return None
+   initialized=True
+  if not initialized:return None
+  if event.get('event')=='result':
+   terminal=result.get('status') if isinstance(result,dict) else None
+   if terminal not in ('SUCCESS','ERROR'):return None
+  if not isinstance(step,dict):continue
+  if step.get('step_type')=='user_input':
+   finished.update(active);active.clear()
+  if step.get('step_type')!='tool':continue
+  index=step.get('step_index');status=step.get('state')
+  if step.get('conversation_id')!=sid or type(index) is not int or not 0<=index<2**63:return None
+  command=_direct_command_line(step) if step.get('tool_name')=='run_command' else None
+  if command:commands.setdefault(command,set()).add(index)
+  if status in ('ACTIVE','RUNNING','IN_PROGRESS'):
+   if index in finished:return None
+   active[index]=command if index not in active or active[index]==command else None
+  elif status in ('DONE','FAILED','ERROR','CANCELLED'):
+   active.pop(index,None);finished.add(index)
+   if status!='DONE':
+    done.pop(index,None)
+    continue
+   info=step.get('tool_info');output=info.get('output') if isinstance(info,dict) else None
+   if step.get('tool_name')=='run_command' and isinstance(output,str):
+    header=re.match(rf'Created At: {utc}\r?\nCompleted At: {utc}\r?\n'
+                    r'Command exited with code -?[0-9]{1,10}\.\r?\n\r?\n',output[:256])
+    if header:
+     created,completed=map(stamp,header.groups())
+     if created is not None and completed is not None and started<=created<=completed<=now:
+      if index in done and done[index]!=completed:return None
+      done[index]=completed
+  else:
+   active[index]=None
+ if not initialized:return None
+ command=None
+ if terminal is None and len(active)==1:
+  index,line=next(iter(active.items()))
+  if line and commands[line]=={index}:command=(index,line)
+ return terminal,done,command
+
+
+def _direct_database_steps(work,sid,steps):
+ if not steps:return set()
+ path=work/'.home/.gemini/antigravity-cli/conversations'/(sid+'.db')
+ try:
+  if path.resolve(strict=True)!=path:return set()
+  info=path.lstat()
+  if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:return set()
+  # Read checkpointed evidence without creating SQLite sidecar files.
+  with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True,timeout=.2)) as db:
+   db.execute('PRAGMA query_only=ON')
+   db.execute('PRAGMA trusted_schema=OFF')
+   confirmed=set();indices=list(steps)
+   for offset in range(0,len(indices),512):
+    batch=indices[offset:offset+512]
+    marks=','.join('?' for _ in batch)
+    confirmed.update(index for index, in db.execute(
+        'SELECT idx FROM steps WHERE status=3 AND step_type!=23 '
+        f'AND length(step_payload)>0 AND idx IN ({marks})',batch))
+   after=path.lstat()
+   if (info.st_dev,info.st_ino,info.st_mtime_ns,info.st_size)==(
+       after.st_dev,after.st_ino,after.st_mtime_ns,after.st_size):return confirmed
+   return set()
+ except (OSError,sqlite3.Error,ValueError):return set()
+
+
+def _direct_slot(receipt,slot,work,worker,now):
+ sid,model=receipt.get('sid'),receipt.get('model')
+ started=stamp(receipt.get('time_utc'))
+ version=receipt.get('version',1)
+ return (type(version) is int and version==1 and receipt.get('worker',worker)==worker
+         and receipt.get('cwd')==str(work) and receipt.get('slot')==str(slot)
+         and isinstance(sid,str) and DIRECT_SID.fullmatch(sid) and label(model)
+         and number(started) is not None and 0<started<=now)
+
+
+def _direct_process_matches(pid,token,work,command=None):
+ if not _direct_process_identity(pid,token):return False
+ proc=Path('/proc',str(pid))
+ return (proc.stat().st_uid==work.stat().st_uid and (proc/'cwd').resolve(strict=True)==work
+         and (command is None or [os.fsdecode(arg) for arg in process_args(proc)]==command)
+         and bool(_direct_process_identity(pid,token)))
+
+
+def _direct_command_observation(receipt,command,work,started,now):
+ """Match a bounded command to a live shell in the direct owner's process tree."""
+ metadata=receipt.get('active_command')
+ if command is None or not isinstance(metadata,dict):return None
+ index,line=command
+ pid,token=metadata.get('process_pid'),metadata.get('process_start_token')
+ timeout=metadata.get('timeout_seconds')
+ if (metadata.get('sid')!=receipt['sid'] or type(metadata.get('step')) is not int
+     or metadata['step']!=index or type(timeout) is not int or not 0<timeout<=6*3600):return None
+ try:
+  info=_direct_process_identity(pid,token)
+  proc=Path('/proc',str(pid))
+  if not info or pid==receipt['pid'] or not _direct_process_matches(pid,token,work):return None
+  if (proc/'exe').readlink().name not in ('bash','dash','sh') or process_args(proc)[1:]!=[b'-c',os.fsencode(line)]:
+   return None
+  original=info
+  parent=info['parent']
+  for _ in range(64):
+   if parent==receipt['pid']:break
+   info=process_info(parent)
+   if not info:return None
+   parent=info['parent']
+  else:return None
+  # Derive the deadline from the kernel start tick so polling cannot renew it.
+  command_start=time.time()-time.clock_gettime(time.CLOCK_BOOTTIME)+int(token)/os.sysconf('SC_CLK_TCK')
+  if not started<=command_start<=now<command_start+timeout:return None
+  if (_direct_process_identity(pid,token)!=original
+      or not _direct_process_identity(receipt['pid'],receipt['pid_token'])):
+   return None
+  identity=hashlib.sha256(f'{receipt["sid"]}/{index}'.encode()).hexdigest()[:24]
+  return {'identity':identity,'started_at':command_start,'expires_at':command_start+timeout}
+ except (OSError,ValueError,TypeError,OverflowError):return None
+
+
+def direct_operator_observation(work,runtime,worker,now):
+ """Project one live owner from metadata beneath the configured worker."""
+ try:
+  if worker.get('kind')!='gemini':return {}
+  work=work.resolve(strict=True)
+  if work.stat().st_uid!=os.geteuid():return None
+  if runtime.resolve(strict=True)!=work/'.runtime' or runtime.is_symlink():return None
+  runtime=work/'.runtime';candidate=None;settled=[]
+  entries=list(islice(runtime.iterdir(),4097))
+  if len(entries)>4096:return None
+  slots=[slot for slot in entries if slot.name.startswith('operator_api') and slot.suffix!='.json']
+  if len(slots)>128:return None
+  for slot in slots:
+   if not stat.S_ISDIR(slot.lstat().st_mode):return None
+   path=slot/'operator.json'
+   receipt=_direct_json(path)
+   if not _direct_slot(receipt,slot,work,worker['name'],now):return None
+   pid,token=receipt.get('pid'),receipt.get('pid_token')
+   identity=_direct_process_identity(pid,token)
+   if identity is False:
+    settled.append((stamp(receipt['time_utc']),slot,receipt))
+    continue
+   if identity is None or candidate is not None:return None
+   candidate=(slot,receipt)
+  if candidate is None:
+   settled.sort(key=lambda entry:entry[0],reverse=True)
+   if not settled or len(settled)>1 and settled[0][0]==settled[1][0]:return {}
+   return direct_supervisor_observation(work,runtime,worker,now,*settled[0])
+  slot,receipt=candidate
+  argv=receipt.get('command')
+  started=stamp(receipt['time_utc'])
+  if any(at>=started for at,_,_ in settled):return None
+  if (not isinstance(argv,list) or not argv or not argv[0]
+      or any(not isinstance(arg,str) or '\0' in arg for arg in argv)
+      or not _direct_process_matches(receipt['pid'],receipt['pid_token'],work,argv)):return None
+  provider=_direct_provider(slot,receipt,worker)
+  sid,model=receipt['sid'],receipt['model']
+  for flag,value in (('--conversation',sid),('--model',model)):
+   if (argv.count(flag)!=1 or argv[argv.index(flag)+1:argv.index(flag)+2]!=[value]
+       or any(arg.startswith(flag+'=') for arg in argv)):
+    return None
+  native=_direct_transcript(slot,work,sid,model,started,now)
+  if native is None or provider is None:return None
+  terminal,done,command=native
+  confirmed=_direct_database_steps(work,sid,done)
+  active=_direct_command_observation(receipt,command,work,started,now)
+  if not _direct_process_matches(receipt['pid'],receipt['pid_token'],work,argv):return None
+  return {'owner':hashlib.sha256(sid.encode()).hexdigest()[:24],'model':model,'provider':provider,
+          'status':'stopped' if terminal else 'running','process_alive':terminal is None,
+          'terminal_status':terminal,'last_tool':max((done[i] for i in confirmed),default=None),
+          'active_command':active}
+ except (OSError,ValueError,RuntimeError,TypeError):return None
+
+
+def direct_supervisor_observation(work,runtime,worker,now,started,slot,operator):
+ """Verify a fresh live supervisor bound to its completed native launch."""
+ try:
+  receipt=_direct_json(runtime/'operator_api_supervisor.json')
+  updated=stamp(receipt.get('updated_at'))
+  version=receipt.get('version')
+  if (type(version) is not int or version!=1 or receipt.get('workspace')!=str(work)
+      or receipt.get('status') not in ('waiting','retrying') or number(updated) is None
+      or not started<=updated<=now or now-updated>300 or receipt.get('slot')!=str(slot)):return {}
+  pid,token=receipt.get('pid'),receipt.get('pid_token')
+  if not _direct_process_matches(pid,token,work):return {}
+  if _direct_process_identity(operator.get('pid'),operator.get('pid_token')) is not False:return {}
+  sid,model=operator['sid'],operator['model'];provider=_direct_provider(slot,operator,worker)
+  if provider is None or (receipt.get('sid'),receipt.get('model'),receipt.get('route'))!=(sid,model,provider):return {}
+  native=_direct_transcript(slot,work,sid,model,started,updated)
+  if native is None or native[0]!='SUCCESS' or not _direct_process_matches(pid,token,work):return {}
+  done=native[1];confirmed=_direct_database_steps(work,sid,done)
+  return {'owner':hashlib.sha256(sid.encode()).hexdigest()[:24],'model':model,'provider':provider,
+          'status':receipt['status'],'process_alive':False,'updated_at':updated,
+          'last_tool':max((done[i] for i in confirmed),default=None)}
+ except (OSError,ValueError,RuntimeError,TypeError):return {}
 
 
 def native_terminal_refusal(runtime,state,kind,now):
@@ -1086,13 +1357,28 @@ def collect(roots,host,profile_env_paths=None):
     # Operator-maintained reason metadata is explicitly required; PAUSE alone is not evidence of owner intent.
     reason=read(runtime/'operator-pause.json')
     row['intentional_stop']=bool(status in ('paused','stopped') and reason.get('owner_authorized') is True and reason.get('message_id'))
+    direct={}
+    if (kind=='gemini' and paused and not stopped and not native_live and not row['intentional_stop']
+        and state.get('status')=='paused' and not state.get('blocked_reason')
+        and not state.get('session_unavailable') and not state.get('worker_control_hold')
+        and row['error']['category'] not in ('model_refusal','session_unavailable')
+        and (not state.get('pid') or _direct_process_identity(state['pid'],state.get('pid_token')) is False)):
+     direct=direct_operator_observation(work,runtime,worker,now)
+    if direct:
+     row.update(direct_supervision=direct,managed_history_last_response=row['last_response'],
+                model=direct['model'],state=direct['status'],process_alive=direct['process_alive'],
+                last_tool=direct['last_tool'],last_response=None,route=None,last_success=None,
+                native_provider_retry=None,last_error_at=None,error={'category':None,'http_status':None})
     if worker.get('kind')=='gemini':
      if owned_job_step is not None:row['owned_job_step']=owned_job_step
-     row.update(rotation_observation(state.get('gemini_rotation',{})))
+     if not direct:row.update(rotation_observation(state.get('gemini_rotation',{})))
      if state.get('blocked_reason') in ('gemini_context_limit','gemini_compaction_failed'):
       row['gemini_compaction_block']=state['blocked_reason']
      row['gemini_tool_observation']=tools
-    if not legacy:
+    if direct:
+     ident=named_provider_id(kind,direct['provider']) if not legacy else None
+     row.update(provider_key_id=ident,provider_key_source='direct supervisor route' if ident else None)
+    elif not legacy:
      row['provider_key_id'],row['provider_key_source']=named_provider_attribution(
          runtime,state,kind,native_live and status not in ('paused','stopped'))
     rows.append(row)

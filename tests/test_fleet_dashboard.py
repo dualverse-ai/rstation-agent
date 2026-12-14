@@ -1,11 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime,timezone
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 from types import SimpleNamespace
 import urllib.request
 import urllib.error
+from uuid import uuid4
 sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 import pytest
 from fleet_collect import collect
@@ -35,6 +39,159 @@ def test_collector_exports_no_credentials_or_conversation(tmp_path):
  assert 'NEVER_EXPORT' not in text and 'NATIVE-SECRET' not in text and 'secret research' not in text
  w=result['workers'][0];assert w['pending_messages']==1 and not w['intentional_stop']
  assert w['error']['http_status']==429
+
+
+@pytest.fixture
+def direct_worker(tmp_path,monkeypatch):
+ import fleet_collect as collector
+ now=100000
+ root=tmp_path/'toolkit';run=root/'agent_data'/'example';work=run/'researcher'
+ runtime=work/'.runtime';slot=runtime/'operator_api_example';slot.mkdir(parents=True)
+ sid=str(uuid4());model='example-model';route='example_route'
+ def write(path,data):path.write_text(json.dumps(data))
+ write(run/'run.json',{'workers':[{'name':work.name,'kind':'gemini','model':model}]})
+ state={'status':'paused','started':now-1000,'last_response':now-900,'last_tool_completed':now-800}
+ write(runtime/'state.json',state)
+ (runtime/'PAUSE').touch()
+ (run.parent/'providers.env').write_text('GEMINI_PROVIDERS=example_route\n')
+ receipt=dict(cwd=str(work),slot=str(slot),worker=work.name,pid=100,pid_token='1000',
+              sid=sid,model=model,route=route,time_utc=now-120,
+              command=['example-cli','--model',model,'--conversation',sid])
+ write(slot/'operator.json',receipt)
+ write(slot/'provider-route.json',{'provider':route})
+ def iso(at):return datetime.fromtimestamp(at,timezone.utc).isoformat().replace('+00:00','Z')
+ init=dict(event='init',conversation_id=sid,init=dict(cwd=str(work),model=model))
+ completion=dict(step_update=dict(conversation_id=sid,step_type='tool',tool_name='run_command',
+                 step_index=1,state='DONE',tool_info={'output':f'Created At: {iso(now-60)}\n'
+                 f'Completed At: {iso(now-30)}\nCommand exited with code 0.\n\nprivate fixture output'}))
+ transcript=slot/'transcript.jsonl'
+ transcript.write_text(json.dumps(init)+'\n'+json.dumps(completion)+'\n')
+ database=work/'.home/.gemini/antigravity-cli/conversations'/(sid+'.db')
+ database.parent.mkdir(parents=True)
+ with closing(sqlite3.connect(database)) as connection, connection:
+  connection.execute('CREATE TABLE steps (idx INTEGER, status INTEGER, step_type INTEGER, step_payload BLOB)')
+ monkeypatch.setattr(collector.time,'time',lambda:now)
+ live={100:{'parent':1}}
+ monkeypatch.setattr(collector,'_direct_process_identity',lambda pid,token:live.get(pid,False))
+ monkeypatch.setattr(collector,'_direct_process_matches',lambda pid,token,cwd,command=None:pid in live)
+ return SimpleNamespace(now=now,root=root,work=work,runtime=runtime,slot=slot,receipt=receipt,
+                        state=state,write=write,database=database,live=live,transcript=transcript,
+                        snapshot=lambda:collect([str(root)],'worker.example'))
+
+
+def test_direct_completion_requires_persisted_step_and_stays_out_of_provider_outcomes(direct_worker,tmp_path):
+ from fleet_dashboard import provider_attempts
+ worker=direct_worker
+ assert worker.snapshot()['workers'][0]['last_tool'] is None
+ with closing(sqlite3.connect(worker.database)) as connection, connection:
+  connection.execute('INSERT INTO steps VALUES (1,3,1,?)',(b'fixture',))
+ snapshot=worker.snapshot();sample=snapshot['workers'][0]
+ assert sample['state']=='running' and sample['last_tool']==worker.now-30
+ assert sample['last_response'] is None and sample['managed_history_last_response']==worker.state['last_response']
+ assert sample['provider_key_id']=='named:gemini:example_route'
+ assert list(provider_attempts([sample],worker.now))==[]
+ exported=json.dumps(sample['direct_supervision'])
+ for private_value in ('private fixture output',worker.receipt['sid'],str(worker.slot),'pid_token','example-cli'):
+  assert private_value not in exported
+ store=Store(tmp_path/'dashboard');store.record(snapshot)
+ displayed=store.view(worker.now)['workers'][0]
+ assert displayed['health']=='working' and displayed['attention_basis']=='native_tool_completion'
+ assert displayed['attention_since']==worker.now-30
+
+
+@pytest.mark.parametrize('fault',['second_owner','route_conflict','partial_record','another_session','managed_hold'])
+def test_direct_owner_fails_closed(direct_worker,fault):
+ worker=direct_worker
+ if fault=='second_owner':
+  slot=worker.runtime/'operator_api_other';slot.mkdir()
+  worker.write(slot/'operator.json',dict(worker.receipt,slot=str(slot),pid=101))
+  worker.live[101]={'parent':1}
+ elif fault=='route_conflict':
+  worker.write(worker.slot/'provider-route.json',{'provider':'other_route'})
+ elif fault=='managed_hold':
+  worker.write(worker.runtime/'state.json',dict(worker.state,session_unavailable=True))
+ else:
+  with worker.transcript.open('a') as stream:
+   stream.write('{' if fault=='partial_record' else json.dumps({'conversation_id':str(uuid4())})+'\n')
+ sample=worker.snapshot()['workers'][0]
+ assert sample['state']=='paused' and 'direct_supervision' not in sample
+
+
+@pytest.mark.parametrize('fault',[None,'expired','unrelated_process','wrong_command','completed'])
+def test_direct_active_command_requires_matching_live_descendant(direct_worker,monkeypatch,fault):
+ import fleet_collect as collector
+ worker=direct_worker
+ sid=worker.receipt['sid']
+ command='printf example'
+ active=dict(conversation_id=sid,step_type='tool',tool_name='run_command',
+             step_index=2,state='RUNNING',tool_info={'parameters':{'CommandLine':command}})
+ with worker.transcript.open('a') as stream:
+  stream.write(json.dumps({'step_update':active})+'\n')
+  if fault=='completed':
+   stream.write(json.dumps({'step_update':dict(active,state='DONE')})+'\n')
+ worker.live[101]={'parent':1 if fault=='unrelated_process' else 100}
+ metadata=dict(sid=sid,step=2,process_pid=101,process_start_token='90',
+               timeout_seconds=10 if fault=='expired' else 60)
+ worker.write(worker.slot/'operator.json',dict(worker.receipt,active_command=metadata))
+ monkeypatch.setattr(collector,'process_info',lambda pid:None)
+ monkeypatch.setattr(collector,'process_args',
+                     lambda proc:[b'bash',b'-c',b'printf other' if fault=='wrong_command' else command.encode()])
+ monkeypatch.setattr(Path,'readlink',lambda path:Path('bash'))
+ monkeypatch.setattr(collector.time,'clock_gettime',lambda clock:120)
+ monkeypatch.setattr(collector.os,'sysconf',lambda key:1)
+ evidence=worker.snapshot()['workers'][0]['direct_supervision']['active_command']
+ if fault:
+  assert evidence is None
+ else:
+  assert evidence['started_at']==worker.now-30 and evidence['expires_at']==worker.now+30
+
+
+@pytest.mark.parametrize('age,accepted',[(300,True),(301,False)])
+def test_direct_supervisor_requires_fresh_receipt_for_completed_launch(direct_worker,age,accepted):
+ worker=direct_worker
+ worker.live.clear();worker.live[101]={'parent':1}
+ worker.receipt['time_utc']=worker.now-600
+ worker.write(worker.slot/'operator.json',worker.receipt)
+ with worker.transcript.open('a') as stream:
+  stream.write(json.dumps({'event':'result','result':{'status':'SUCCESS'}})+'\n')
+ worker.write(worker.runtime/'operator_api_supervisor.json',
+              dict(version=1,workspace=str(worker.work),slot=str(worker.slot),pid=101,pid_token='1001',
+                   sid=worker.receipt['sid'],model=worker.receipt['model'],route=worker.receipt['route'],
+                   status='waiting',updated_at=worker.now-age))
+ sample=worker.snapshot()['workers'][0]
+ assert sample['state']==('waiting' if accepted else 'paused')
+ assert ('direct_supervision' in sample)==accepted
+
+
+def test_direct_history_and_command_expiry_preserve_owner_bound_clocks(tmp_path):
+ store=Store(tmp_path/'dashboard')
+ first=100000
+ command=dict(identity='example-command',started_at=first-15,expires_at=first+120)
+ direct=dict(owner='example-owner',active_command=command)
+ common=dict(host='worker.example',installation='fixture',started_at=first-900)
+ def record(at,**fields):
+  sample=row(**(common|dict(sampled_at=at,last_response=None)|fields))
+  store.record(dict(host=sample['host'],sampled_at=at,workers=[sample]))
+  return store.view(at)['workers'][0]
+ current=record(first,direct_supervision=direct,process_alive=True)
+ assert current['health']=='working' and current['attention_since']==first-15
+ assert 'identity' not in current['direct_supervision']['active_command']
+ expired=store.view(first+120)['workers'][0]
+ assert expired['health']=='transient_error' and 'active_command' not in expired['direct_supervision']
+ store.failed(common['host'])
+ failed=store.view(first+1)['workers'][0]
+ assert failed['health']=='transient_error' and 'active_command' not in failed['direct_supervision']
+ gap=record(first+130,state='paused',process_alive=False,last_response=first-100)
+ assert gap['last_response'] is None and gap['attention_since']==first-15
+ assert gap['managed_history_last_response']==first-100
+ assert gap['health']=='transient_error' and gap['direct_history']
+ renewed=dict(command,started_at=first+130,expires_at=first+300)
+ same_owner=record(first+140,direct_supervision=dict(direct,active_command=renewed),process_alive=True)
+ assert same_owner['health']=='transient_error' and same_owner['attention_since']==first-15
+ successor=record(first+150,direct_supervision={'owner':'other-owner'},process_alive=True)
+ assert successor['attention_since']==first+150 and not successor.get('direct_history')
+ managed=record(first+160,state='running',process_alive=True,last_response=first+159)
+ assert managed['attention_since']==first+159 and managed['attention_basis']=='model_response'
 
 
 def test_collector_blocked_reason_survives_store(tmp_path):

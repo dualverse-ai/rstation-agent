@@ -7,7 +7,7 @@ const names={working:'Working',transient_error:'Transient error',needs_attention
 const tones={working:'working',transient_error:'degraded',needs_attention:'down',intentional:'intentional'};
 function countsFor(rows){const c={working:0,transient_error:0,needs_attention:0,intentional:0};for(const w of rows)c[w.health]++;return c;}
 function matchingRows(){const term=$('filter').value.toLowerCase();return snapshot.workers.filter(w=>[w.problem,w.worker,w.run,w.model,w.host,w.handle].join(' ').toLowerCase().includes(term));}
-const states={running:'Running',continuing:'Continuing',retrying:'Retrying',blocked:'Blocked',paused:'Paused',stopped:'Stopped',starting:'Starting',sleeping:'Waiting',not_started:'Not started',unknown:'Unknown'};
+const states={running:'Running',continuing:'Continuing',waiting:'Waiting',retrying:'Retrying',blocked:'Blocked',paused:'Paused',stopped:'Stopped',starting:'Starting',sleeping:'Waiting',not_started:'Not started',unknown:'Unknown'};
 function setTheme(theme){document.documentElement.dataset.theme=theme;$('theme-toggle').textContent=theme==='dark'?'Light':'Dark';$('theme-toggle').setAttribute('aria-label','Switch to '+(theme==='dark'?'light':'dark')+' theme');try{localStorage.setItem('agent-pool-theme',theme);}catch{}}
 try{setTheme(localStorage.getItem('agent-pool-theme')||'dark');}catch{setTheme('dark');}
 $('theme-toggle').addEventListener('click',()=>setTheme(document.documentElement.dataset.theme==='dark'?'light':'dark'));
@@ -24,6 +24,47 @@ function commandProgress(w){
  return 'Foreground command at step '+progress.step+(progress.at?' · last advance '+age(progress.at)+' ago':' · advancement unverified');
 }
 function why(w){return [w.health_reason,commandProgress(w),w.gemini_exhausted?'All enabled Gemini routes attempted · retrying after cooldown':null,['blocked','retrying'].includes(w.state)?errorText(w.error):null].filter(Boolean).join(' · ');}
+const workerCollator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
+const workerHealthOrder=['needs_attention','transient_error','working','intentional'];
+const workerSortKeys=[
+ w=>workerHealthOrder.indexOf(w.health),
+ w=>w.problem?.replaceAll('_',' '),
+ w=>w.handle||w.worker,
+ w=>w.model,
+ w=>Number.isFinite(w.last_response)&&w.last_response>0&&w.last_response<=snapshot.now?snapshot.now-w.last_response:null,
+ why
+];
+const workerTables=new Map();
+function compareWorkerKeys(left,right,direction){
+ const leftMissing=left==null||left==='',rightMissing=right==null||right==='';
+ if(leftMissing||rightMissing)return Number(leftMissing)-Number(rightMissing);
+ return direction*(typeof left==='number'?left-right:workerCollator.compare(left,right));
+}
+function renderWorkerTable(id,rows,renderRow){
+ const table=workerTables.get(id);
+ if(rows){table.rows=rows;table.renderRow=renderRow;}
+ const key=workerSortKeys[table.column];
+ const ordered=key?[...table.rows].sort((a,b)=>compareWorkerKeys(key(a),key(b),table.direction)):table.rows;
+ $(id).replaceChildren(...ordered.map(table.renderRow));
+}
+for(const id of ['workers','retired-workers']){
+ const table={rows:[],renderRow:()=>null,column:-1,direction:1};
+ workerTables.set(id,table);
+ const headers=Array.from($(id).parentElement?.tHead?.rows?.[0]?.cells??[]);
+ headers.forEach((header,column)=>{
+  const button=node('button',header.textContent,'worker-sort');
+  button.type='button';
+  header.scope='col';
+  header.replaceChildren(button);
+  button.addEventListener('click',()=>{
+   table.direction=table.column===column?-table.direction:1;
+   table.column=column;
+   for(const item of headers)item.removeAttribute('aria-sort');
+   header.setAttribute('aria-sort',table.direction===1?'ascending':'descending');
+   renderWorkerTable(id);
+  });
+ });
+}
 function openDetail(id){selected=id;detail();if(!$('detail').open)$('detail').showModal();}
 function renderSummary(rows){
  const labels={responding:'Responding',no_recent_response:'No recent response',unknown:'Unknown',inactive:'No active workers'};
@@ -195,7 +236,7 @@ function workerRow(w){const tr=node('tr');tr.dataset.id=w.id;tr.addEventListener
  const route=cell(tr,w.model,w.host+' · route '+(w.route??'?')+(provider?' · '+providerLabel(provider):''));
  if(provider)route.title=provider;
  tr.append(timeCell(w.last_response));cell(tr,why(w));return tr;}
-$('workers').replaceChildren(...active.map(workerRow));$('retired-workers').replaceChildren(...retired.map(workerRow));$('empty').hidden=active.length!==0;if(selected&&$('detail').open)detail();}
+renderWorkerTable('workers',active,workerRow);renderWorkerTable('retired-workers',retired,workerRow);$('empty').hidden=active.length!==0;if(selected&&$('detail').open)detail();}
 function detail(){const w=snapshot.workers.find(x=>x.id===selected);if(!w)return;const d=$('detail');const top=node('div',undefined,'detail-top'),title=node('div');const h=node('h2',w.handle||w.worker);h.id='detail-title';title.append(h,node('p',w.run+'/'+w.worker,'muted'));
 const provider=namedRoute(w.provider_key_id)?.[2];
 if(provider){
@@ -205,6 +246,11 @@ if(provider){
 const close=node('button','Close','button');close.type='button';close.addEventListener('click',()=>d.close());top.append(title,close);d.replaceChildren(top,node('p',why(w),'muted'));
 const freezeDue=w.foreground_command_progress?.freeze_due_at;
 if(w.foreground_command_progress?.state==='observed'&&freezeDue)d.append(node('p','One-hour freeze threshold · '+new Date(freezeDue*1000).toISOString()+' if the counter stays unchanged and verified','muted'));
+if(w.direct_supervision||w.direct_history){
+ const labels={native_tool_completion:'Completed native tool',native_command_start:'Verified command start',direct_owner_observed:'First direct-owner observation'};
+ if(w.attention_basis&&labels[w.attention_basis])d.append(node('p','Direct activity · '+labels[w.attention_basis]+' · '+age(w.attention_since)+' ago','muted'));
+ if(w.managed_history_last_response)d.append(node('p','Prior managed response · '+age(w.managed_history_last_response)+' ago','muted'));
+}
 if(w.gemini_enabled?.length){
  const routes=node('div',undefined,'detail-grid');
  const outcomes=w.gemini_model_observations?.[w.model]||{};
@@ -228,7 +274,8 @@ function ageUnavailableSnapshot(){
  for(const w of snapshot.workers){
   if(w.health==='intentional')continue;
   if(w.foreground_command_progress)w.foreground_command_progress={state:'unknown'};
-  if(w.attention_due_at!==null&&w.attention_due_at!==undefined&&snapshot.now>=w.attention_due_at){w.health='needs_attention';w.health_reason='No real model response for at least 6 hours';}
+  if(w.direct_supervision)delete w.direct_supervision.active_command;
+  if(w.attention_due_at!==null&&w.attention_due_at!==undefined&&snapshot.now>=w.attention_due_at){w.health='needs_attention';w.health_reason=w.direct_supervision||w.direct_history?'No verified direct activity for at least 6 hours':'No real model response for at least 6 hours';}
   else {w.health='transient_error';w.health_reason='Dashboard connection unavailable';}
   w.needs_attention=w.health==='needs_attention';
  }
