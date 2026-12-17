@@ -169,11 +169,17 @@ function renderOAuthAccounts(accounts){
  const time = value => Number.isFinite(Date.parse(value)) ? quotaClock.format(new Date(value)) : 'Unknown';
  $('oauth-accounts').replaceChildren(...accounts.map(account => {
   const tr = node('tr'), weekly = account.weekly_remaining_pct, buffer = account.projected_buffer_pct;
-  cell(tr, account.label, account.standby ? 'Standby' : null);
+  const tags = [account.active ? 'Active' : '', account.standby ? 'Standby' : '', account.auto_rotate === false ? 'Wait for reset' : ''].filter(Boolean);
+  cell(tr, account.label, tags.length ? tags.join(' · ') : null);
   cell(tr, account.assigned || '—');
   const staleTone = account.error ? (weekly == null ? 'down' : 'degraded') : '';
-  const tone = staleTone || (weekly == null ? 'unknown' : weekly >= 20 ? 'working' : weekly >= 5 ? 'degraded' : 'down');
-  cell(tr, '').append(node('span', pct(weekly), 'badge '+tone));
+  const threshold = Number.isFinite(account.alert_threshold_pct) ? account.alert_threshold_pct : 3;
+  const rotatedAway = !!account.rotated_to && !account.rotation_error;
+  const lowQuota = !account.error && !account.standby && account.auto_rotate !== false && !rotatedAway && weekly != null && weekly < threshold;
+  const tone = account.rotation_error ? 'down' : staleTone || (weekly == null ? 'unknown' : lowQuota ? 'down' : weekly >= 20 ? 'working' : 'degraded');
+  const weeklyBadge = node('span', pct(weekly), 'badge '+tone);
+  if(lowQuota || account.rotation_error)weeklyBadge.setAttribute('aria-label', account.rotation_error ? 'Rotation alert: '+account.rotation_error : 'Low weekly quota: '+pct(weekly)+' remaining, below '+threshold+'% threshold');
+  cell(tr, '').append(weeklyBadge);
   cell(tr, (account.weekly_reset_estimated ? '≈ ' : '') + time(account.weekly_reset_at));
   if(buffer == null){
    cell(tr, account.weekly_reset_at && !account.error ? 'Too early' : '—');
@@ -186,7 +192,8 @@ function renderOAuthAccounts(accounts){
    cell(tr, '').append(node('span', label, 'badge '+projectionTone));
   }
   cell(tr, pct(account.five_hour_remaining_pct));
-  cell(tr, time(account.checked_at), account.error && weekly != null ? 'Stale · ' + account.error : account.error);
+  const note = account.rotation_error || (account.rotated_to ? 'Rotated → ' + account.rotated_to : account.error && weekly != null ? 'Stale · ' + account.error : account.error);
+  cell(tr, time(account.checked_at), note);
   return tr;
  }));
 }

@@ -4,14 +4,9 @@ A private, read-only view of researcher activity. It listens only on loopback an
 
 ## Google OAuth quotas
 
-The dashboard checks signed-in `agy` accounts every 10 minutes. It looks in `~/.local/share/agent-desk/google-oauth-accounts` by default.
-To use a different folder, set `oauth_quotas.vault_dir` in your private dashboard configuration.
-For a single check without alerts, run `python3 oauth_quotas.py --config /PRIVATE/PATH/fleet.json --data /PRIVATE/PATH/fleet-history --once --no-alert`.
-After two hours of the weekly cycle, the dashboard projects the quota left at reset or the time until exhaustion. Reset times use your browser’s timezone.
+Follow the [Managed Gemini subscriptions setup guide](google-oauth.md) to sign in your subscriptions and enable automatic slot switching. The dashboard polls every ten minutes by default, shows the last good values as stale if a check fails, displays reset times in your browser’s timezone, and projects the remaining balance at reset (or time to exhaustion) after two hours of the weekly cycle.
 
-To enable alerts, set `oauth_quotas.alert_cmd` to a command and its arguments as shown in [the example](../oauth_quotas.example.json).
-The monitor appends the message as one argument when weekly quota falls below 5%. Set `standby` on an account to keep it visible without alerts.
-Alert times use the system timezone unless you set `oauth_quotas.timezone` to an IANA timezone.
+When `oauth_quotas.active_link` (or `rotate_cmd`) is configured and an active subscription drops strictly below `oauth_quotas.alert_threshold_pct` (default `3`), Agent Pool automatically switches to the eligible subscription with the highest projected end-of-week buffer (skipping `standby` and `auto_rotate: false` accounts). The dashboard shows an **Active** tag on the selected slot, **Rotated → …** after a switch, and a red warning if no spare subscription has quota above the threshold, rotation fails, or automatic rotation is disabled. Optional external notifications remain available via `alert_cmd` and only fire when a low-quota account is not rotated away. See the [configuration example](../oauth_quotas.example.json).
 
 ## Start the dashboard
 

@@ -1,4 +1,4 @@
-"""Read-only Antigravity CLI quota monitoring."""
+"""Antigravity CLI quota monitoring and subscription slot rotation."""
 import argparse
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
@@ -21,6 +21,44 @@ XDG_DIRS = {'CONFIG': '.config', 'DATA': '.local/share', 'CACHE': '.cache', 'STA
 READING_FIELDS = ('weekly_remaining_pct', 'weekly_reset_at', 'weekly_reset_estimated',
                   'five_hour_remaining_pct', 'five_hour_reset_at', 'five_hour_reset_estimated',
                   'claude_gpt_weekly_remaining_pct', 'projected_buffer_pct', 'hours_to_empty')
+
+
+def _rank_key(row):
+    primary = row['weekly_remaining_pct'] if row['projected_buffer_pct'] is None else row['projected_buffer_pct']
+    return (primary, row['weekly_remaining_pct'])
+
+
+def _swap_link(link_path, target_home):
+    link_path = Path(link_path).expanduser()
+    target = Path(target_home).expanduser().resolve()
+    if not target.is_dir():
+        raise OSError('Target subscription home does not exist')
+    if link_path.exists() and not link_path.is_symlink():
+        raise OSError('active_link must be a symlink path, not an existing file or directory')
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = link_path.parent / f'.{link_path.name}.{os.getpid()}.{threading.get_ident()}.tmp'
+    with suppress(OSError):
+        tmp.unlink()
+    try:
+        os.symlink(str(target), tmp)
+        os.replace(tmp, link_path)
+    finally:
+        with suppress(OSError):
+            tmp.unlink()
+
+
+def _resolve_link_account(link_path, homes):
+    if link_path is None:
+        return None
+    link = Path(link_path).expanduser()
+    if not link.is_symlink():
+        return None
+    with suppress(OSError):
+        resolved = link.resolve()
+        for name, home in homes.items():
+            if home.resolve() == resolved:
+                return name
+    return None
 
 def timestamp(value):
     return datetime.fromisoformat(value.upper().replace('Z', '+00:00'))
@@ -125,16 +163,21 @@ class OAuthQuotaMonitor:
         self.configured = options.get('accounts', {})
         self.agy_bin = options.get('agy_bin')
         self.interval = options.get('interval_seconds', 600)
-        self.threshold = options.get('alert_threshold_pct', 5)
+        self.threshold = options.get('alert_threshold_pct', options.get('rotate_threshold_pct', 3))
         self.alert_note = options.get('alert_note') or ''
         self.alert_zone = ZoneInfo(zone) if (zone := options.get('timezone')) else None
         argv = options.get('alert_cmd')
         self.alert_cmd = argv if isinstance(argv, list) and argv and argv[0] and all(isinstance(arg, str) for arg in argv) else None
+        link = options.get('active_link')
+        self.active_link = Path(link).expanduser() if isinstance(link, str) and link.strip() else None
+        rargv = options.get('rotate_cmd')
+        self.rotate_cmd = rargv if isinstance(rargv, list) and rargv and rargv[0] and all(isinstance(arg, str) for arg in rargv) else None
+        self.auto_rotate = options.get('auto_rotate', self.active_link is not None or self.rotate_cmd is not None)
 
     def accounts(self):
         slots = set(self.configured)
         with suppress(OSError):
-            slots |= {path.name for path in self.vault.iterdir() if path.is_dir()}
+            slots |= {path.name for path in self.vault.iterdir() if path.is_dir() and not path.is_symlink()}
         for name in sorted(slots):
             account = self.configured.get(name, {})
             home = Path(account.get('home', self.vault / name)).expanduser()
@@ -146,7 +189,7 @@ class OAuthQuotaMonitor:
     def snapshot(self):
         return [row.copy() for row in self.rows.values()]
 
-    def poll(self, *, no_alert=False):
+    def poll(self, *, no_alert=False, no_rotate=False):
         if self.stop.is_set():
             return
         with suppress(OSError):
@@ -154,18 +197,19 @@ class OAuthQuotaMonitor:
             directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                self._poll(no_alert)
+                self._poll(no_alert, no_rotate)
             finally:
                 os.close(directory)
 
-    def _poll(self, no_alert):
+    def _poll(self, no_alert, no_rotate=False):
         try:
             state = json.loads(self.path.read_text())
             saved = {row['name']: row for row in state['accounts']}
             alerted = state.get('alerted') or {}
+            rotated = state.get('rotated') or {}
         except (OSError, ValueError, TypeError, KeyError):
-            saved, alerted = self.rows, {}
-        rows = {}
+            saved, alerted, rotated = self.rows, {}, {}
+        rows, homes, remotes = {}, {}, {}
         for name, account, home in self.accounts():
             if self.stop.is_set():
                 return
@@ -185,20 +229,123 @@ class OAuthQuotaMonitor:
                         row[reset], row[estimated] = prior[reset], prior.get(estimated)
                 row['projected_buffer_pct'], row['hours_to_empty'] = project_weekly(row, now)
             row.update(name=name, label=account.get('label', name), assigned=account.get('assigned', ''),
+                       alert_threshold_pct=self.threshold,
+                       auto_rotate=account.get('auto_rotate', True),
                        standby=account.get('standby', False), error=None if success else 'Quota check failed',
                        checked_at=now.isoformat(timespec='seconds'))
             rows[name] = row
+            homes[name] = home
+            remotes[name] = account.get('remote') is not None
         self.rows = rows
+        rotated = {name: rotated[name] for name in rows if name in rotated}
+        self._rotate(homes, remotes, rotated, no_rotate)
         alerted = {name: alerted[name] for name in rows if self.alert_cmd and name in alerted}
         if self.alert_cmd:
             self._alert(alerted, no_alert)
         handle = tempfile.NamedTemporaryFile(mode='w', dir=self.path.parent, delete=False)
         try:
             with handle:
-                json.dump({'accounts': list(rows.values()), 'alerted': alerted}, handle)
+                json.dump({'accounts': list(rows.values()), 'alerted': alerted, 'rotated': rotated}, handle)
             os.replace(handle.name, self.path)
         finally:
             Path(handle.name).unlink(missing_ok=True)
+
+    def _run_rotate_cmd(self, source, target, target_home):
+        env = dict(os.environ,
+                   OAUTH_FROM_ACCOUNT=source['name'],
+                   OAUTH_FROM_LABEL=source['label'],
+                   OAUTH_TO_ACCOUNT=target['name'],
+                   OAUTH_TO_LABEL=target['label'],
+                   OAUTH_TO_HOME=str(target_home),
+                   OAUTH_WEEKLY_REMAINING_PCT=str(source['weekly_remaining_pct']),
+                   OAUTH_PROJECTED_BUFFER_PCT='' if target['projected_buffer_pct'] is None else str(target['projected_buffer_pct']),
+                   OAUTH_ASSIGNED=source.get('assigned', ''))
+        result = subprocess.run([*self.rotate_cmd, source['name'], target['name'], str(target_home)],
+                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=30)
+        return result.returncode == 0
+
+    def _rotate(self, homes, remotes, rotated, no_rotate):
+        now_iso = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        for name, row in self.rows.items():
+            entry = rotated.get(name)
+            if not entry or row['error']:
+                continue
+            pct, reset = row['weekly_remaining_pct'], row['weekly_reset_at']
+            prev_reset = entry.get('reset')
+            drift = RESET_DRIFT if row['weekly_reset_estimated'] else timedelta()
+            if pct >= self.threshold or (reset and prev_reset and
+                                         (prev_reset == 'unknown' or timestamp(reset) - timestamp(prev_reset) > drift)):
+                rotated.pop(name, None)
+            else:
+                target_name = entry.get('to')
+                row['rotated_to'] = self.rows.get(target_name, {}).get('label', target_name)
+
+        active_name = _resolve_link_account(self.active_link, homes)
+        eligible = sorted(
+            (row for row in self.rows.values()
+             if not row['error'] and not row['standby'] and row['auto_rotate']
+             and row['weekly_remaining_pct'] > self.threshold),
+            key=_rank_key, reverse=True,
+        )
+        eligible_local = [row for row in eligible if not remotes.get(row['name'])]
+
+        if self.auto_rotate and not no_rotate and not self.stop.is_set():
+            if self.active_link is not None:
+                if active_name is None and eligible_local:
+                    best = eligible_local[0]
+                    try:
+                        _swap_link(self.active_link, homes[best['name']])
+                        active_name = best['name']
+                    except OSError:
+                        best['rotation_error'] = 'Could not update active link'
+                elif active_name in self.rows:
+                    cur = self.rows[active_name]
+                    if (not cur['error'] and not cur['standby'] and cur['auto_rotate']
+                            and cur['weekly_remaining_pct'] < self.threshold):
+                        candidates = [row for row in eligible_local if row['name'] != active_name]
+                        if not candidates:
+                            cur['rotation_error'] = f'No spare subscription above {self.threshold:g}%'
+                        else:
+                            best = candidates[0]
+                            prev_home = homes[active_name]
+                            try:
+                                _swap_link(self.active_link, homes[best['name']])
+                                if self.rotate_cmd and not self._run_rotate_cmd(cur, best, homes[best['name']]):
+                                    with suppress(OSError):
+                                        _swap_link(self.active_link, prev_home)
+                                    cur['rotation_error'] = 'Rotation command failed'
+                                else:
+                                    active_name = best['name']
+                                    rotated[cur['name']] = {'to': best['name'], 'reset': cur['weekly_reset_at'] or 'unknown', 'at': now_iso}
+                                    cur['rotated_to'] = best['label']
+                                    cur.pop('rotation_error', None)
+                            except (OSError, ValueError, subprocess.SubprocessError):
+                                with suppress(OSError):
+                                    _swap_link(self.active_link, prev_home)
+                                cur['rotation_error'] = 'Rotation failed'
+            elif self.rotate_cmd is not None:
+                for row in list(self.rows.values()):
+                    name = row['name']
+                    if (row['error'] or row['standby'] or not row['auto_rotate']
+                            or row['weekly_remaining_pct'] >= self.threshold or name in rotated):
+                        continue
+                    candidates = [peer for peer in eligible if peer['name'] != name]
+                    if not candidates:
+                        row['rotation_error'] = f'No spare subscription above {self.threshold:g}%'
+                        continue
+                    best = candidates[0]
+                    try:
+                        if self._run_rotate_cmd(row, best, homes[best['name']]):
+                            rotated[name] = {'to': best['name'], 'reset': row['weekly_reset_at'] or 'unknown', 'at': now_iso}
+                            row['rotated_to'] = best['label']
+                        else:
+                            row['rotation_error'] = 'Rotation command failed'
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        row['rotation_error'] = 'Rotation command failed'
+
+        if active_name in self.rows:
+            self.rows[active_name]['active'] = True
 
     def _alert(self, alerted, no_alert):
         fresh, unavailable = [], []
@@ -208,8 +355,7 @@ class OAuthQuotaMonitor:
                 unavailable.append(f"{row['label']} ({detail})")
             else:
                 fresh.append(row)
-        fresh.sort(key=lambda row: row['weekly_remaining_pct'] if row['projected_buffer_pct'] is None
-                   else row['projected_buffer_pct'], reverse=True)
+        fresh.sort(key=_rank_key, reverse=True)
         for row in fresh:
             name, pct, reset = row['name'], row['weekly_remaining_pct'], row['weekly_reset_at']
             previous = alerted.get(name)
@@ -217,13 +363,16 @@ class OAuthQuotaMonitor:
             if pct >= self.threshold or (reset and previous and
                                         (previous == 'unknown' or timestamp(reset) - timestamp(previous) > drift)):
                 alerted.pop(name, None)
-            if no_alert or self.stop.is_set() or row['standby'] or pct >= self.threshold or name in alerted:
+            if (no_alert or self.stop.is_set() or row['standby'] or not row['auto_rotate']
+                    or pct >= self.threshold or name in alerted
+                    or (row.get('rotated_to') and not row.get('rotation_error'))):
                 continue
             peers = ', '.join(
                 f"{peer['label']}{f' [{assigned}]' if (assigned := peer['assigned']) else ''}: "
                 f"{quota_text(peer, self.alert_zone)}" for peer in fresh if peer is not row
             )
-            message = (f"Low weekly quota for {row['label']}: {quota_text(row, self.alert_zone)}. "
+            reason = f" Rotation error: {row['rotation_error']}." if row.get('rotation_error') else ''
+            message = (f"Low weekly quota for {row['label']}: {quota_text(row, self.alert_zone)}.{reason} "
                        f"Assigned: {row['assigned'] or 'unassigned'}. Candidates: {peers or 'none'}. "
                        f"Unavailable: {', '.join(unavailable) or 'none'}.")
             if self.alert_note:
@@ -245,13 +394,14 @@ def main():
     parser.add_argument('--data', type=Path, required=True)
     parser.add_argument('--once', action='store_true', required=True)
     parser.add_argument('--no-alert', action='store_true')
+    parser.add_argument('--no-rotate', action='store_true')
     args = parser.parse_args()
     try:
         config = json.loads(args.config.read_text()) if args.config else {}
     except (OSError, ValueError):
         parser.error('Could not read quota configuration.')
     monitor = OAuthQuotaMonitor(config, args.data)
-    monitor.poll(no_alert=args.no_alert)
+    monitor.poll(no_alert=args.no_alert, no_rotate=args.no_rotate or args.no_alert)
     print(json.dumps(monitor.snapshot()))
 
 if __name__ == '__main__':

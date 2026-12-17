@@ -1,5 +1,8 @@
 {
   "oauth_quotas": {
-    "alert_cmd": ["example-notify"]
+    "vault_dir": "~/.local/share/google-oauth-accounts",
+    "active_link": "~/.local/share/google-oauth-accounts/active",
+    "alert_threshold_pct": 3,
+    "accounts": {}
   }
 }

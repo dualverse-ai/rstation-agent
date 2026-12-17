@@ -45,16 +45,44 @@ context.data={...workerSnapshot,oauth_accounts:[
  {label:'Empty',weekly_remaining_pct:0,weekly_reset_at:reset,projected_buffer_pct:-100,hours_to_empty:0},
  {label:'Early',weekly_remaining_pct:99,weekly_reset_at:reset},
  {label:'Stale',weekly_remaining_pct:76,weekly_reset_at:reset,projected_buffer_pct:52,error:'Quota check failed'},
- {label:'Missing',error:'Token file missing'}
+ {label:'Missing',error:'Token file missing'},
+ {label:'At threshold',weekly_remaining_pct:3,alert_threshold_pct:3},
+ {label:'Below threshold',weekly_remaining_pct:2.99,alert_threshold_pct:3},
+ {label:'Custom threshold',weekly_remaining_pct:6.99,alert_threshold_pct:7},
+ {label:'Standby',weekly_remaining_pct:1,alert_threshold_pct:3,standby:true},
+ {label:'Cached fallback',weekly_remaining_pct:2.99},
+ {label:'Active slot',weekly_remaining_pct:88,alert_threshold_pct:3,active:true},
+ {label:'Rotated away',weekly_remaining_pct:2,alert_threshold_pct:3,rotated_to:'Active slot'},
+ {label:'Wait math',weekly_remaining_pct:1,alert_threshold_pct:3,auto_rotate:false},
+ {label:'No spare',weekly_remaining_pct:1.5,alert_threshold_pct:3,rotation_error:'No spare subscription above 3%'}
 ]};
 render();
 const quotaRows=elements['oauth-accounts'].children;
 assert.equal(elements['oauth-panel'].hidden,false);
-assert.deepEqual(quotaRows.map(row=>row.children[4].text),['+52% buffer','Runs out in 18h','Exhausted','Too early','+52% buffer','—']);
+assert.deepEqual(quotaRows.slice(0,6).map(row=>row.children[4].text),['+52% buffer','Runs out in 18h','Exhausted','Too early','+52% buffer','—']);
 assert.deepEqual(quotaRows.slice(0,3).map(row=>row.children[4].children[0].className),['badge working','badge down','badge down']);
 assert.match(quotaRows[4].children[6].text,/Quota check failed/);
 assert.match(quotaRows[5].children[6].text,/Token file missing/);
 assert.equal(quotaRows[0].children[3].text,new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'}).format(new Date(reset)));
+const weeklyBadge=row=>row.children[2].children[0];
+assert.equal(weeklyBadge(quotaRows[6]).className,'badge degraded');
+assert.equal(weeklyBadge(quotaRows[6]).attributes['aria-label'],undefined);
+for(const row of [quotaRows[7],quotaRows[8],quotaRows[10]]){
+ assert.equal(weeklyBadge(row).className,'badge down');
+ assert.match(weeklyBadge(row).attributes['aria-label'],/^Low weekly quota:/);
+}
+assert.equal(weeklyBadge(quotaRows[9]).className,'badge degraded');
+assert.equal(weeklyBadge(quotaRows[9]).attributes['aria-label'],undefined);
+assert.equal(weeklyBadge(quotaRows[4]).className,'badge degraded');
+assert.equal(weeklyBadge(quotaRows[4]).attributes['aria-label'],undefined);
+assert.match(quotaRows[11].children[0].text,/Active/);
+assert.equal(weeklyBadge(quotaRows[12]).className,'badge degraded');
+assert.match(quotaRows[12].children[6].text,/Rotated → Active slot/);
+assert.match(quotaRows[13].children[0].text,/Wait for reset/);
+assert.equal(weeklyBadge(quotaRows[13]).className,'badge degraded');
+assert.equal(weeklyBadge(quotaRows[14]).className,'badge down');
+assert.match(weeklyBadge(quotaRows[14]).attributes['aria-label'],/^Rotation alert: No spare subscription/);
+assert.match(quotaRows[14].children[6].text,/No spare subscription above 3%/);
 context.data=workerSnapshot;
 elements['show-paused'].checked=true;render();verify(9,3);assert.equal(elements['retired-panel'].hidden,false);
 elements.filter.value='claude';render();verify(3,1);

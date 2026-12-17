@@ -45,7 +45,7 @@ def cli_fixture(tmp_path, hosts):
     app.mkdir()
     source = app / 'src'
     source.mkdir()
-    for filename in ('fleet_dashboard.py', 'fleet_collect.py', 'site_config.py', 'common.py'):
+    for filename in ('fleet_dashboard.py', 'fleet_collect.py', 'oauth_quotas.py', 'site_config.py', 'common.py'):
         shutil.copyfile(REPO / 'src' / filename, source / filename)
     shutil.copyfile(REPO / 'fleet_dashboard.py', app / 'fleet_dashboard.py')
     (app / 'site.local.json').write_text('{}')

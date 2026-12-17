@@ -75,6 +75,7 @@ class OAuthQuotaTests(unittest.TestCase):
         self.which.assert_called_once_with('agy')
         self.assertEqual(self.run_command.call_args.args[0], [str(self.home / '.local/bin/agy'), 'usage'])
         self.assertEqual([(row['name'], row['weekly_remaining_pct']) for row in monitor.snapshot()], [('signed-in', 0)])
+        self.assertEqual(monitor.snapshot()[0]['alert_threshold_pct'], 3)
         self.assertIsNone(monitor.alert_cmd)
         self.assertEqual(json.loads(monitor.path.read_text())['alerted'], {})
         self.assertEqual(self.run_command.call_count, 1)
@@ -112,10 +113,10 @@ class OAuthQuotaTests(unittest.TestCase):
         self.assertEqual(row['weekly_reset_at'], '2026-12-22T16:40:00Z')
         self.assertEqual(row['five_hour_reset_at'], '2026-12-17T13:40:00Z')
         self.assertTrue(row['weekly_reset_estimated'])
-        self.run_command.return_value = self.result(output.replace('60.64%', '4.5%'))
+        self.run_command.return_value = self.result(output.replace('60.64%', '2.5%'))
         monitor.poll()
         self.clock.now.return_value = NOW + timedelta(minutes=10, seconds=15)
-        next_output = output.replace('60.64%', '4.5%').replace('6h 40m', '6h 30m').replace('3h 40m', '3h 30m')
+        next_output = output.replace('60.64%', '2.5%').replace('6h 40m', '6h 30m').replace('3h 40m', '3h 30m')
         self.run_command.return_value = self.result(next_output)
         monitor = self.monitor()
         monitor.poll()
@@ -245,6 +246,28 @@ class OAuthQuotaTests(unittest.TestCase):
                 row = monitor.snapshot()[0]
                 self.assertEqual((row['projected_buffer_pct'], row['hours_to_empty']), expected)
 
+    def test_default_threshold_is_strict_and_custom_threshold_is_published(self):
+        self.token_slot('active')
+        monitor = self.monitor()
+
+        self.run_command.return_value = self.result(usage(3))
+        monitor.poll()
+        self.assertEqual(monitor.snapshot()[0]['alert_threshold_pct'], 3)
+        self.assertEqual(self.alerts(), [])
+
+        self.run_command.return_value = self.result(usage(2.99))
+        monitor.poll()
+        self.assertEqual(len(self.alerts()), 1)
+
+        self.options['alert_threshold_pct'] = 8
+        monitor = self.monitor()
+        self.run_command.return_value = self.result(usage(10))
+        monitor.poll()
+        self.run_command.return_value = self.result(usage(7.99))
+        monitor.poll()
+        self.assertEqual(monitor.snapshot()[0]['alert_threshold_pct'], 8)
+        self.assertEqual(len(self.alerts()), 2)
+
     def test_alert_candidates_rank_by_projection_then_include_unavailable_separately(self):
         for name in ('active', 'high-current', 'high-buffer', 'early', 'stale', 'zero-buffer'):
             self.token_slot(name)
@@ -278,6 +301,7 @@ class OAuthQuotaTests(unittest.TestCase):
         self.assertFalse(self.run_command.call_args.kwargs.get('shell', False))
 
     def test_alert_failure_retry_dedup_restart_and_rearm(self):
+        self.options['alert_threshold_pct'] = 5
         self.token_slot('active')
         self.accounts['active'] = {'label': 'Active example', 'assigned': 'Example workload'}
         self.token_slot('standby')
@@ -371,6 +395,158 @@ class OAuthQuotaTests(unittest.TestCase):
         self.assertEqual(snapshot(restarted), {'workers': [], 'oauth_accounts': monitor.snapshot()})
         self.assertEqual(snapshot(OAuthQuotaMonitor({}, self.root / 'missing')), {'workers': [], 'oauth_accounts': []})
         self.assertEqual(snapshot(None), {'workers': [], 'oauth_accounts': []})
+
+    def test_active_link_initializes_and_rotates_below_threshold_to_highest_buffer(self):
+        for name in ('sub-a', 'sub-b', 'sub-c', 'sub-math', 'sub-standby'):
+            self.token_slot(name)
+        link = self.vault / 'active'
+        self.options['active_link'] = str(link)
+        self.accounts['sub-a'] = {'label': 'Sub A'}
+        self.accounts['sub-b'] = {'label': 'Sub B'}
+        self.accounts['sub-c'] = {'label': 'Sub C'}
+        self.accounts['sub-math'] = {'label': 'Math', 'auto_rotate': False}
+        self.accounts['sub-standby'] = {'label': 'Standby', 'standby': True}
+        monitor = self.monitor()
+
+        # Poll 1: sub-b has highest projected buffer (+33.9% at 60.64% / 68h left vs sub-c 80% / 150h left = -86.7%)
+        r_a = (NOW + timedelta(hours=84)).isoformat()
+        r_b = (NOW + timedelta(hours=68)).isoformat()
+        r_c = (NOW + timedelta(hours=150)).isoformat()
+        self.run_command.side_effect = [
+            self.result(usage(50, r_a)),       # sub-a: +0.0% buffer
+            self.result(usage(60.64, r_b)),    # sub-b: +33.9% buffer (best)
+            self.result(usage(80, r_c)),       # sub-c: -86.7% buffer
+            self.result(usage(99, r_b)),       # sub-math: auto_rotate=False (ignored)
+            self.result(usage(99, r_b)),       # sub-standby: standby=True (ignored)
+        ]
+        monitor.poll()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), (self.vault / 'sub-b').resolve())
+        by_name = {row['name']: row for row in monitor.snapshot()}
+        self.assertNotIn('active', by_name)
+        self.assertTrue(by_name['sub-b'].get('active'))
+        self.assertEqual(self.alerts(), [])
+
+        # Poll 2: sub-b at exactly 3% stays active
+        self.run_command.side_effect = [
+            self.result(usage(50, r_a)),
+            self.result(usage(3, r_b)),
+            self.result(usage(80, r_c)),
+            self.result(usage(1, r_b)),
+            self.result(usage(99, r_b)),
+        ]
+        monitor.poll()
+        self.assertEqual(link.resolve(), (self.vault / 'sub-b').resolve())
+        self.assertEqual(self.alerts(), [])
+
+        # Poll 3: sub-b drops to 2.9% -> rotates to sub-a (+0.0% buffer beats sub-c -86.7%, skips math/standby)
+        self.run_command.side_effect = [
+            self.result(usage(50, r_a)),
+            self.result(usage(2.9, r_b)),
+            self.result(usage(80, r_c)),
+            self.result(usage(1, r_b)),
+            self.result(usage(99, r_b)),
+        ]
+        monitor.poll()
+        self.assertEqual(link.resolve(), (self.vault / 'sub-a').resolve())
+        by_name = {row['name']: row for row in monitor.snapshot()}
+        self.assertTrue(by_name['sub-a'].get('active'))
+        self.assertEqual(by_name['sub-b'].get('rotated_to'), 'Sub A')
+        self.assertNotIn('rotation_error', by_name['sub-b'])
+        self.assertEqual(self.alerts(), [])  # rotated cleanly -> no alert_cmd
+
+        # Poll 4 (restarted monitor): sub-b still 2% keeps rotated_to without alerting; after reset clears rotated_to
+        monitor = self.monitor()
+        self.run_command.side_effect = [
+            self.result(usage(48, r_a)),
+            self.result(usage(2, r_b)),
+            self.result(usage(80, r_c)),
+            self.result(usage(1, r_b)),
+            self.result(usage(99, r_b)),
+        ]
+        monitor.poll()
+        by_name = {row['name']: row for row in monitor.snapshot()}
+        self.assertEqual(by_name['sub-b'].get('rotated_to'), 'Sub A')
+        self.assertEqual(self.alerts(), [])
+
+        self.run_command.side_effect = [
+            self.result(usage(48, r_a)),
+            self.result(usage(100, NEXT_RESET)),
+            self.result(usage(80, r_c)),
+            self.result(usage(1, r_b)),
+            self.result(usage(99, r_b)),
+        ]
+        monitor.poll()
+        by_name = {row['name']: row for row in monitor.snapshot()}
+        self.assertNotIn('rotated_to', by_name['sub-b'])
+
+    def test_rotation_failure_and_exhaustion_trigger_red_alert_and_rollback(self):
+        self.token_slot('sub-a')
+        self.token_slot('sub-b')
+        link = self.vault / 'active'
+        os.symlink(self.vault / 'sub-a', link)
+        self.options['active_link'] = str(link)
+        self.options['rotate_cmd'] = ['dummy-rotate']
+        monitor = self.monitor()
+
+        # Case 1: rotate_cmd fails -> rolls back symlink to sub-a, records rotation_error, fires alert_cmd
+        self.run_command.side_effect = [
+            self.result(usage(2, RESET)),
+            self.result(usage(90, RESET)),
+            self.result(code=1),  # rotate_cmd fails
+            self.result(code=0),  # alert_cmd succeeds
+        ]
+        monitor.poll()
+        self.assertEqual(link.resolve(), (self.vault / 'sub-a').resolve())
+        by_name = {row['name']: row for row in monitor.snapshot()}
+        self.assertEqual(by_name['sub-a'].get('rotation_error'), 'Rotation command failed')
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertIn('Rotation error: Rotation command failed.', self.alerts()[0])
+
+        # Case 2: no spare subscription above 3% -> records error and fires alert on next cycle
+        self.options.pop('rotate_cmd')
+        monitor = self.monitor()
+        self.run_command.side_effect = [
+            self.result(usage(1, NEXT_RESET)),
+            self.result(usage(3, NEXT_RESET)),  # strictly > 3 required
+            self.result(code=0),  # alert_cmd
+        ]
+        monitor.poll()
+        by_name = {row['name']: row for row in monitor.snapshot()}
+        self.assertEqual(by_name['sub-a'].get('rotation_error'), 'No spare subscription above 3%')
+        self.assertEqual(len(self.alerts()), 2)
+
+    def test_standalone_rotate_cmd_and_no_rotate_flag(self):
+        self.token_slot('sub-a')
+        self.token_slot('sub-b')
+        self.options['rotate_cmd'] = ['dummy-rotate', '--apply']
+        self.accounts['sub-a'] = {'label': 'Sub A', 'assigned': 'Pool A'}
+        self.accounts['sub-b'] = {'label': 'Sub B'}
+        monitor = self.monitor()
+
+        # no_rotate=True skips rotation
+        self.run_command.side_effect = [self.result(usage(2, RESET)), self.result(usage(80, RESET)), self.result()]
+        monitor.poll(no_rotate=True, no_alert=True)
+        self.assertEqual(self.run_command.call_count, 2)
+
+        # Normal poll invokes rotate_cmd once with expected args and env, and deduplicates
+        self.run_command.side_effect = [
+            self.result(usage(2, RESET)),
+            self.result(usage(80, RESET)),
+            self.result(code=0),  # rotate_cmd
+            self.result(usage(1.5, RESET)),
+            self.result(usage(79, RESET)),
+        ]
+        monitor.poll()
+        rot_calls = [c for c in self.run_command.call_args_list if c.args[0][0] == 'dummy-rotate']
+        self.assertEqual(len(rot_calls), 1)
+        self.assertEqual(rot_calls[0].args[0], ['dummy-rotate', '--apply', 'sub-a', 'sub-b', str(self.vault / 'sub-b')])
+        self.assertEqual(rot_calls[0].kwargs['env']['OAUTH_FROM_ACCOUNT'], 'sub-a')
+        self.assertEqual(rot_calls[0].kwargs['env']['OAUTH_TO_ACCOUNT'], 'sub-b')
+        monitor.poll()
+        rot_calls = [c for c in self.run_command.call_args_list if c.args[0][0] == 'dummy-rotate']
+        self.assertEqual(len(rot_calls), 1)
+        self.assertEqual(self.alerts(), [])
 
 
 if __name__ == '__main__':

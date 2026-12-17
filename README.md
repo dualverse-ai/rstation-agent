@@ -286,10 +286,17 @@ rStation Agent Pool includes a read-only local web dashboard that polls configur
 
 See [Dashboard setup](docs/dashboard.md) and [Deployment configuration](docs/deployment.md) for the fleet file schema and host settings.
 
+## Managed Gemini subscriptions
+
+If you have multiple Google AI Pro or Ultra subscriptions and want Agent Pool to use the subscription with the most available quota automatically, sign in to each subscription once. Agent Pool tracks all of them on the local dashboard (weekly and five-hour usage, reset time, and projected end-of-week buffer) and automatically switches your active slot to the eligible subscription with the highest projected buffer whenever the current one drops below 3% — surfacing a red alert only if all subscriptions are low or a switch fails.
+
+To enable this, ask your local AI agent to read the [Managed Gemini subscriptions setup guide](docs/google-oauth.md). It will ask for your subscription details, print a Google sign-in link for each account so you can log in and paste back the code, and configure Agent Pool for automatic switching and dashboard monitoring.
+
 ## Documentation
 
 - [Usage and configuration](docs/usage.md)
 - [Dashboard setup](docs/dashboard.md)
+- [Managed Gemini subscriptions](docs/google-oauth.md)
 - [Deployment configuration](docs/deployment.md)
 - [Development and tests](docs/development.md)
 - [Owner message history](docs/owner-messages.md)
