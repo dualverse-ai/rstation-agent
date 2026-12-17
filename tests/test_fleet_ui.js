@@ -38,6 +38,24 @@ function verify(expectedActive,expectedRetired){
  for(const tile of elements.families.children)for(const card of tile.children[1].children){const actual=rows.filter(tr=>{const w=workers.find(w=>w.id===tr.dataset.id);return w.family===tile.dataset.family&&w.health===card.dataset.status;}).length;assert.equal(Number(card.children[0].text),actual);}
 }
 render();verify(9,3);assert.equal(elements['retired-panel'].hidden,true);
+const reset='2026-12-24T11:22:33Z';
+context.data={...workerSnapshot,oauth_accounts:[
+ {label:'Buffered',weekly_remaining_pct:76,weekly_reset_at:reset,projected_buffer_pct:52},
+ {label:'Deficit',weekly_remaining_pct:20,weekly_reset_at:reset,projected_buffer_pct:-86.7,hours_to_empty:18},
+ {label:'Empty',weekly_remaining_pct:0,weekly_reset_at:reset,projected_buffer_pct:-100,hours_to_empty:0},
+ {label:'Early',weekly_remaining_pct:99,weekly_reset_at:reset},
+ {label:'Stale',weekly_remaining_pct:76,weekly_reset_at:reset,projected_buffer_pct:52,error:'Quota check failed'},
+ {label:'Missing',error:'Token file missing'}
+]};
+render();
+const quotaRows=elements['oauth-accounts'].children;
+assert.equal(elements['oauth-panel'].hidden,false);
+assert.deepEqual(quotaRows.map(row=>row.children[4].text),['+52% buffer','Runs out in 18h','Exhausted','Too early','+52% buffer','—']);
+assert.deepEqual(quotaRows.slice(0,3).map(row=>row.children[4].children[0].className),['badge working','badge down','badge down']);
+assert.match(quotaRows[4].children[6].text,/Quota check failed/);
+assert.match(quotaRows[5].children[6].text,/Token file missing/);
+assert.equal(quotaRows[0].children[3].text,new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'medium'}).format(new Date(reset)));
+context.data=workerSnapshot;
 elements['show-paused'].checked=true;render();verify(9,3);assert.equal(elements['retired-panel'].hidden,false);
 elements.filter.value='claude';render();verify(3,1);
 elements.filter.value='missing';render();verify(0,0);assert.equal(elements.empty.hidden,false);

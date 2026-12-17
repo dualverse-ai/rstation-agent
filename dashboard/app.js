@@ -162,6 +162,35 @@ function renderRouteNow(){
   routeExpiryTimer=setTimeout(renderRouteNow,Math.min(30000,delay));
  }
 }
+const quotaClock = new Intl.DateTimeFormat(undefined, {dateStyle:'medium', timeStyle:'medium'});
+function renderOAuthAccounts(accounts){
+ $('oauth-panel').hidden = !accounts.length;
+ const pct = value => value == null ? 'Unknown' : value + '%';
+ const time = value => Number.isFinite(Date.parse(value)) ? quotaClock.format(new Date(value)) : 'Unknown';
+ $('oauth-accounts').replaceChildren(...accounts.map(account => {
+  const tr = node('tr'), weekly = account.weekly_remaining_pct, buffer = account.projected_buffer_pct;
+  cell(tr, account.label, account.standby ? 'Standby' : null);
+  cell(tr, account.assigned || '—');
+  const staleTone = account.error ? (weekly == null ? 'down' : 'degraded') : '';
+  const tone = staleTone || (weekly == null ? 'unknown' : weekly >= 20 ? 'working' : weekly >= 5 ? 'degraded' : 'down');
+  cell(tr, '').append(node('span', pct(weekly), 'badge '+tone));
+  cell(tr, (account.weekly_reset_estimated ? '≈ ' : '') + time(account.weekly_reset_at));
+  if(buffer == null){
+   cell(tr, account.weekly_reset_at && !account.error ? 'Too early' : '—');
+  }else{
+   const hours = account.hours_to_empty;
+   const label = buffer < 0
+    ? (hours != null && hours <= 0 ? 'Exhausted' : `Runs out in ${hours}h`)
+    : `+${buffer}% buffer`;
+   const projectionTone = staleTone || (buffer < 0 ? 'down' : buffer < 20 ? 'degraded' : 'working');
+   cell(tr, '').append(node('span', label, 'badge '+projectionTone));
+  }
+  cell(tr, pct(account.five_hour_remaining_pct));
+  cell(tr, time(account.checked_at), account.error && weekly != null ? 'Stale · ' + account.error : account.error);
+  return tr;
+ }));
+}
+
 function render(){if(!snapshot)return;
  const poolLink=$('gpu-pool-link');
  if(poolLink){poolLink.hidden=!snapshot.gpu_pool_url;if(snapshot.gpu_pool_url)poolLink.href=snapshot.gpu_pool_url;}
@@ -224,6 +253,7 @@ for(const family of ['gemini','claude','codex']){
 $('keys').replaceChildren(...keyRows);
 renderRouteNow();
 $('keys-empty').hidden=!!snapshot.provider_keys?.length;
+renderOAuthAccounts(snapshot.oauth_accounts || []);
 function workerRow(w){const tr=node('tr');tr.dataset.id=w.id;tr.addEventListener('click',()=>openDetail(w.id));const h=cell(tr,'');const badge=node('span',names[w.health],'badge '+tones[w.health]);badge.title=w.health_reason;h.append(badge,node('small',states[w.state]||'Unknown'));
  const overdue=w.retry_overdue_minutes;
  if(Number.isInteger(overdue)){

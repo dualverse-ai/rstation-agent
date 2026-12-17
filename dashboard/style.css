@@ -201,3 +201,11 @@
  .workers thead th{padding:0;border:0}
  .workers .worker-sort{min-height:28px}
 }
+
+@media(max-width:760px){
+  #oauth-panel td:nth-child(3)::before{content:'Weekly: '}
+  #oauth-panel td:nth-child(4)::before{content:'Weekly reset: '}
+  #oauth-panel td:nth-child(5){grid-column:auto}#oauth-panel td:nth-child(5)::before{content:'Projected at reset: '}
+  #oauth-panel td:nth-child(6)::before{content:'5h: '}
+  #oauth-panel td:nth-child(7)::before{content:'Checked: '}
+}

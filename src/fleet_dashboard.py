@@ -16,6 +16,7 @@ import urllib.request
 from urllib.parse import urlsplit,quote
 
 from fleet_collect import label,number,stamp,canonical_key_name
+from oauth_quotas import OAuthQuotaMonitor
 from site_config import load_site_config
 SOURCE=Path(__file__).resolve().parent
 ROOT=SOURCE.parent
@@ -824,7 +825,7 @@ class Collector:
    self.tick();self.stop.wait(120)
 
 
-def handler(store,gpu_pool_url=None,provider_editor=None):
+def handler(store,gpu_pool_url=None,provider_editor=None,oauth_monitor=None):
  assets={
   '/':('index.html','text/html'),'/app.js':('app.js','text/javascript'),
   '/provider-editor.js':('provider-editor.js','text/javascript'),
@@ -843,6 +844,7 @@ def handler(store,gpu_pool_url=None,provider_editor=None):
    generation=store.snapshot_generation
    if snapshot_generation is not generation or time.monotonic()>=snapshot_expires:
     snapshot=store.view()
+    snapshot['oauth_accounts']=oauth_monitor.snapshot() if oauth_monitor else []
     if gpu_pool_url:snapshot['gpu_pool_url']=gpu_pool_url
     snapshot_body=json.dumps(snapshot).encode()
     # Tag the body with the generation read before the build. A concurrent
@@ -958,10 +960,17 @@ def main():
  if isinstance(editor_config,dict) and editor_config.get('targets'):
   from fleet_provider_editor import FleetEditor
   provider_editor=FleetEditor(editor_config['targets'])
- server=ThreadingHTTPServer(('127.0.0.1',port),handler(store,gpu_pool_url,provider_editor))
+ oauth_monitor=OAuthQuotaMonitor(config,a.data)
+ oauth_thread=threading.Thread(target=oauth_monitor.run,daemon=True)
+ server=ThreadingHTTPServer(('127.0.0.1',port),handler(store,gpu_pool_url,provider_editor,oauth_monitor))
  print(f'Dashboard listening on port {server.server_port}.',flush=True)
  thread=threading.Thread(target=collector.run,daemon=True);thread.start();threading.Thread(target=collector.profiles_run,daemon=True).start()
+ oauth_thread.start()
  try:server.serve_forever()
- finally:collector.stop.set();server.server_close()
+ finally:
+  collector.stop.set()
+  oauth_monitor.stop.set()
+  server.server_close()
+  oauth_thread.join()
 
 if __name__=='__main__':main()

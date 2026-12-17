@@ -2,6 +2,19 @@
 
 A private, read-only view of researcher activity. It listens only on loopback and has no worker-control endpoints. It uses configured SSH aliases and the public rStation profile API.
 
+## Google OAuth quotas
+
+The dashboard checks signed-in `agy` accounts every 10 minutes. It looks in `~/.local/share/agent-desk/google-oauth-accounts` by default.
+To use a different folder, set `oauth_quotas.vault_dir` in your private dashboard configuration.
+For a single check without alerts, run `python3 oauth_quotas.py --config /PRIVATE/PATH/fleet.json --data /PRIVATE/PATH/fleet-history --once --no-alert`.
+After two hours of the weekly cycle, the dashboard projects the quota left at reset or the time until exhaustion. Reset times use your browser’s timezone.
+
+To enable alerts, set `oauth_quotas.alert_cmd` to a command and its arguments as shown in [the example](../oauth_quotas.example.json).
+The monitor appends the message as one argument when weekly quota falls below 5%. Set `standby` on an account to keep it visible without alerts.
+Alert times use the system timezone unless you set `oauth_quotas.timezone` to an IANA timezone.
+
+## Start the dashboard
+
 Run from the launcher directory:
 
 ```
